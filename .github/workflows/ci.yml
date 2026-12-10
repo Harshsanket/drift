@@ -31,5 +31,7 @@ jobs:
           test -d "$app/Contents/Frameworks/PartoutNative.framework"
           test -d "$app/Contents/Frameworks/Sparkle.framework"
           codesign --verify --deep --strict "$app"
+          helper_state=$(mktemp -d /tmp/drift-helper-ci.XXXXXX)
+          "$app/Contents/MacOS/drift-tunnel-helper" --self-test --socket "$helper_state/run/ctl.sock"
           state=$(mktemp -d "${RUNNER_TEMP}/drift-selftest.XXXXXX")
           "$app/Contents/MacOS/drift-engine" --selftest --state-dir "$state"

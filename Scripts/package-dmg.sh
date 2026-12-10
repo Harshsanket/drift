@@ -36,11 +36,13 @@ NOTES="$DIST_DIR/release-notes-$VERSION.md"
 STAGE=""
 MNT=""
 TMP_KEY=""
+HELPER_CHECK_DIR=""
 
 cleanup() {
     [[ -n "$MNT" && -d "$MNT" ]] && hdiutil detach "$MNT" -quiet 2>/dev/null || true
     [[ -n "$STAGE" && -d "$STAGE" ]] && rm -rf "$STAGE"
     [[ -n "$TMP_KEY" && -f "$TMP_KEY" ]] && rm -f "$TMP_KEY"
+    [[ -n "$HELPER_CHECK_DIR" && -d "$HELPER_CHECK_DIR" ]] && rm -rf "$HELPER_CHECK_DIR"
 }
 trap cleanup EXIT
 
@@ -109,7 +111,7 @@ for fw in "$APP/Contents/Frameworks/"*.framework; do
     [[ -d "$fw" ]] || continue
     codesign --force --deep --options runtime -s - "$fw"
 done
-codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-tunnel-helper"
+codesign --force --options runtime --entitlements Scripts/entitlements-release.plist -s - "$APP/Contents/MacOS/drift-tunnel-helper"
 codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-engine"
 codesign --force --options runtime --entitlements Scripts/entitlements-release.plist -s - "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
@@ -288,6 +290,8 @@ printf 'Y\n' | hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" >/de
 test -x "$MNT/Drift.app/Contents/MacOS/drift-engine"
 "$MNT/Drift.app/Contents/MacOS/drift-engine" --version
 codesign --verify --deep --strict "$MNT/Drift.app"
+HELPER_CHECK_DIR="$(mktemp -d /tmp/drift-helper-check.XXXXXX)"
+"$MNT/Drift.app/Contents/MacOS/drift-tunnel-helper" --self-test --socket "$HELPER_CHECK_DIR/run/ctl.sock"
 test -f "$MNT/Drift.app/Contents/Resources/ThirdPartyLicenses/libtorrent-LICENSE"
 hdiutil detach "$MNT" -quiet
 MNT=""
