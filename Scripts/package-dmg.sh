@@ -9,20 +9,30 @@
 # NOT automatic: every publish needs explicit user confirmation (D16). The
 # exact `gh release create` command is printed at the end; run it yourself.
 #
-# usage: Scripts/package-dmg.sh [--skip-build]
+# usage: [DIST_DIR=dist] Scripts/package-dmg.sh [--skip-build] [--headless]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-2.2.0}"
-BUILD="${BUILD:-220}"
+VERSION="${VERSION:-$(plutil -extract CFBundleShortVersionString raw Support/Info.plist)}"
+BUILD="${BUILD:-$(plutil -extract CFBundleVersion raw Support/Info.plist)}"
 TAG="${TAG:-v$VERSION}"
 SKIP_BUILD=0
-[[ "${1:-}" == "--skip-build" ]] && SKIP_BUILD=1
+HEADLESS=0
+for option in "$@"; do
+    case "$option" in
+        --skip-build) SKIP_BUILD=1 ;;
+        --headless) HEADLESS=1 ;;
+        *) echo "unknown argument: $option" >&2; exit 2 ;;
+    esac
+done
 
-APP="dist/Drift.app"
-DMG="dist/Drift-$VERSION-arm64.dmg"
-ZIP="dist/Drift-$VERSION-arm64.zip"
+DIST_DIR="${DIST_DIR:-dist}"
+APP="$DIST_DIR/Drift.app"
+DMG="$DIST_DIR/Drift-$VERSION-arm64.dmg"
+ZIP="$DIST_DIR/Drift-$VERSION-arm64.zip"
+APPCAST="$DIST_DIR/appcast.xml"
+NOTES="$DIST_DIR/release-notes-$VERSION.md"
 STAGE=""
 MNT=""
 TMP_KEY=""
@@ -49,21 +59,21 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     ( cd engine && ./build.sh )
 
     echo "== building release app + tunnel helper =="
-    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-        swift build --configuration release --arch arm64
-    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-        swift build --configuration release --arch arm64 --product drift-tunnel-helper
+    swift build --configuration release --arch arm64
 fi
 
-BIN=".build/out/Products/Release/Drift"
-HELPER=".build/out/Products/Release/drift-tunnel-helper"
+SWIFT_PRODUCTS="$(swift build --show-bin-path --configuration release --arch arm64)"
+BIN="$SWIFT_PRODUCTS/Drift"
+HELPER="$SWIFT_PRODUCTS/drift-tunnel-helper"
 ENGINE="engine/build/drift-engine"
-FRAMEWORK=".build/out/Products/Release/PartoutNative.framework"
-SPARKLE_FRAMEWORK=".build/out/Products/Release/Sparkle.framework"
-[[ -d "$SPARKLE_FRAMEWORK" ]] || SPARKLE_FRAMEWORK=".build/out/Products/Debug/Sparkle.framework"
+FRAMEWORK="$SWIFT_PRODUCTS/PartoutNative.framework"
+SPARKLE_FRAMEWORK="$SWIFT_PRODUCTS/Sparkle.framework"
 
 for required in "$BIN" "$HELPER" "$ENGINE"; do
     [[ -f "$required" ]] || { echo "error: missing $required" >&2; exit 1; }
+done
+for required in "$FRAMEWORK" "$SPARKLE_FRAMEWORK"; do
+    [[ -d "$required" ]] || { echo "error: missing $required" >&2; exit 1; }
 done
 
 echo "== assembling $APP =="
@@ -83,7 +93,6 @@ cp engine/licenses/* "$APP/Contents/Resources/ThirdPartyLicenses/"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 for fw in "$FRAMEWORK" "$SPARKLE_FRAMEWORK"; do
-    [[ -d "$fw" ]] || continue
     cp -R "$fw" "$APP/Contents/Frameworks/"
 done
 for EXE in "$APP/Contents/MacOS/Drift" "$APP/Contents/MacOS/drift-tunnel-helper"; do
@@ -93,9 +102,7 @@ done
 cp Support/Info.plist "$APP/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
-plutil -insert CFBundleIconFile -string "AppIcon" "$APP/Contents/Info.plist" 2>/dev/null || true
-plutil -insert LSMinimumSystemVersion -string "26.0" "$APP/Contents/Info.plist" 2>/dev/null || true
-plutil -insert SUPublicEDKey -string "$PUBLIC_BASE64" "$APP/Contents/Info.plist" 2>/dev/null || true
+plutil -insert SUPublicEDKey -string "$PUBLIC_BASE64" "$APP/Contents/Info.plist"
 
 echo "== signing (ad-hoc, hardened runtime, no sandbox) =="
 for fw in "$APP/Contents/Frameworks/"*.framework; do
@@ -177,9 +184,13 @@ create_dmg() {
         "$DMG" "$STAGE"
 }
 set +e
-create_dmg
+if [[ "$HEADLESS" -eq 1 ]]; then
+    create_dmg --skip-jenkins
+else
+    create_dmg
+fi
 CREATE_STATUS=$?
-if [[ $CREATE_STATUS -ne 0 ]]; then
+if [[ $CREATE_STATUS -ne 0 && "$HEADLESS" -eq 0 ]]; then
     echo "warning: Finder layout unavailable; retrying create-dmg without AppleScript" >&2
     rm -f "$DMG"
     create_dmg --skip-jenkins
@@ -205,34 +216,29 @@ SIGN_TOOL=".build/artifacts/sparkle/Sparkle/bin/sign_update"
 if [[ -x "$SIGN_TOOL" ]]; then
     SIGNATURE="$("$SIGN_TOOL" --ed-key-file "$TMP_KEY" -p "$DMG" | tr -d '\n')"
 else
-    SIGNATURE="$(DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-        swift Scripts/eddsa_sign_stdin.swift "$RAW_KEY" "$DMG" | tr -d '\n')"
+    SIGNATURE="$(swift Scripts/eddsa_sign_stdin.swift "$RAW_KEY" "$DMG" | tr -d '\n')"
 fi
 ENCLOSURE_URL="https://github.com/Harshsanket/drift/releases/download/$TAG/Drift-$VERSION-arm64.dmg"
 PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 
-cat > "dist/release-notes-$VERSION.md" <<EOF
+cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-2.2.0 hardening release.
+This patch improves torrent transfers, imports, and updates.
 
-- **Embedded-only** — the bundled out-of-process \`drift-engine\` (libtorrent
-  2.1.2) is now the only engine; the external qBittorrent server mode is
-  removed. No Docker or separate install is required.
-- **Booster for every torrent** — source-driven acceleration uses web seeds
-  or a user mirror for any incomplete torrent, with peer connections for the
-  rest.
-- **GPL-3.0** — Drift is licensed GPL-3.0-only with a complete source offer;
-  the engine remains BSD-3-Clause.
-- **Security** — helper log/socket/cache moved to root-owned \`/var\` paths
-  (created before bind) with kernel-verified peer credentials, API keys sent
-  as headers, and DYLD environment injection disabled (library validation
-  remains scoped to the release build's ad-hoc frameworks).
-- **Fixes** — failed engine starts can be retried, torrent metadata is capped
-  at 20 MB, and sidebar panes dismiss when the selected status is re-clicked.
-- **Cleanup** — dormant direct-download creation and verification scaffolding
-  removed; legacy download rows remain resumable.
-- **Packaging** — arm64-only, ad-hoc signed DMG and ZIP. No notarization.
+- **Engine** fixes socket polling, reports rejected commands, and preserves
+  torrent identity across metadata arrival, qBittorrent import, and restart.
+- **Connection Booster** sends verified HTTP ranges to libtorrent for supported
+  v1 and hybrid torrents. The engine writes the pieces and preserves the
+  torrent's run state.
+- **HTTP routing** requires the relay for covered remote requests while the
+  tunnel is enabled. Local destinations, torrent peers, and DNS use the host
+  network.
+- **Signed updates** resolve the default appcast on clean installs. They are
+  available with the tunnel off. If 2.2.0 reports a missing feed, use this
+  release's DMG or ZIP.
+- **Torrent management** adds supported content layouts, bounds metadata reads
+  to 20 MiB, and reviews connected peers independently of the details pane.
 
 ## Install
 
@@ -246,7 +252,7 @@ cat > "dist/release-notes-$VERSION.md" <<EOF
    if you are migrating.
 EOF
 
-cat > dist/appcast.xml <<EOF
+cat > "$APPCAST" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
@@ -260,7 +266,7 @@ cat > dist/appcast.xml <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Embedded-only engine, booster for every torrent, GPL-3.0 compliance, security hardening and reliability fixes.]]></description>
+      <description><![CDATA[Engine and import reliability, verified Connection Booster writes, and signed update fixes.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"
@@ -269,7 +275,7 @@ cat > dist/appcast.xml <<EOF
   </channel>
 </rss>
 EOF
-xmllint --noout dist/appcast.xml
+xmllint --noout "$APPCAST"
 if [[ -x "$SIGN_TOOL" ]]; then
     "$SIGN_TOOL" --ed-key-file "$TMP_KEY" --verify "$DMG" "$SIGNATURE"
 fi
@@ -286,18 +292,20 @@ test -f "$MNT/Drift.app/Contents/Resources/ThirdPartyLicenses/libtorrent-LICENSE
 hdiutil detach "$MNT" -quiet
 MNT=""
 
-shasum -a 256 "$DMG" | tee "dist/Drift-$VERSION-arm64.dmg.sha256"
-shasum -a 256 "$ZIP" | tee "dist/Drift-$VERSION-arm64.zip.sha256"
+(
+    cd "$DIST_DIR"
+    shasum -a 256 "Drift-$VERSION-arm64.dmg" | tee "Drift-$VERSION-arm64.dmg.sha256"
+    shasum -a 256 "Drift-$VERSION-arm64.zip" | tee "Drift-$VERSION-arm64.zip.sha256"
+)
 echo
 echo "artifact:  $DMG"
 echo "zip:       $ZIP"
-echo "appcast:   dist/appcast.xml"
-echo "notes:     dist/release-notes-$VERSION.md"
+echo "appcast:   $APPCAST"
+echo "notes:     $NOTES"
 echo "signing:   ad-hoc (no Developer ID, no notarization — D20)"
 echo "gatekeeper: users must use System Settings → Privacy & Security → Open Anyway"
 echo
 echo "publish (requires explicit user confirmation — D16):"
-echo "  gh release create $TAG \"$DMG\" \"$ZIP\" dist/appcast.xml \\"
-echo "    dist/release-notes-$VERSION.md dist/Drift-$VERSION-arm64.dmg.sha256 \\"
-echo "    dist/Drift-$VERSION-arm64.zip.sha256 \\"
-echo "    --title \"Drift $VERSION\" --notes-file dist/release-notes-$VERSION.md"
+echo "  gh release create $TAG \"$DMG\" \"$ZIP\" \"$APPCAST\" \\"
+echo "    \"$NOTES\" \"$DMG.sha256\" \"$ZIP.sha256\" \\"
+echo "    --title \"Drift $VERSION\" --notes-file \"$NOTES\""

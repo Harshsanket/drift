@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import Drift
 
@@ -40,6 +41,15 @@ final class EmbeddedEngineTests: XCTestCase {
         XCTAssertTrue(embedded.isConnected)
         XCTAssertEqual(embedded.loadTorrents().count, 0)
 
+        let connection = try XCTUnwrap(embedded.currentConnection())
+        do {
+            _ = try await connection.request(EngineMessage(raw: ["op": "add", "magnet": "invalid"]))
+            XCTFail("An engine rejection must throw")
+        } catch EmbeddedEngineError.commandRejected {
+            let reply = try await connection.request(EngineMessage(raw: ["op": "list"]))
+            XCTAssertEqual(reply.raw["op"] as? String, "list")
+        }
+
         let hash = "0123456789abcdef0123456789abcdef01234567"
         let magnet = "magnet:?xt=urn:btih:\(hash)&dn=embedded-test"
         let placeholder = embedded.addTorrent(source: .magnetOrURL(magnet), options: AddOptions())
@@ -49,6 +59,8 @@ final class EmbeddedEngineTests: XCTestCase {
             embedded.loadTorrents().contains { $0.id == hash }
         }
         XCTAssertTrue(listed, "engine did not list the added magnet")
+        let peers = try await embedded.fetchPeers(for: hash)
+        XCTAssertTrue(peers.isEmpty)
 
         embedded.stop(ids: [hash])
         try await Task.sleep(nanoseconds: 200_000_000)
@@ -413,6 +425,39 @@ final class EmbeddedEngineTests: XCTestCase {
         _ = try await waitUntil(timeout: 10) { embedded.loadTorrents().isEmpty }
     }
 
+    func testStopsReadingOversizedTorrentMetadata() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drift-metadata-limit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        stateDir = directory
+        let localFile = directory.appendingPathComponent("too-large.torrent")
+        FileManager.default.createFile(atPath: localFile.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: localFile)
+        try handle.truncate(atOffset: UInt64(MetadataLimitURLProtocol.overLimit))
+        try handle.close()
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MetadataLimitURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let embedded = EmbeddedEngine(stateDir: directory, urlSession: session)
+        let sources: [AddSource] = [
+            .torrentFile(localFile),
+            .magnetOrURL("https://metadata-fixture.invalid/declared.torrent"),
+            .magnetOrURL("https://metadata-fixture.invalid/streamed.torrent"),
+        ]
+        for source in sources {
+            let rejected = expectation(description: "Oversized metadata rejected")
+            embedded.onCommandError = { message in
+                XCTAssertEqual(message, EmbeddedEngineError.metadataTooLarge.localizedDescription)
+                rejected.fulfill()
+            }
+            _ = embedded.addTorrent(source: source, options: AddOptions())
+            await fulfillment(of: [rejected], timeout: 15)
+            XCTAssertTrue(embedded.loadTorrents().isEmpty)
+        }
+    }
+
 
     func testImportsQBittorrentBackup() async throws {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -420,18 +465,18 @@ final class EmbeddedEngineTests: XCTestCase {
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
             throw XCTSkip("engine/build/drift-engine missing — run engine/build.sh first")
         }
-        let backup = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support/Drift/qbittorrent-test/qBittorrent/BT_backup")
-        let files = (try? FileManager.default.contentsOfDirectory(at: backup, includingPropertiesForKeys: nil)) ?? []
-        guard files.contains(where: { $0.pathExtension == "fastresume" }) else {
-            throw XCTSkip("no qBittorrent BT_backup fastresume fixture available")
-        }
-
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("drift-embedded-import-\(UUID().uuidString)", isDirectory: true)
         let downloadDir = dir.appendingPathComponent("downloads", isDirectory: true)
+        let backup = dir.appendingPathComponent("BT_backup", isDirectory: true)
         try FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
         stateDir = dir
+
+        let plainHash = try writeImportTorrent(named: "plain.bin", in: backup, withResume: false)
+        let resumeHash = try writeImportTorrent(named: "resume.bin", in: backup, withResume: true)
+        let expected = Set([plainHash, resumeHash])
+
         let socket = "/tmp/drift-embedded-\(UUID().uuidString.prefix(8)).sock"
         let embedded = EmbeddedEngine(stateDir: dir, socketPath: socket, binaryURL: binary)
         engine = embedded
@@ -442,12 +487,48 @@ final class EmbeddedEngineTests: XCTestCase {
             savePath: downloadDir.path,
             start: false
         )
-        XCTAssertGreaterThan(result.imported, 0)
-        let imported = try await waitUntil(timeout: 10) { !embedded.loadTorrents().isEmpty }
+        XCTAssertEqual(result.imported, 2)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertTrue(result.errors.isEmpty, "\(result.errors)")
+        let imported = try await waitUntil(timeout: 10) {
+            Set(embedded.loadTorrents().map(\.id)) == expected
+        }
         XCTAssertTrue(imported)
         for torrent in embedded.loadTorrents() {
             XCTAssertEqual(torrent.savePath, downloadDir.path)
+            XCTAssertEqual(torrent.status, .stopped)
+            XCTAssertFalse(torrent.autoManaged)
         }
+        let resumed = try XCTUnwrap(embedded.loadTorrents().first { $0.id == resumeHash })
+        XCTAssertEqual(resumed.name, "Imported")
+        XCTAssertEqual(resumed.category, "Imported")
+        XCTAssertEqual(resumed.tags, ["fixture"])
+
+        let duplicate = await embedded.importQbittorrent(backupPath: backup.path, savePath: downloadDir.path)
+        XCTAssertEqual(duplicate.imported, 0)
+        XCTAssertEqual(duplicate.skipped, 2)
+        XCTAssertTrue(duplicate.errors.isEmpty, "\(duplicate.errors)")
+    }
+
+    private func writeImportTorrent(named name: String, in directory: URL, withResume: Bool) throws -> String {
+        let pieceHash = Insecure.SHA1.hash(data: Data(repeating: 0, count: 1024))
+        var info = Data("d6:lengthi1024e4:name\(name.utf8.count):\(name)12:piece lengthi16384e6:pieces20:".utf8)
+        info.append(contentsOf: pieceHash)
+        info.append(contentsOf: "e".utf8)
+        let infoHash = Insecure.SHA1.hash(data: info)
+        let hash = infoHash.map { String(format: "%02x", $0) }.joined()
+        var torrent = Data("d4:info".utf8)
+        torrent.append(info)
+        torrent.append(contentsOf: "e".utf8)
+        try torrent.write(to: directory.appendingPathComponent("\(hash).torrent"))
+
+        if withResume {
+            var resume = Data("d12:auto_managedi1e11:file-format22:libtorrent resume file12:file-versioni1e9:info-hash20:".utf8)
+            resume.append(contentsOf: infoHash)
+            resume.append(contentsOf: "6:pausedi0e12:qBt-category8:Imported8:qBt-name8:Imported8:qBt-tagsl7:fixtureee".utf8)
+            try resume.write(to: directory.appendingPathComponent("\(hash).fastresume"))
+        }
+        return hash
     }
 
     func testFailedStartDoesNotBlockRetry() async throws {
@@ -481,6 +562,94 @@ final class EmbeddedEngineTests: XCTestCase {
         XCTAssertTrue(embedded.isConnected)
     }
 
+    @MainActor
+    func testBoostWritesThroughLibtorrentAndPreservesStoppedState() async throws {
+        let binary = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("engine/build/drift-engine")
+        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
+            throw XCTSkip("engine/build/drift-engine missing — run engine/build.sh first")
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drift-boost-\(UUID().uuidString)", isDirectory: true)
+        let download = dir.appendingPathComponent("downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: download, withIntermediateDirectories: true)
+        stateDir = dir
+        let socket = "/tmp/drift-boost-\(UUID().uuidString.prefix(8)).sock"
+        let embedded = EmbeddedEngine(stateDir: dir, socketPath: socket, binaryURL: binary)
+        engine = embedded
+        _ = try await embedded.start()
+
+        let payload = BoostFixtureURLProtocol.payload
+        let firstSize = BoostFixtureURLProtocol.firstSize
+        let secondSize = payload.count - firstSize
+        let pieceLength = 16_384
+        let files = "ld6:lengthi\(firstSize)e4:pathl5:a.bineed6:lengthi\(secondSize)e4:pathl5:b.bineee"
+        var info = Data("d5:files\(files)4:name5:boost12:piece lengthi\(pieceLength)e6:pieces40:".utf8)
+        info.append(contentsOf: Insecure.SHA1.hash(data: payload.prefix(pieceLength)))
+        info.append(contentsOf: Insecure.SHA1.hash(data: payload.dropFirst(pieceLength)))
+        info.append(UInt8(ascii: "e"))
+        let hash = Insecure.SHA1.hash(data: info).map { String(format: "%02x", $0) }.joined()
+        let torrent = dir.appendingPathComponent("boost.torrent")
+        try (Data("d4:info".utf8) + info + Data("e".utf8)).write(to: torrent)
+        let decoy = Data(repeating: 9, count: firstSize)
+        let decoyPath = download.appendingPathComponent("a.bin")
+        try decoy.write(to: decoyPath)
+        embedded.addTorrent(
+            source: .torrentFile(torrent), options: AddOptions(savePath: download.path, startAutomatically: false)
+        )
+
+        let deadline = ContinuousClock.now + .seconds(6)
+        while (try? await embedded.hasBoostPiece(id: hash, piece: 0)) == nil,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let initial = try await embedded.pieceStates(id: hash)
+        XCTAssertEqual(initial, [0, 0])
+        let mirror = "https://boost-fixture.example/mirror/"
+        let cancelled = TorrentBoostTask(engine: embedded, hash: hash, torrentName: "boost", extraMirror: mirror) {
+            XCTFail("A pre-cancelled boost must not create an HTTP session")
+            return URLSession(configuration: .ephemeral)
+        }
+        cancelled.start()
+        cancelled.cancel()
+        try await waitForBoost(cancelled)
+        XCTAssertEqual(cancelled.status, .failed)
+        XCTAssertEqual(cancelled.boostedPieces, 0)
+        XCTAssertEqual(embedded.loadTorrents().first { $0.id == hash }?.status, .stopped)
+
+        let task = TorrentBoostTask(engine: embedded, hash: hash, torrentName: "boost", extraMirror: mirror) {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [BoostFixtureURLProtocol.self]
+            return URLSession(configuration: configuration)
+        }
+        task.start()
+        try await waitForBoost(task)
+        XCTAssertEqual(task.status, .done, task.message)
+        XCTAssertEqual(task.boostedPieces, 2)
+        XCTAssertEqual(task.boostedBytes, Int64(payload.count))
+        let complete = try await embedded.pieceStates(id: hash)
+        XCTAssertEqual(complete, [1, 1])
+        let torrentDirectory = download.appendingPathComponent("boost", isDirectory: true)
+        XCTAssertEqual(try Data(contentsOf: torrentDirectory.appendingPathComponent("a.bin")), payload.prefix(firstSize))
+        XCTAssertEqual(try Data(contentsOf: torrentDirectory.appendingPathComponent("b.bin")), payload.dropFirst(firstSize))
+        XCTAssertEqual(try Data(contentsOf: decoyPath), decoy)
+        XCTAssertEqual(embedded.loadTorrents().first { $0.id == hash }?.status, .stopped)
+    }
+
+    @MainActor
+    private func waitForBoost(_ task: TorrentBoostTask) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while task.status == .planning || task.status == .boosting {
+            guard ContinuousClock.now < deadline else {
+                task.cancel()
+                XCTFail("The boost did not terminate")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
     private func waitUntil(
         timeout: TimeInterval,
         condition: @escaping () async -> Bool
@@ -492,4 +661,66 @@ final class EmbeddedEngineTests: XCTestCase {
         }
         return await condition()
     }
+}
+
+private final class BoostFixtureURLProtocol: URLProtocol {
+    static let payload = Data((0..<18_445).map { UInt8(truncatingIfNeeded: $0) })
+    static let firstSize = 6_000
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let header = request.value(forHTTPHeaderField: "Range"),
+              header.hasPrefix("bytes=") else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let file: Data
+        switch url.path() {
+        case "/mirror/boost/a.bin": file = Data(Self.payload.prefix(Self.firstSize))
+        case "/mirror/boost/b.bin": file = Data(Self.payload.dropFirst(Self.firstSize))
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
+            return
+        }
+        let offsets = header.dropFirst(6).split(separator: "-").compactMap { Int($0) }
+        guard offsets.count == 2, offsets[0] >= 0, offsets[0] <= offsets[1], offsets[1] < file.count else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let body = file.subdata(in: offsets[0]..<(offsets[1] + 1))
+        let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+            "Content-Range": "bytes \(offsets[0])-\(offsets[1])/\(file.count)",
+            "Content-Length": "\(body.count)",
+        ])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class MetadataLimitURLProtocol: URLProtocol {
+    static let overLimit = 20 * 1024 * 1024 + 1
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let declaresLength = url.lastPathComponent == "declared.torrent"
+        let headers = declaresLength ? ["Content-Length": String(Self.overLimit)] : nil
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !declaresLength {
+            let chunk = Data(repeating: 0, count: 1024 * 1024)
+            for _ in 0..<20 { client?.urlProtocol(self, didLoad: chunk) }
+            client?.urlProtocol(self, didLoad: Data([0]))
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

@@ -17,7 +17,7 @@ enum Bencode: Equatable, Sendable {
     }
 
     var stringValue: String? {
-        stringData.flatMap { String(data: $0, encoding: .isoLatin1) }
+        stringData.flatMap { String(data: $0, encoding: .utf8) ?? String(data: $0, encoding: .isoLatin1) }
     }
 
     var intValue: Int64? {
@@ -37,19 +37,22 @@ enum Bencode: Equatable, Sendable {
 
     static func decode(_ data: Data) throws -> Bencode {
         var cursor = 0
-        return try parse(data, &cursor)
+        let value = try parse(data, &cursor, depth: 0)
+        guard cursor == data.count else { throw BoostError.metaBad("trailing data") }
+        return value
     }
 
-    private static func parse(_ data: Data, _ cursor: inout Int) throws -> Bencode {
+    private static func parse(_ data: Data, _ cursor: inout Int, depth: Int) throws -> Bencode {
+        guard depth <= 64 else { throw BoostError.metaBad("nesting limit exceeded") }
         guard cursor < data.count else { throw BoostError.metaBad("truncated") }
-        let byte = data[cursor]
+        let byte = data[data.startIndex + cursor]
         switch byte {
         case UInt8(ascii: "d"):
             cursor += 1
             var dict: [String: Bencode] = [:]
-            while cursor < data.count, data[cursor] != UInt8(ascii: "e") {
+            while cursor < data.count, data[data.startIndex + cursor] != UInt8(ascii: "e") {
                 let key = try parseString(data, &cursor)
-                let value = try parse(data, &cursor)
+                let value = try parse(data, &cursor, depth: depth + 1)
                 let keyText = String(data: key, encoding: .isoLatin1) ?? ""
                 dict[keyText] = value
             }
@@ -59,8 +62,8 @@ enum Bencode: Equatable, Sendable {
         case UInt8(ascii: "l"):
             cursor += 1
             var list: [Bencode] = []
-            while cursor < data.count, data[cursor] != UInt8(ascii: "e") {
-                list.append(try parse(data, &cursor))
+            while cursor < data.count, data[data.startIndex + cursor] != UInt8(ascii: "e") {
+                list.append(try parse(data, &cursor, depth: depth + 1))
             }
             guard cursor < data.count else { throw BoostError.metaBad("truncated list") }
             cursor += 1
@@ -70,7 +73,7 @@ enum Bencode: Equatable, Sendable {
             guard let end = BencodeUt.findByte(UInt8(ascii: "e"), from: cursor, in: data) else {
                 throw BoostError.metaBad("unterminated int")
             }
-            let text = String(data: data.subdata(in: cursor..<end), encoding: .utf8) ?? ""
+            let text = String(decoding: data[(data.startIndex + cursor)..<(data.startIndex + end)], as: UTF8.self)
             guard BencodeUt.isInteger(text), let value = Int64(text) else {
                 throw BoostError.metaBad("bad int \(text)")
             }
@@ -85,7 +88,7 @@ enum Bencode: Equatable, Sendable {
         guard let colon = BencodeUt.findByte(UInt8(ascii: ":"), from: cursor, in: data) else {
             throw BoostError.metaBad("unterminated string length")
         }
-        let lengthText = String(data: data.subdata(in: cursor..<colon), encoding: .utf8) ?? ""
+        let lengthText = String(decoding: data[(data.startIndex + cursor)..<(data.startIndex + colon)], as: UTF8.self)
         guard let length = Int(lengthText), length >= 0, String(length) == lengthText else {
             throw BoostError.metaBad("bad string length \(lengthText)")
         }
@@ -94,7 +97,7 @@ enum Bencode: Equatable, Sendable {
             throw BoostError.metaBad("string exceeds input")
         }
         cursor = start + length
-        return data.subdata(in: start..<cursor)
+        return Data(data[(data.startIndex + start)..<(data.startIndex + cursor)])
     }
 }
 
@@ -137,11 +140,14 @@ enum BoostError: LocalizedError {
 // MARK: - Torrent metadata
 
 struct TorrentMeta: Sendable, Equatable {
+    static let maxPieceBytes = 16 * 1024 * 1024
+
     /// Files with their absolute byte offsets in the torrent payload space.
     struct FileInfo: Sendable, Equatable {
         var path: String
         var length: Int64
         var offset: Int64
+        var isPadding = false
     }
 
     /// One contiguous run of piece bytes mapped into a specific file.
@@ -158,6 +164,7 @@ struct TorrentMeta: Sendable, Equatable {
     let pieceData: Data
     let totalLength: Int64
     let files: [FileInfo]
+    let isMultiFile: Bool
     /// BEP-19 url-list entries. May be empty even when qB-level webseeds
     /// exist; sources union both at boost time.
     let urlList: [String]
@@ -174,6 +181,9 @@ struct TorrentMeta: Sendable, Equatable {
         guard let pieceLength = info["piece length"]?.intValue, pieceLength > 0 else {
             throw BoostError.metaBad("missing piece length")
         }
+        guard pieceLength <= Int64(maxPieceBytes) else {
+            throw BoostError.unsupported("Boost supports pieces up to 16 MiB")
+        }
         guard let rawPieces = info["pieces"]?.stringData else {
             if info["file tree"]?.dictValue != nil {
                 throw BoostError.unsupported("BitTorrent v2 torrents can't be piece-boosted yet")
@@ -185,24 +195,42 @@ struct TorrentMeta: Sendable, Equatable {
         }
         let pieceCount = rawPieces.count / 20
         let name = info["name.utf-8"]?.stringValue ?? info["name"]?.stringValue ?? ""
+        guard validPathComponent(name) else { throw BoostError.metaBad("invalid torrent name") }
         var files: [FileInfo] = []
         var total: Int64 = 0
+        let isMultiFile: Bool
         if let topLevel = info["length"]?.intValue {
+            isMultiFile = false
             files = [FileInfo(path: name, length: topLevel, offset: 0)]
             total = topLevel
         } else if let entries = info["files"]?.listValue {
+            isMultiFile = true
             for entry in entries {
-                guard let dict = entry.dictValue, let length = dict["length"]?.intValue else { continue }
+                guard let dict = entry.dictValue, let length = dict["length"]?.intValue, length >= 0 else {
+                    throw BoostError.metaBad("invalid file length")
+                }
                 let pathParts = (dict["path.utf-8"] ?? dict["path"])?.listValue ?? []
-                let relative = pathParts.compactMap { $0.stringValue }.joined(separator: "/")
-                files.append(FileInfo(path: relative, length: length, offset: total))
-                total += length
+                let components = pathParts.compactMap(\.stringValue)
+                guard !components.isEmpty, components.count == pathParts.count,
+                      components.allSatisfy(validPathComponent) else {
+                    throw BoostError.metaBad("invalid file path")
+                }
+                let (nextOffset, overflow) = total.addingReportingOverflow(length)
+                guard !overflow else { throw BoostError.metaBad("file lengths exceed supported size") }
+                files.append(FileInfo(
+                    path: components.joined(separator: "/"), length: length, offset: total,
+                    isPadding: dict["attr"]?.stringValue?.contains("p") == true
+                ))
+                total = nextOffset
             }
         } else {
             throw BoostError.metaBad("unknown info layout")
         }
         guard total > 0, !files.isEmpty else {
             throw BoostError.metaBad("no files")
+        }
+        guard (total - 1) / pieceLength + 1 == Int64(pieceCount) else {
+            throw BoostError.metaBad("piece count does not match file lengths")
         }
         var urlList: [String] = []
         if let seeds = root["url-list"] {
@@ -220,30 +248,48 @@ struct TorrentMeta: Sendable, Equatable {
             pieceData: rawPieces,
             totalLength: total,
             files: files,
+            isMultiFile: isMultiFile,
             urlList: urlList,
             isV2: isV2
         )
     }
 
+    private static func validPathComponent(_ component: String) -> Bool {
+        !component.isEmpty && component != "." && component != ".."
+            && !component.contains("/") && !component.contains("\\") && !component.contains("\0")
+    }
+
     func pieceHash(_ index: Int) -> Data {
+        guard (0..<pieceCount).contains(index) else { return Data() }
         let start = index * 20
-        guard start >= 0, start + 20 <= pieceData.count else { return Data() }
         return pieceData.subdata(in: start..<start + 20)
     }
 
     /// Piece payload length (last piece may be short).
     func pieceLengthFor(_ index: Int) -> Int64 {
+        guard (0..<pieceCount).contains(index) else { return 0 }
         let start = Int64(index) * pieceLength
         return min(pieceLength, max(0, totalLength - start))
     }
 
     /// Contiguous runs of piece bytes mapped into the file table.
     func spans(forPiece index: Int) -> [PieceSpan] {
+        guard (0..<pieceCount).contains(index) else { return [] }
         let pieceStart = Int64(index) * pieceLength
         let pieceEnd = pieceStart + pieceLengthFor(index)
         guard pieceEnd > pieceStart else { return [] }
         var out: [PieceSpan] = []
-        for (slot, file) in files.enumerated() {
+        var lowerFile = 0
+        var upperFile = files.count
+        while lowerFile < upperFile {
+            let middle = (lowerFile + upperFile) / 2
+            let file = files[middle]
+            if file.offset + file.length <= pieceStart { lowerFile = middle + 1 }
+            else { upperFile = middle }
+        }
+        for slot in lowerFile..<files.count {
+            let file = files[slot]
+            if file.offset >= pieceEnd { break }
             let fileEnd = file.offset + file.length
             let lower = max(pieceStart, file.offset)
             let upper = min(pieceEnd, fileEnd)
@@ -259,21 +305,105 @@ struct TorrentMeta: Sendable, Equatable {
     }
 }
 
+// MARK: - HTTP sources
+
+enum TorrentBoostSource: Hashable, Sendable {
+    /// A BEP 19 web seed, or a user-supplied mirror directory.
+    case webSeed(URL)
+    /// A mirror containing the whole v1 payload in order, including any pad bytes.
+    case payload(URL)
+
+    struct Range: Sendable, Equatable {
+        var url: URL
+        var offset: Int64
+        var length: Int64
+        var fileLength: Int64
+        var pieceOffset: Int
+
+        var end: Int64 { offset + length - 1 }
+
+        func matches(_ response: HTTPURLResponse) -> Bool {
+            guard response.statusCode == 206,
+                  let contentRange = response.value(forHTTPHeaderField: "Content-Range")?.lowercased(),
+                  contentRange == "bytes \(offset)-\(end)/\(fileLength)" ||
+                    contentRange == "bytes \(offset)-\(end)/*"
+            else { return false }
+            return response.expectedContentLength < 0 || response.expectedContentLength == length
+        }
+    }
+
+    static func url(_ text: String) -> URL? {
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host != nil
+        else { return nil }
+        return url
+    }
+
+    static func mirror(_ url: URL) -> TorrentBoostSource {
+        url.path().hasSuffix("/") ? .webSeed(url) : .payload(url)
+    }
+
+    func ranges(for index: Int, meta: TorrentMeta) -> [Range]? {
+        guard (0..<meta.pieceCount).contains(index) else { return nil }
+        switch self {
+        case .payload(let url):
+            return [Range(
+                url: url, offset: Int64(index) * meta.pieceLength,
+                length: meta.pieceLengthFor(index), fileLength: meta.totalLength, pieceOffset: 0
+            )]
+        case .webSeed(let base):
+            var ranges: [Range] = []
+            for span in meta.spans(forPiece: index) {
+                let file = meta.files[span.fileIndex]
+                // BEP 19 pad files are virtual zero bytes and need no HTTP request.
+                if file.isPadding { continue }
+                let url: URL?
+                if meta.isMultiFile {
+                    url = Self.appending([meta.name] + file.path.components(separatedBy: "/"), to: base)
+                } else if base.path().hasSuffix("/") {
+                    url = Self.appending([file.path], to: base)
+                } else {
+                    url = base
+                }
+                guard let url else { return nil }
+                ranges.append(Range(
+                    url: url, offset: span.fileOffset, length: span.length,
+                    fileLength: file.length, pieceOffset: Int(span.pieceOffset)
+                ))
+            }
+            return ranges
+        }
+    }
+
+    private static func appending(_ path: [String], to base: URL) -> URL? {
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))
+        let encoded = path.compactMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }
+        guard encoded.count == path.count else { return nil }
+        let separator = components.percentEncodedPath.hasSuffix("/") ? "" : "/"
+        components.percentEncodedPath += separator + encoded.joined(separator: "/")
+        return components.url
+    }
+}
+
 // MARK: - Boost task
 
-/// Accelerates one downloading torrent: pauses it in the embedded engine, fetches
-/// missing pieces by byte range from HTTP sources (web seeds and/or an
-/// optional mirror URL), verifies every piece against the .torrent SHA-1,
-/// writes verified bytes into place, then rechecks and resumes.
+/// Fetches missing pieces from HTTP and submits verified bytes to libtorrent.
+/// The engine writes through its existing layout and checks that each piece lands.
 @MainActor
 @Observable
 final class TorrentBoostTask: Identifiable {
     enum Status: String {
         case planning
         case boosting
-        case finishing
         case done
         case failed
+    }
+
+    private enum PieceResult {
+        case added(bytes: Int)
+        case alreadyPresent
+        case unavailable
     }
 
     let id = UUID()
@@ -289,177 +419,136 @@ final class TorrentBoostTask: Identifiable {
     private(set) var sourceCount = 0
 
     private let engine: any TorrentEngine
-    private let savePath: String
     private let extraMirror: String?
-    private var meta: TorrentMeta?
-    private var stopped = false
-    private var handleCache: [Int: FileHandle] = [:]
+    private let makeSession: () throws -> URLSession
     private var speedMarkDate = Date()
     private var speedMarkBytes: Int64 = 0
     private var runTask: Task<Void, Never>?
 
     init(
-        engine: any TorrentEngine,
-        hash: String,
-        torrentName: String,
-        savePath: String,
-        extraMirror: String? = nil
+        engine: any TorrentEngine, hash: String, torrentName: String, extraMirror: String? = nil,
+        makeSession: (() throws -> URLSession)? = nil
     ) {
         self.engine = engine
         self.hash = hash
         self.torrentName = torrentName
-        self.savePath = savePath
         self.extraMirror = extraMirror
+        self.makeSession = makeSession ?? Self.makeHTTPRangeSession
     }
 
     func start() {
-        guard status == .planning else { return }
+        guard status == .planning, runTask == nil else { return }
         runTask = Task { await run() }
     }
 
     func cancel() {
-        stopped = true
         runTask?.cancel()
-        status = .failed
-        message = "Boost cancelled; torrent resumed"
-        Task { await unwind(abort: true) }
     }
-
-    // MARK: Orchestrator
 
     private func run() async {
+        defer {
+            liveSpeedBps = 0
+            runTask = nil
+        }
         do {
+            try Task.checkCancellation()
             let export = try await engine.torrentExportData(id: hash)
-            let decoded = try TorrentMeta.decode(export)
-            var sources: [String] = []
-            if let extraMirror { sources.append(extraMirror) }
-            sources.append(contentsOf: decoded.urlList)
-            for seed in await engine.webSeedURLs(id: hash) where !sources.contains(seed) {
-                sources.append(seed)
+            let meta = try TorrentMeta.decode(export)
+            var sources: [TorrentBoostSource] = []
+            if let extraMirror, let url = TorrentBoostSource.url(extraMirror) {
+                sources.append(.mirror(url))
             }
-            sources = sources.filter { url in
-                guard let parsed = URL(string: url),
-                      let scheme = parsed.scheme?.lowercased()
-                else { return false }
-                return scheme == "http" || scheme == "https"
+            let webSeeds = await engine.webSeedURLs(id: hash)
+            for seed in webSeeds + meta.urlList {
+                if let url = TorrentBoostSource.url(seed), !sources.contains(.webSeed(url)) {
+                    sources.append(.webSeed(url))
+                }
             }
             guard !sources.isEmpty else { throw BoostError.noSources }
+
+            let states = try await engine.pieceStates(id: hash)
+            guard states.count == meta.pieceCount else {
+                throw BoostError.torrentState("The piece bitmap does not match the torrent metadata")
+            }
+            let missing = states.indices.filter { states[$0] == 0 }
+            totalMissing = missing.count
             sourceCount = sources.count
-            meta = decoded
+            try Task.checkCancellation()
+            guard !missing.isEmpty else {
+                message = "All pieces are already present"
+                status = .done
+                return
+            }
+
+            let session = try makeSession()
+            defer { session.invalidateAndCancel() }
 
             status = .boosting
-            engine.stop(ids: [hash])
-            writeProbeLog("[boost] paused \(hash) sources=\(sources.count)")
-            try await waitForPause()
-
-            var stalledBatches = 0
-            while !stopped {
-                let missing = try await collectMissing()
-                totalMissing = missing.count
-                if missing.isEmpty {
-                    if boostedPieces == 0 { message = "Nothing to boost — fully downloaded" }
-                    break
-                }
-                let batch = Array(missing.prefix(8))
-                let pieceResults = await fetchBatch(pieces: batch, sources: sources)
-                var landed = 0
-                for (piece, data) in pieceResults {
-                    if let data {
-                        writeVerifiedPiece(piece: piece, data: data)
-                        landed += 1
-                    }
-                }
-                if landed == 0 {
-                    stalledBatches += 1
-                    if stalledBatches >= 2 {
-                        message = "Sources kept failing — resuming the torrent normally"
-                        break
-                    }
-                    try? await Task.sleep(for: .seconds(1))
-                } else {
-                    stalledBatches = 0
+            let parallelism = max(1, min(
+                BoosterSettings.shared.streamCount, TorrentMeta.maxPieceBytes / Int(meta.pieceLength)
+            ))
+            var unresolved = 0
+            var batchesWithoutProgress = 0
+            for start in stride(from: 0, to: missing.count, by: parallelism) {
+                try Task.checkCancellation()
+                let batch = missing[start..<min(start + parallelism, missing.count)]
+                let unavailable = try await processBatch(batch, meta: meta, sources: sources, session: session)
+                try Task.checkCancellation()
+                unresolved += unavailable
+                batchesWithoutProgress = unavailable == batch.count ? batchesWithoutProgress + 1 : 0
+                if batchesWithoutProgress == 2 {
+                    throw BoostError.torrentState("No source provided usable pieces in two consecutive batches")
                 }
             }
-            guard !stopped else { return }
-            await unwind(abort: false)
+            if boostedPieces == 0, unresolved > 0 {
+                throw BoostError.torrentState("No source provided usable pieces")
+            }
+            message = unresolved == 0
+                ? "Boosted \(boostedPieces) pieces"
+                : "Boosted \(boostedPieces) pieces · \(unresolved) unavailable from HTTP sources"
+            status = .done
         } catch {
-            if !stopped {
-                message = error.localizedDescription
-                status = .failed
-            }
-            await unwind(abort: true)
+            message = Task.isCancelled ? "Boost cancelled" : error.localizedDescription
+            status = .failed
         }
     }
 
-    private func fetchBatch(
-        pieces: [Int], sources: [String]
-    ) async -> [(piece: Int, data: Data?)] {
-        guard let meta else { return [] }
-        return await withTaskGroup(
-            of: (piece: Int, data: Data?).self,
-            returning: [(piece: Int, data: Data?)].self
-        ) { group in
+    private static func makeHTTPRangeSession() throws -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 90
+        configuration.allowsCellularAccess = BoosterSettings.shared.allowCellular
+        return try TunnelProxy.makeSession(configuration)
+    }
+
+    private func processBatch(
+        _ pieces: ArraySlice<Int>, meta: TorrentMeta, sources: [TorrentBoostSource], session: URLSession
+    ) async throws -> Int {
+        try await withThrowingTaskGroup(of: PieceResult.self, returning: Int.self) { [engine, hash] group in
             for piece in pieces {
-                group.addTask { () -> (piece: Int, data: Data?) in
-                    let data = await TorrentBoostTask.fetchPieceVerified(
-                        meta: meta, index: piece, sources: sources
+                group.addTask {
+                    try await Self.fetchAndSubmit(
+                        piece: piece, meta: meta, sources: sources, session: session,
+                        engine: engine, hash: hash
                     )
-                    return (piece, data)
                 }
             }
-            var results: [(piece: Int, data: Data?)] = []
-            for await result in group { results.append(result) }
-            return results
-        }
-    }
-
-    private func waitForPause() async throws {
-        for _ in 0..<20 {
-            if stopped { return }
-            if let summary = engine.loadTorrents().first(where: { $0.id == hash }),
-               summary.status == .stopped || summary.status == .completed {
-                try? await Task.sleep(for: .milliseconds(300))
-                return
+            var unavailable = 0
+            for try await result in group {
+                switch result {
+                case .added(let bytes): recordPiece(bytes: bytes)
+                case .alreadyPresent: break
+                case .unavailable: unavailable += 1
+                }
             }
-            try? await Task.sleep(for: .milliseconds(250))
+            return unavailable
         }
-        throw BoostError.torrentState("Could not pause the torrent in the engine")
     }
 
-    private func collectMissing() async throws -> [Int] {
-        guard let meta else { return [] }
-        let states = try await engine.pieceStates(id: hash)
-        guard states.count == meta.pieceCount else {
-            throw BoostError.torrentState("piece bitmap size mismatch (\(states.count) vs \(meta.pieceCount))")
-        }
-        var missing: [Int] = []
-        for (index, state) in states.enumerated() where state == 0 {
-            missing.append(index)
-        }
-        return missing
-    }
-
-    private func writeVerifiedPiece(piece: Int, data: Data) {
-        guard let meta else { return }
-        let expected = Int(meta.pieceLengthFor(piece))
-        guard data.count == expected else {
-            message = "piece \(piece) had \(data.count)/\(expected) bytes; discarded"
-            return
-        }
-        for span in meta.spans(forPiece: piece) {
-            guard let handle = handleFor(fileIndex: span.fileIndex) else { return }
-            let sliceStart = Int(span.pieceOffset)
-            let slice = data.subdata(in: sliceStart..<sliceStart + Int(span.length))
-            do {
-                try handle.seek(toOffset: UInt64(span.fileOffset))
-                try handle.write(contentsOf: slice)
-            } catch {
-                message = "write failed: \(error.localizedDescription)"
-                return
-            }
-        }
+    private func recordPiece(bytes: Int) {
         boostedPieces += 1
-        boostedBytes += Int64(data.count)
+        boostedBytes += Int64(bytes)
+        speedMarkBytes += Int64(bytes)
         let now = Date()
         let interval = now.timeIntervalSince(speedMarkDate)
         if interval > 0.4 {
@@ -467,96 +556,71 @@ final class TorrentBoostTask: Identifiable {
             speedMarkBytes = 0
             speedMarkDate = now
         }
-        speedMarkBytes += Int64(data.count)
     }
 
-    private func handleFor(fileIndex: Int) -> FileHandle? {
-        if let cached = handleCache[fileIndex] { return cached }
-        guard let meta, fileIndex < meta.files.count else { return nil }
-        let file = meta.files[fileIndex]
-        let base = canonicalSaveRoot
-        var candidates = [base.appendingPathComponent(file.path)]
-        if !meta.name.isEmpty, !file.path.hasPrefix("\(meta.name)/") {
-            candidates.append(base.appendingPathComponent(meta.name).appendingPathComponent(file.path))
-        }
-        for candidate in candidates {
-            guard FileGateway.verdictForPieceWrite(
-                candidate: candidate, saveRoot: base
-            ) == .allowed else { continue }
-            guard let handle = try? FileHandle(forUpdating: candidate) else { continue }
-            handleCache[fileIndex] = handle
-            return handle
-        }
-        message = "target file missing: \(file.path)"
-        return nil
-    }
-
-    /// Canonicalized root every piece write is pinned against.
-    private var canonicalSaveRoot: URL {
-        FileGateway.canonicalized(savePath.isEmpty ? "." : savePath)
-    }
-
-    private func unwind(abort: Bool) async {
-        for (_, handle) in handleCache { try? handle.close() }
-        handleCache.removeAll()
-        guard !unwound else { return }
-        unwound = true
-        if abort {
-            engine.start(ids: [hash])
-            if status != .done { status = .failed }
-        } else {
-            status = .finishing
-            engine.recheck(ids: [hash])
-            try? await Task.sleep(for: .milliseconds(800))
-            engine.start(ids: [hash])
-            status = .done
-            if message.isEmpty { message = "Boosted \(boostedPieces) pieces" }
-        }
-    }
-
-    private var unwound = false
-
-    // MARK: Piece fetcher
-
-    private nonisolated static func fetchPieceVerified(
-        meta: TorrentMeta, index: Int, sources: [String]
-    ) async -> Data? {
-        let expected = meta.pieceHash(index)
-        guard !expected.isEmpty else { return nil }
-        let start = Int64(index) * meta.pieceLength
-        let end = start + meta.pieceLengthFor(index) - 1
-        expectLoop: for source in sources {
-            if Task.isCancelled { return nil }
-            guard let url = URL(string: source) else { continue }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 45
-            request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-            do {
-                let session = agentSession()
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse,
-                      http.statusCode == 200 || http.statusCode == 206
-                else { continue }
-                let wanted = Int(end - start + 1)
-                let payload = data.count > wanted ? data.prefix(wanted) : data
-                if Data(payload).count != wanted { continue }
-                let digest = Data(Insecure.SHA1.hash(data: payload))
-                if digest == expected {
-                    return Data(payload)
-                }
-                writeProbeLog("[boost] piece \(index) hash mismatch at \(source.prefix(80))")
-            } catch {
+    private nonisolated static func fetchAndSubmit(
+        piece: Int, meta: TorrentMeta, sources: [TorrentBoostSource], session: URLSession,
+        engine: any TorrentEngine, hash: String
+    ) async throws -> PieceResult {
+        // A peer can fill the same piece while the HTTP transfer is in progress.
+        if try await engine.hasBoostPiece(id: hash, piece: piece) { return .alreadyPresent }
+        for source in sources {
+            try Task.checkCancellation()
+            guard let data = try await fetchPiece(piece, meta: meta, source: source, session: session) else {
                 continue
             }
+            try Task.checkCancellation()
+            guard try await engine.submitBoostPiece(id: hash, piece: piece, data: data) else {
+                return .alreadyPresent
+            }
+            let deadline = ContinuousClock.now + .seconds(15)
+            repeat {
+                try Task.checkCancellation()
+                if try await engine.hasBoostPiece(id: hash, piece: piece) { return .added(bytes: data.count) }
+                try await Task.sleep(for: .milliseconds(150))
+            } while ContinuousClock.now < deadline
+            throw BoostError.torrentState("The engine did not confirm writing piece \(piece)")
         }
-        return nil
+        return .unavailable
     }
 
-    private nonisolated static func agentSession() -> URLSession {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 180
-        TunnelProxy.apply(to: configuration)
-        return URLSession(configuration: configuration)
+    private nonisolated static func fetchPiece(
+        _ index: Int, meta: TorrentMeta, source: TorrentBoostSource, session: URLSession
+    ) async throws -> Data? {
+        guard let ranges = source.ranges(for: index, meta: meta) else { return nil }
+        var piece = Data(count: Int(meta.pieceLengthFor(index)))
+        do {
+            for range in ranges {
+                let data = try await fetchRange(range, using: session)
+                piece.replaceSubrange(range.pieceOffset..<(range.pieceOffset + data.count), with: data)
+            }
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+        return Data(Insecure.SHA1.hash(data: piece)) == meta.pieceHash(index) ? piece : nil
+    }
+
+    nonisolated static func fetchRange(_ range: TorrentBoostSource.Range, using session: URLSession) async throws -> Data {
+        var request = URLRequest(url: range.url)
+        request.setValue("bytes=\(range.offset)-\(range.end)", forHTTPHeaderField: "Range")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let response = response as? HTTPURLResponse, range.matches(response) else {
+            throw BoostError.torrentState("The source did not return the requested byte range")
+        }
+        var data = Data()
+        data.reserveCapacity(Int(range.length))
+        for try await byte in bytes {
+            guard data.count < range.length else {
+                throw BoostError.torrentState("The source returned too many bytes")
+            }
+            data.append(byte)
+        }
+        guard data.count == range.length else {
+            throw BoostError.torrentState("The source returned a short byte range")
+        }
+        return data
     }
 }

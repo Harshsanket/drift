@@ -1,0 +1,35 @@
+name: macOS CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Install engine dependencies
+        run: brew install boost cmake openssl@3
+      - name: Build the embedded engine
+        run: ./engine/build.sh
+      - name: Test Swift app and engine integration
+        run: swift test --arch arm64
+      - name: Package and verify the development bundle
+        run: |
+          swift build --arch arm64
+          ./Scripts/package-dev-app.sh
+          app=.build/Drift.app
+          test -x "$app/Contents/MacOS/drift-tunnel-helper"
+          test -d "$app/Contents/Frameworks/PartoutNative.framework"
+          test -d "$app/Contents/Frameworks/Sparkle.framework"
+          codesign --verify --deep --strict "$app"
+          state=$(mktemp -d "${RUNNER_TEMP}/drift-selftest.XXXXXX")
+          "$app/Contents/MacOS/drift-engine" --selftest --state-dir "$state"

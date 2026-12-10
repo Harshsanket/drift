@@ -7,7 +7,10 @@ cd "$(dirname "$0")"
 
 # Reproducible checkout: libtorrent needs only its try_signal dependency in
 # this build configuration (webtorrent is off). No-op when already present.
-if [ -d ../.git ]; then
+if [ -e ../.git ]; then
+  if [ ! -f third_party/libtorrent/CMakeLists.txt ]; then
+    git -C .. submodule update --init --depth 1 engine/third_party/libtorrent
+  fi
   git -C third_party/libtorrent submodule update --init --depth 1 deps/try_signal
 fi
 
@@ -21,7 +24,8 @@ cmake -S . -B "$BUILD_DIR" \
   -DBOOST_ROOT=/opt/homebrew \
   -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3
 
-cmake --build "$BUILD_DIR" --config "$CONFIG" --parallel
+# Bound compiler memory on a fresh build and honor a caller's chosen limit.
+cmake --build "$BUILD_DIR" --config "$CONFIG" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 
 echo "built: $BUILD_DIR/drift-engine"
 "$BUILD_DIR/drift-engine" --version

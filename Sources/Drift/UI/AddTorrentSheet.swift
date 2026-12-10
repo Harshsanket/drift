@@ -13,7 +13,6 @@ struct AddTorrentSheet: View {
     @State private var showDestinationImporter = false
 
     @State private var startTorrent = true
-    @State private var skipChecking = false
     @State private var sequentialDownload = false
     @State private var firstLastPiecePriority = false
     @State private var autoManaged = true
@@ -34,6 +33,10 @@ struct AddTorrentSheet: View {
         return lower.hasPrefix("magnet:")
             || lower.hasPrefix("http://")
             || lower.hasPrefix("https://")
+    }
+
+    private var supportsContentLayout: Bool {
+        sourceFile != nil || (textIsValid && !trimmed.lowercased().hasPrefix("magnet:"))
     }
 
     private var showValidationError: Bool {
@@ -118,10 +121,9 @@ struct AddTorrentSheet: View {
                             category: selectedCategory,
                             tags: tags,
                             startAutomatically: startTorrent,
-                            skipChecking: skipChecking,
                             sequentialDownload: sequentialDownload,
                             firstLastPiecePriority: firstLastPiecePriority,
-                            contentLayout: contentLayout,
+                            contentLayout: supportsContentLayout ? contentLayout : .original,
                             autoManaged: autoManaged
                         )
                     )
@@ -189,18 +191,20 @@ struct AddTorrentSheet: View {
                     Spacer()
                 }
             }
-            GridRow {
-                Text("Layout")
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Picker("Content layout", selection: $contentLayout) {
-                        ForEach(ContentLayout.allCases, id: \.self) { layout in
-                            Text(layout.label).tag(layout)
+            if supportsContentLayout {
+                GridRow {
+                    Text("Layout")
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Picker("Content layout", selection: $contentLayout) {
+                            ForEach(ContentLayout.allCases, id: \.self) { layout in
+                                Text(layout.label).tag(layout)
+                            }
                         }
+                        .labelsHidden()
+                        .fixedSize()
+                        Spacer()
                     }
-                    .labelsHidden()
-                    .fixedSize()
-                    Spacer()
                 }
             }
             GridRow(alignment: .top) {
@@ -211,7 +215,6 @@ struct AddTorrentSheet: View {
                     Toggle("Automatic torrent management", isOn: $autoManaged)
                     Toggle("Sequential download", isOn: $sequentialDownload)
                     Toggle("First & last piece priority", isOn: $firstLastPiecePriority)
-                    Toggle("Skip hash check", isOn: $skipChecking)
                 }
             }
         }

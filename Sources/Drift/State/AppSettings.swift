@@ -90,24 +90,28 @@ final class AppSettings {
 
     /// Update feed (appcast.xml root URL). Release builds publish the appcast
     /// as a GitHub Release asset; clearing the field disables Sparkle checks.
-    static let defaultUpdateFeedURL =
+    nonisolated static let defaultUpdateFeedURL =
         "https://github.com/Harshsanket/drift/releases/latest/download/appcast.xml"
 
-    var updateFeedURL: String =
-        UserDefaults.standard.string(forKey: "update.feedURL") ?? AppSettings.defaultUpdateFeedURL {
+    nonisolated static func savedUpdateFeed(in defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: "update.feedURL") ?? defaultUpdateFeedURL
+    }
+
+    var updateFeedURL: String = AppSettings.savedUpdateFeed() {
         didSet {
             UserDefaults.standard.set(updateFeedURL, forKey: "update.feedURL")
             writeProbeLog("[settings] updateFeedURL set=\(!updateFeedURL.isEmpty)")
         }
     }
 
-    /// Auto-update behind the user's decision surface. Default ON per plan;
-    /// Sparkle still requires a valid EdDSA signature before anything runs.
+    /// Whether Sparkle schedules signed update checks in the background.
     var updateAuto: Bool =
         UserDefaults.standard.object(forKey: "update.auto") as? Bool ?? true {
         didSet {
+            guard oldValue != updateAuto else { return }
             UserDefaults.standard.set(updateAuto, forKey: "update.auto")
             writeProbeLog("[settings] updateAuto=\(updateAuto ? "on" : "off")")
+            UpdateService.shared.automaticChecksChanged()
         }
     }
 }

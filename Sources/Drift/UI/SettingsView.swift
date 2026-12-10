@@ -192,7 +192,7 @@ struct SettingsView: View {
                         .multilineTextAlignment(.trailing)
                 }
                 Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
-                Text("Torrent mode: boosts any incomplete torrent by fetching missing pieces in parallel over HTTP. A torrent's web seeds are used automatically; if it has none, Drift asks for a direct HTTP(S) mirror URL. Every piece is verified against the .torrent SHA-1 before writing, then the torrent is rechecked. A torrent with neither a web seed nor a mirror has no HTTP source to boost — libtorrent's peer engine remains the only download path.")
+                Text("Torrent mode fetches missing pieces over HTTP from a BEP 19 web seed or mirror. It supports BitTorrent v1 and hybrid torrents with pieces up to 16 MiB. The torrent engine writes the verified pieces while keeping the torrent's existing run state.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 .onChange(of: booster.mode) { persistBooster() }
@@ -301,7 +301,6 @@ struct SettingsView: View {
                 step: 5
             )
         }
-        Toggle("Ban unknown clients from China", isOn: $leech.config.banUnknownCountry)
         Toggle("Ban BitTorrent media players", isOn: $leech.config.banMediaPlayers)
 
         DisclosureGroup("Pattern lists & whitelist") {
@@ -452,7 +451,7 @@ struct SettingsView: View {
             }
         }
 
-        Text("The tunnel currently covers Drift's HTTP requests (external search, booster downloads and update checks). It does not route torrent peer traffic yet; torrents use the embedded engine's direct connection. A private utun interface is used inside this app alone; no system routes or DNS are changed. Starting requires your admin password once. WireGuard profiles carry their interface address; OpenVPN profiles need a static `ifconfig` directive in the config. For servers requiring auth-user-pass, include the credentials inline in the profile.")
+        Text("The tunnel covers external search, HTTP torrent adds, Booster downloads, and GitHub release checks. New requests require a connected tunnel while it is enabled. Local destinations and torrent peers use the host network. Signed Sparkle updates are available when the tunnel is off. Starting the tunnel requires admin approval.")
             .font(.caption)
             .foregroundStyle(.secondary)
     }
@@ -535,8 +534,9 @@ struct SettingsView: View {
             HStack(spacing: 10) {
                 TextField("Appcast feed URL (appcast.xml)", text: $app.updateFeedURL)
                     .textFieldStyle(.roundedBorder)
-                Button("Check") {
-                    UpdateService.shared.check(userInitiated: true)
+                    .onSubmit { UpdateService.shared.start() }
+                Button("Check signed updates") {
+                    UpdateService.shared.check()
                     updatePromptVisible = true
                 }
                 .disabled(app.updateFeedURL.isEmpty)
@@ -547,13 +547,12 @@ struct SettingsView: View {
                 .help("Re-hash the running bundle against its release manifest")
             }
 
-            Toggle("Install verified updates automatically", isOn: $app.updateAuto)
+            Toggle("Check for signed updates automatically", isOn: $app.updateAuto)
 
             Text("""
-                Updates are only ever installed after an EdDSA signature \
-                check against the release key (Ed25519, identical to \
-                Sparkle's signing). With no feed configured the app checks \
-                nothing and reports that honestly.
+                Sparkle verifies update packages against the release key. \
+                Signed checks pause while Drift’s HTTP tunnel is enabled. \
+                Clear the feed URL to disable signed checks.
                 """)
                 .font(.caption)
                 .foregroundStyle(.secondary)

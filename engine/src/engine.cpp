@@ -8,6 +8,7 @@
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/announce_entry.hpp>
 #include <libtorrent/bdecode.hpp>
+#include <libtorrent/hasher.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/peer_info.hpp>
 #include <libtorrent/read_resume_data.hpp>
@@ -23,6 +24,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -32,6 +35,19 @@ namespace {
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
+constexpr std::size_t kMaxTorrentMetadataBytes = 20u * 1024 * 1024;
+constexpr std::size_t kMaxImportedResumeBytes = 64u * 1024 * 1024;
+
+std::optional<std::string> readBoundedFile(fs::path const& path, std::size_t limit) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return std::nullopt;
+  auto const size = in.tellg();
+  if (size < 0 || static_cast<std::size_t>(size) > limit) return std::nullopt;
+  std::string bytes(static_cast<std::size_t>(size), '\0');
+  in.seekg(0);
+  if (!in.read(bytes.data(), size)) return std::nullopt;
+  return bytes;
+}
 
 std::string nowStamp() {
   auto const now = std::chrono::system_clock::now();
@@ -300,8 +316,25 @@ std::string Engine::resumePath(std::string const& hash) const {
   return (fs::path(stateDir_) / "resume" / (hash + ".fastresume")).string();
 }
 
+void Engine::removeResumeAliases(std::string const& id, lt::info_hash_t const& hashes) const {
+  for (auto version : {lt::protocol_version::V1, lt::protocol_version::V2}) {
+    if (!hashes.has(version)) continue;
+    auto const alias = hashHex(hashes.get(version));
+    if (alias == id || torrents_.count(alias) > 0) continue;
+    std::error_code ec;
+    fs::remove(resumePath(alias), ec);
+  }
+}
+
 std::string Engine::torrentHash(lt::torrent_handle const& handle) const {
-  return hashHex(handle.info_hashes().get_best());
+  auto const it = torrentIDs_.find(handle);
+  return it != torrentIDs_.end() ? it->second : std::string{};
+}
+
+std::string Engine::registerTorrent(lt::torrent_handle const& handle, std::string id) {
+  auto const [it, inserted] = torrentIDs_.try_emplace(handle, std::move(id));
+  if (inserted) torrents_.emplace(it->second, handle);
+  return it->second;
 }
 
 lt::torrent_handle Engine::find(std::string const& hash) const {
@@ -314,10 +347,17 @@ void Engine::loadResumeFiles() {
   std::error_code ec;
   auto dir = fs::path(stateDir_) / "resume";
   if (!fs::is_directory(dir, ec)) return;
+  std::multimap<fs::file_time_type, fs::path, std::greater<>> checkpoints;
   for (auto const& entry : fs::directory_iterator(dir, ec)) {
     if (!entry.is_regular_file()) continue;
     if (entry.path().extension() != ".fastresume") continue;
-    std::ifstream in(entry.path(), std::ios::binary);
+    auto const modified = entry.last_write_time(ec);
+    checkpoints.emplace(ec ? fs::file_time_type::min() : modified, entry.path());
+  }
+  // If an older build left two aliases, prefer the most recent checkpoint.
+  for (auto const& [modified, path] : checkpoints) {
+    (void)modified;
+    std::ifstream in(path, std::ios::binary);
     if (!in) continue;
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (bytes.empty()) continue;
@@ -325,17 +365,25 @@ void Engine::loadResumeFiles() {
     auto atp = lt::read_resume_data(
         lt::span<char const>(bytes.data(), static_cast<std::ptrdiff_t>(bytes.size())), ec2);
     if (ec2) {
-      emitLog("resume load failed " + entry.path().filename().string() + ": " + ec2.message());
+      emitLog("resume load failed " + path.filename().string() + ": " + ec2.message());
       continue;
     }
     if (atp.save_path.empty()) atp.save_path = config_.savePath;
     auto handle = session_->add_torrent(std::move(atp), ec2);
     if (ec2) {
-      emitLog("resume add failed " + entry.path().filename().string() + ": " + ec2.message());
+      emitLog("resume add failed " + path.filename().string() + ": " + ec2.message());
       continue;
     }
-    auto hash = torrentHash(handle);
-    torrents_[hash] = handle;
+    auto const hashes = handle.info_hashes();
+    auto const v1 = hashes.has_v1() ? hashHex(hashes.v1) : std::string{};
+    auto const preferred = hashHex(hashes.get_best());
+    auto const filename = path.stem().string();
+    auto id = preferred;
+    if (filename == v1 || filename == preferred) id = filename;
+    // Older builds could save a hybrid magnet's resume data under its new
+    // hash while leaving the torrent's organizer data under the original ID.
+    if (id != v1 && !v1.empty() && meta_.count(id) == 0 && meta_.count(v1) > 0) id = v1;
+    registerTorrent(handle, std::move(id));
   }
   if (!torrents_.empty()) {
     emitLog("restored " + std::to_string(torrents_.size()) + " torrent(s) from resume data");
@@ -349,10 +397,21 @@ void Engine::applyAddOptions(lt::add_torrent_params& atp, AddOptions const& opti
     atp.flags &= ~lt::torrent_flags::auto_managed;
   }
   if (options.sequential) atp.flags |= lt::torrent_flags::sequential_download;
-  if (options.autoManaged && !options.stopped) atp.flags |= lt::torrent_flags::auto_managed;
-  else if (!options.stopped) atp.flags &= ~lt::torrent_flags::auto_managed;
-  if (options.firstLastPiecePriority) {
-    // libtorrent has no first/last flag; piece selection happens after add.
+  if (!options.stopped && !options.autoManaged) {
+    atp.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
+  }
+  if (atp.ti && options.contentLayout != ContentLayout::original) {
+    auto const& files = atp.ti->layout();
+    for (auto i : files.file_range()) {
+      fs::path const path = files.file_path(i);
+      if (options.contentLayout == ContentLayout::subfolder && !path.has_parent_path()) {
+        atp.renamed_files[i] = (path.stem() / path).string();
+      } else if (options.contentLayout == ContentLayout::noSubfolder && path.has_parent_path()) {
+        fs::path relative;
+        for (auto part = std::next(path.begin()); part != path.end(); ++part) relative /= *part;
+        atp.renamed_files[i] = relative.string();
+      }
+    }
   }
 }
 
@@ -363,6 +422,10 @@ std::string Engine::effectiveSavePath(AddOptions const& options) const {
 
 bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
                        std::string& hash, std::string& error) {
+  if (options.contentLayout != ContentLayout::original) {
+    error = "custom content layout requires a .torrent file";
+    return false;
+  }
   lt::error_code ec;
   auto atp = lt::parse_magnet_uri(uri, ec);
   if (ec) {
@@ -375,8 +438,7 @@ bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
     error = "add failed: " + ec.message();
     return false;
   }
-  hash = torrentHash(handle);
-  torrents_[hash] = handle;
+  hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
   auto& meta = meta_[hash];
   if (!options.category.empty()) meta.category = options.category;
   for (auto const& tag : options.tags) {
@@ -398,6 +460,10 @@ bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
 
 bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
                             std::string& hash, std::string& error) {
+  if (bytes.size() > kMaxTorrentMetadataBytes) {
+    error = "torrent metadata is too large";
+    return false;
+  }
   lt::error_code ec;
   lt::torrent_info info(lt::span<char const>(bytes.data(),
                                              static_cast<std::ptrdiff_t>(bytes.size())),
@@ -414,8 +480,7 @@ bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
     error = "add failed: " + ec.message();
     return false;
   }
-  hash = torrentHash(handle);
-  torrents_[hash] = handle;
+  hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
   auto& meta = meta_[hash];
   if (!options.category.empty()) meta.category = options.category;
   for (auto const& tag : options.tags) {
@@ -479,11 +544,9 @@ void Engine::saveResume(lt::torrent_handle const& handle) {
 }
 
 void Engine::writeResume(lt::torrent_handle const& handle, lt::add_torrent_params const& atp) {
-  auto bytes = lt::write_resume_data_buf(atp);
   auto hash = torrentHash(handle);
-  if (hash.empty() || hash == std::string(40, '0')) {
-    hash = hashHex(atp.info_hashes.get_best());
-  }
+  if (hash.empty()) return;
+  auto bytes = lt::write_resume_data_buf(atp);
   auto path = resumePath(hash);
   auto tmp = path + ".tmp";
   std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -493,9 +556,17 @@ void Engine::writeResume(lt::torrent_handle const& handle, lt::add_torrent_param
   }
   out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   out.close();
+  if (!out) {
+    emitLog("cannot finish writing resume " + hash);
+    return;
+  }
   std::error_code ec;
   fs::rename(tmp, path, ec);
-  if (ec) emitLog("resume rename failed " + hash + ": " + ec.message());
+  if (ec) {
+    emitLog("resume rename failed " + hash + ": " + ec.message());
+    return;
+  }
+  removeResumeAliases(hash, atp.info_hashes);
 }
 
 void Engine::popAlerts() {
@@ -562,8 +633,12 @@ void Engine::tick() {
     }
   }
   for (auto it = torrents_.begin(); it != torrents_.end();) {
-    if (!it->second.is_valid()) it = torrents_.erase(it);
-    else ++it;
+    if (!it->second.is_valid()) {
+      torrentIDs_.erase(it->second);
+      it = torrents_.erase(it);
+    } else {
+      ++it;
+    }
   }
   broadcastState(false);
 }
@@ -718,7 +793,6 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
   general["createdOn"] = nullptr;
 
   boost::json::array trackers;
-  boost::json::array peers;
   boost::json::array webSeeds;
   boost::json::array files;
 
@@ -731,7 +805,9 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
       if (info->creation_date() > 0) {
         general["createdOn"] = static_cast<std::int64_t>(info->creation_date());
       }
-      auto const& storage = info->files();
+      auto const& storage = info->layout();
+      auto const renamed = handle.get_renamed_files();
+      lt::filenames const names(storage, renamed);
       std::vector<std::int64_t> progress;
       try {
         progress = handle.file_progress();
@@ -741,7 +817,7 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
       for (lt::file_index_t i{0}; static_cast<int>(i) < storage.num_files(); ++i) {
         auto const index = static_cast<int>(i);
         boost::json::object file;
-        file["name"] = storage.file_path(i);
+        file["name"] = names.file_path(i);
         file["size"] = storage.file_size(i);
         auto const done = index < static_cast<int>(progress.size()) ? progress[index] : 0;
         auto const size = storage.file_size(i);
@@ -752,11 +828,13 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
       for (auto const& url : handle.url_seeds()) {
         boost::json::object webSeed;
         webSeed["url"] = url;
+        webSeed["seedType"] = "url";
         webSeeds.push_back(std::move(webSeed));
       }
       for (auto const& url : handle.http_seeds()) {
         boost::json::object webSeed;
         webSeed["url"] = url;
+        webSeed["seedType"] = "http";
         webSeeds.push_back(std::move(webSeed));
       }
     }
@@ -789,6 +867,17 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
     trackers.push_back(std::move(row));
   }
 
+  boost::json::object out;
+  out["general"] = std::move(general);
+  out["trackers"] = std::move(trackers);
+  out["peers"] = peersFor(handle);
+  out["webSeeds"] = std::move(webSeeds);
+  out["files"] = std::move(files);
+  return out;
+}
+
+boost::json::array Engine::peersFor(lt::torrent_handle const& handle) {
+  boost::json::array peers;
   try {
     std::vector<lt::peer_info> peerInfos;
     handle.get_peer_info(peerInfos);
@@ -822,13 +911,7 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
     // Peer list is best-effort while a torrent is checking or paused.
   }
 
-  boost::json::object out;
-  out["general"] = std::move(general);
-  out["trackers"] = std::move(trackers);
-  out["peers"] = std::move(peers);
-  out["webSeeds"] = std::move(webSeeds);
-  out["files"] = std::move(files);
-  return out;
+  return peers;
 }
 
 boost::json::object Engine::add(boost::json::object const& request) {
@@ -850,6 +933,12 @@ boost::json::object Engine::add(boost::json::object const& request) {
     if (auto const* value = obj.if_contains("autoManaged"); value && value->is_bool()) {
       options.autoManaged = value->as_bool();
     }
+    if (auto const* value = obj.if_contains("contentLayout"); value && value->is_string()) {
+      auto const& layout = value->as_string();
+      if (layout == "Subfolder") options.contentLayout = ContentLayout::subfolder;
+      else if (layout == "NoSubfolder") options.contentLayout = ContentLayout::noSubfolder;
+      else if (layout != "Original") return errorResponse("add", "unknown content layout");
+    }
     if (auto const* value = obj.if_contains("category"); value && value->is_string()) {
       options.category = value->as_string().c_str();
     }
@@ -868,7 +957,9 @@ boost::json::object Engine::add(boost::json::object const& request) {
   } else if (auto const* source = request.if_contains("source"); source && source->is_string()) {
     ok = addMagnet(source->as_string().c_str(), options, hash, error);
   } else if (auto const* torrent = request.if_contains("torrent"); torrent && torrent->is_string()) {
-    auto bytes = base64Decode(torrent->as_string().c_str());
+    constexpr auto maxEncodedBytes = ((kMaxTorrentMetadataBytes + 2) / 3) * 4;
+    if (torrent->as_string().size() > maxEncodedBytes) return errorResponse("add", "torrent metadata is too large");
+    auto bytes = base64Decode(torrent->as_string());
     ok = addTorrentFile(bytes, options, hash, error);
   } else {
     error = "missing magnet or torrent";
@@ -900,13 +991,14 @@ boost::json::object Engine::remove(boost::json::object const& request) {
     auto it = torrents_.find(id);
     if (it == torrents_.end()) continue;
     if (it->second.is_valid()) {
+      removeResumeAliases(id, it->second.info_hashes());
       session_->remove_torrent(it->second,
                                deleteFiles ? lt::session::delete_files
                                            : lt::remove_flags_t{});
     }
+    torrentIDs_.erase(it->second);
     torrents_.erase(it);
     meta_.erase(id);
-    lastSummary_.erase(id);
     resumeRequestedAt_.erase(id);
     std::error_code ec;
     fs::remove(resumePath(id), ec);
@@ -978,6 +1070,12 @@ boost::json::object Engine::details(std::string const& hash) {
   return out;
 }
 
+boost::json::object Engine::peers(std::string const& hash) {
+  auto handle = find(hash);
+  if (!handle.is_valid()) return errorResponse("peers", "unknown torrent");
+  return {{"op", "peers"}, {"ok", true}, {"peers", peersFor(handle)}};
+}
+
 boost::json::object Engine::exportTorrent(std::string const& hash) {
   auto handle = find(hash);
   if (!handle.is_valid()) return errorResponse("export_torrent", "unknown torrent");
@@ -986,20 +1084,25 @@ boost::json::object Engine::exportTorrent(std::string const& hash) {
   auto const metadata = info->metadata();
   auto const size = info->metadata_size();
   if (!metadata || size <= 0) return errorResponse("export_torrent", "metadata not available");
+  if (static_cast<std::size_t>(size) > kMaxTorrentMetadataBytes) {
+    return errorResponse("export_torrent", "torrent metadata is too large");
+  }
   std::string torrent = "d4:info";
   torrent.append(metadata.get(), static_cast<std::size_t>(size));
   torrent.push_back('e');
   boost::json::object out;
   out["op"] = "export_torrent";
   out["ok"] = true;
-  out["data"] = hexEncode(torrent.data(), torrent.size());
+  out["data"] = base64Encode(torrent);
+  out["encoding"] = "base64";
   return out;
 }
 
 boost::json::object Engine::pieceStates(std::string const& hash) {
   auto handle = find(hash);
   if (!handle.is_valid()) return errorResponse("piece_states", "unknown torrent");
-  auto const status = handle.status();
+  auto const status = handle.status(lt::torrent_handle::query_pieces);
+  if (!status.has_metadata) return errorResponse("piece_states", "metadata not available");
   boost::json::array states;
   states.reserve(status.pieces.size());
   for (int i = 0; i < status.pieces.size(); ++i) {
@@ -1009,6 +1112,55 @@ boost::json::object Engine::pieceStates(std::string const& hash) {
   out["op"] = "piece_states";
   out["ok"] = true;
   out["states"] = std::move(states);
+  return out;
+}
+
+boost::json::object Engine::boostPiece(boost::json::object const& request, bool submit) {
+  auto const op = submit ? "boost_piece" : "boost_piece_status";
+  auto const* id = request.if_contains("id");
+  auto const* index = request.if_contains("piece");
+  if (!id || !id->is_string() || !index || !index->is_int64()) {
+    return errorResponse(op, "missing torrent ID or piece index");
+  }
+  auto handle = find(id->as_string().c_str());
+  if (!handle.is_valid()) return errorResponse(op, "unknown torrent");
+  auto const info = handle.torrent_file();
+  if (!info || !info->v1()) return errorResponse(op, "BitTorrent v1 piece hashes required");
+  if (index->as_int64() < 0 || index->as_int64() >= info->num_pieces()) {
+    return errorResponse(op, "piece index out of range");
+  }
+  auto const piece = lt::piece_index_t{static_cast<int>(index->as_int64())};
+  boost::json::object out;
+  out["op"] = op;
+  out["ok"] = true;
+  auto const status = handle.status({});
+  if (status.errc) return errorResponse(op, status.errc.message());
+  if (status.moving_storage || status.state == lt::torrent_status::checking_files
+      || status.state == lt::torrent_status::checking_resume_data) {
+    return errorResponse(op, "torrent storage is being checked or moved");
+  }
+  auto const havePiece = handle.have_piece(piece);
+  if (!submit) {
+    out["havePiece"] = havePiece;
+    return out;
+  }
+  out["accepted"] = !havePiece;
+  if (havePiece) return out;
+
+  constexpr std::size_t maxPieceBytes = 16u * 1024 * 1024;
+  auto const size = static_cast<std::size_t>(info->piece_size_for_req(piece));
+  auto const* data = request.if_contains("data");
+  if (size > maxPieceBytes || !data || !data->is_string()
+      || data->as_string().size() != ((size + 2) / 3) * 4) {
+    return errorResponse(op, "invalid or oversized piece data");
+  }
+  auto const bytes = base64Decode(data->as_string());
+  if (bytes.size() != size || lt::hasher(lt::span<char const>(bytes)).final() != info->hash_for_piece(piece)) {
+    return errorResponse(op, "piece data failed verification");
+  }
+  // Libtorrent owns the active storage layout, part files and piece picker.
+  // The default add_piece flags preserve blocks already written by peers.
+  handle.add_piece(piece, std::vector<char>(bytes.begin(), bytes.end()));
   return out;
 }
 
@@ -1123,19 +1275,16 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
   std::set<std::string> withResume;
 
   auto importOne = [&](fs::path const& torrentPath, fs::path const* resumePath) {
-    std::ifstream torrentIn(torrentPath, std::ios::binary);
-    if (!torrentIn) {
+    auto const torrentBytes = readBoundedFile(torrentPath, kMaxTorrentMetadataBytes);
+    if (!torrentBytes) {
       ++skipped;
-      if (errors.size() < 12) errors.push_back(boost::json::value("unreadable " + torrentPath.filename().string()));
+      if (errors.size() < 12) {
+        errors.push_back(boost::json::value("unreadable or oversized " + torrentPath.filename().string()));
+      }
       return;
     }
-    std::string torrentBytes((std::istreambuf_iterator<char>(torrentIn)),
-                             std::istreambuf_iterator<char>());
     lt::error_code torrentError;
-    lt::torrent_info info(lt::span<char const>(
-                              torrentBytes.data(),
-                              static_cast<std::ptrdiff_t>(torrentBytes.size())),
-                          torrentError, lt::from_span);
+    lt::torrent_info info(lt::span<char const>(*torrentBytes), torrentError, lt::from_span);
     if (torrentError) {
       ++skipped;
       if (errors.size() < 12) {
@@ -1148,9 +1297,12 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
     lt::bdecode_node resumeNode;
     std::string resumeBytes;
     if (resumePath != nullptr) {
-      std::ifstream resumeIn(*resumePath, std::ios::binary);
-      resumeBytes.assign((std::istreambuf_iterator<char>(resumeIn)),
-                         std::istreambuf_iterator<char>());
+      auto bytes = readBoundedFile(*resumePath, kMaxImportedResumeBytes);
+      if (bytes) {
+        resumeBytes = std::move(*bytes);
+      } else if (errors.size() < 12) {
+        errors.push_back(boost::json::value("unreadable or oversized " + resumePath->filename().string()));
+      }
     }
     if (!resumeBytes.empty()) {
       lt::error_code resumeError;
@@ -1173,24 +1325,25 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
     atp.ti = std::make_shared<lt::torrent_info>(info);
     if (!target.empty()) atp.save_path = target;
     else if (atp.save_path.empty()) atp.save_path = config_.savePath;
-    if (startImported) atp.flags &= ~lt::torrent_flags::paused;
-
-    auto const hash = hashHex(atp.info_hashes.get_best());
-    if (torrents_.find(hash) != torrents_.end()) {
-      ++skipped;
-      return;
+    if (startImported) {
+      atp.flags &= ~lt::torrent_flags::paused;
+    } else {
+      atp.flags |= lt::torrent_flags::paused;
+      atp.flags &= ~lt::torrent_flags::auto_managed;
     }
+    atp.flags |= lt::torrent_flags::duplicate_is_error;
     lt::error_code addError;
     auto handle = session_->add_torrent(std::move(atp), addError);
     if (addError) {
       ++skipped;
-      if (errors.size() < 12) {
+      if (addError != lt::errors::duplicate_torrent && errors.size() < 12) {
         errors.push_back(boost::json::value(torrentPath.stem().string()
                                             + ": " + addError.message()));
       }
       return;
     }
 
+    auto const hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
     auto& meta = meta_[hash];
     if (resumeNode.type() == lt::bdecode_node::dict_t) {
       auto const name = resumeNode.dict_find_string_value("qBt-name");
@@ -1217,7 +1370,6 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
         knownTags_.push_back(tag);
       }
     }
-    torrents_[hash] = handle;
     ++imported;
     saveResume(handle);
     emitLog("imported " + hash + " from qBittorrent");
@@ -1367,20 +1519,29 @@ boost::json::object Engine::rename(boost::json::object const& request) {
   }
   auto handle = find(id->as_string().c_str());
   if (!handle.is_valid()) return errorResponse("rename", "unknown torrent");
-  auto const newName = std::string(name->as_string().c_str());
+  auto const newName = std::string(name->as_string());
+  if (newName.empty() || newName == "." || newName == ".."
+      || newName.find('\0') != std::string::npos || fs::path(newName).filename() != newName) {
+    return errorResponse("rename", "name must be a single path component");
+  }
   auto info = handle.torrent_file();
   if (info) {
-    auto const oldName = info->name();
-    auto const& storage = info->files();
+    auto const& storage = info->layout();
+    auto const renamed = handle.get_renamed_files();
+    lt::filenames const names(storage, renamed);
     if (storage.num_files() == 1) {
-      handle.rename_file(lt::file_index_t{0}, newName);
+      auto const index = lt::file_index_t{0};
+      fs::path const path = names.file_path(index);
+      handle.rename_file(index, (path.parent_path() / newName).string());
     } else {
-      for (lt::file_index_t i{0}; static_cast<int>(i) < storage.num_files(); ++i) {
-        auto path = storage.file_path(i);
+      auto const current = meta_.find(id->as_string().c_str());
+      auto const oldName = current != meta_.end() && !current->second.displayName.empty()
+                               ? current->second.displayName : info->name();
+      for (auto i : storage.file_range()) {
+        auto const path = names.file_path(i);
         if (path.rfind(oldName + "/", 0) == 0) {
-          path = newName + path.substr(oldName.size());
+          handle.rename_file(i, newName + path.substr(oldName.size()));
         }
-        handle.rename_file(i, path);
       }
     }
   }
@@ -1704,6 +1865,11 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       if (!id || !id->is_string()) return errorResponse("details", "missing id");
       return details(id->as_string().c_str());
     }
+    if (name == "peers") {
+      auto const* id = request.if_contains("id");
+      if (!id || !id->is_string()) return errorResponse("peers", "missing id");
+      return peers(id->as_string().c_str());
+    }
     if (name == "export_torrent") {
       auto const* id = request.if_contains("id");
       if (!id || !id->is_string()) return errorResponse("export_torrent", "missing id");
@@ -1714,6 +1880,8 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       if (!id || !id->is_string()) return errorResponse("piece_states", "missing id");
       return pieceStates(id->as_string().c_str());
     }
+    if (name == "boost_piece") return boostPiece(request, true);
+    if (name == "boost_piece_status") return boostPiece(request, false);
     if (name == "add") return add(request);
     if (name == "remove") return remove(request);
     if (name == "start") return startStop(request, true);

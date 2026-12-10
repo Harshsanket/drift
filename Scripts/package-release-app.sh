@@ -11,7 +11,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION=2.2.0
+VERSION="$(plutil -extract CFBundleShortVersionString raw Support/Info.plist)"
+BUILD="$(plutil -extract CFBundleVersion raw Support/Info.plist)"
 BIN=".build/out/Products/Release/Drift"
 APP="dist/Drift.app"
 DMG="dist/Drift-$VERSION-arm64.dmg"
@@ -65,7 +66,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>220</string>
+    <string>$BUILD</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

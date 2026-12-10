@@ -115,14 +115,18 @@ private let stubTorrents: [TorrentSummary] = [
 
 @MainActor
 private func connectedModel() -> ListViewModel {
-    ListViewModel(engine: StubEngine(stubTorrents), connectionState: .connected(version: "test"))
+    ListViewModel(
+        engine: StubEngine(stubTorrents),
+        connectionState: .connected(version: "test"),
+        completionMonitor: nil
+    )
 }
 
 @MainActor
 @Suite("ListViewModel")
 struct ListViewModelTests {
     @Test func disconnectedModelHasNoTorrentsAndNoActions() {
-        let model = ListViewModel(engine: nil, connectionState: .disconnected)
+        let model = ListViewModel(completionMonitor: nil, autoConnect: false)
         #expect(model.torrents.isEmpty)
         #expect(!model.isConnected)
         #expect(!model.canPauseAll)

@@ -125,6 +125,8 @@ final class ListViewModel {
     var showCategories = false
     var showTags = false
     var showAddSheet = false
+    var commandError: String?
+    private var pendingAddSelection: String?
     var showBoostSheet = false
     var boostTarget: TorrentSummary?
     var boostMirrorText = ""
@@ -139,10 +141,17 @@ final class ListViewModel {
     private var detailsFetching = false
     private var lastAutoCollapse = Date.distantPast
     private(set) var windowVisible = true
+    private let completionMonitor: CompletionMonitor?
 
-    init(engine: (any TorrentEngine)? = nil, connectionState: ConnectionState = .disconnected) {
+    init(
+        engine: (any TorrentEngine)? = nil,
+        connectionState: ConnectionState = .disconnected,
+        completionMonitor: CompletionMonitor? = .shared,
+        autoConnect: Bool = true
+    ) {
         self.engine = engine
         self.connectionState = connectionState
+        self.completionMonitor = completionMonitor
         LeechGuard.shared.performBan = { [weak self] ips in
             await self?.banIPs(ips)
         }
@@ -163,7 +172,7 @@ final class ListViewModel {
             Task { @MainActor in self?.applySpeedSettings() }
         }
         refresh()
-        if engine == nil, !connectionState.isConnected {
+        if autoConnect, engine == nil, !connectionState.isConnected {
             Task { await startConnection() }
         }
     }
@@ -186,12 +195,23 @@ final class ListViewModel {
         connectionState = .connecting
         let embedded = EmbeddedEngine.shared
         embedded.onUpdate = { [weak self] in self?.refresh() }
+        embedded.onCommandError = { [weak self] message in
+            self?.pendingAddSelection = nil
+            self?.commandError = message
+        }
+        embedded.onTorrentAdded = { [weak self] pendingID, id in
+            guard let self, self.pendingAddSelection == pendingID else { return }
+            self.pendingAddSelection = nil
+            self.refresh()
+            self.selectedIDs = [id]
+        }
         embedded.onConnectionLost = { [weak self] message in
             self?.handleConnectionLost(message)
         }
         do {
             let version = try await embedded.start()
             engine = embedded
+            LeechGuard.shared.startReview(using: embedded)
             detailsCache.removeAll()
             connectionState = .connected(version: version)
             refresh()
@@ -322,7 +342,6 @@ final class ListViewModel {
             detailsFetching = false
             if selectedIDs.contains(id) || detailsCache[id] != nil {
                 detailsCache[id] = fetched
-                LeechGuard.shared.review(details: fetched)
             }
         }
     }
@@ -398,7 +417,7 @@ final class ListViewModel {
                 connectionState = .connected(version: "embedded")
             }
         }
-        CompletionMonitor.shared.observe(torrents: torrents)
+        completionMonitor?.observe(torrents: torrents)
         reloadOrganizers()
         statistics = engine?.engineStatistics()
         if let stats = statistics {
@@ -441,8 +460,7 @@ final class ListViewModel {
         Task { await DownloadCenter.shared.noteDownloadingTorrents(items) }
     }
 
-    /// Booster entry point for every incomplete torrent. Web seeds are used
-    /// automatically; without one, the UI asks for a direct HTTP mirror.
+    /// Web seeds are used automatically. The UI asks for an HTTP mirror when no seed is known.
     func requestBoost(for torrent: TorrentSummary) {
         guard BoosterSettings.shared.enabled, isConnected else {
             writeProbeLog("[booster] boost ignored: disabled or not connected")
@@ -489,7 +507,6 @@ final class ListViewModel {
         _ = DownloadCenter.shared.startBoost(
             id: torrent.id,
             name: torrent.name,
-            savePath: NSString(string: torrent.savePath).expandingTildeInPath,
             extraMirror: mirror
         )
         WindowOpener.openDownloads?()
@@ -673,11 +690,12 @@ final class ListViewModel {
     func confirmAdd(source: AddSource, options: AddOptions) {
         guard let engine, isConnected else { return }
         let summary = engine.addTorrent(source: source, options: options)
+        if engine is EmbeddedEngine { pendingAddSelection = summary.id }
+        else { selectedIDs = [summary.id] }
         refresh()
-        selectedIDs = [summary.id]
         showAddSheet = false
         pendingAddHandoff = nil
-        writeProbeLog("[sheet] added \(summary.id) savePath=\(options.savePath)")
+        writeProbeLog("[sheet] submitted add \(summary.id)")
     }
 
     func handleOSHandoff(_ source: AddSource) {
@@ -736,8 +754,7 @@ final class ListViewModel {
         pendingRemoval = nil
         pendingRemovalDeletesFiles = false
         refresh()
-        writeProbeLog("[engine] removed ids=\(ids.sorted().joined(separator: ","))"
-            + (deleteFiles ? " (files deleted)" : ""))
+        writeProbeLog("[engine] requested removal ids=\(ids.sorted().joined(separator: ","))")
     }
 
     // MARK: - Global transfer controls (A6)
@@ -785,56 +802,60 @@ final class ListViewModel {
         let trimmed = pattern.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, let engine, isConnected else { return }
         searchPollTask?.cancel()
+        if let activeSearchID { engine.deleteSearch(id: activeSearchID) }
+        activeSearchID = nil
         searchResults = []
         searchNotice = nil
         searchRunning = true
         searchQuery = trimmed
-        Task {
+        searchPollTask = Task {
             guard ExternalSearchSettings.shared.isConfigured else {
                 searchRunning = false
                 searchNotice = "Configure Jackett or Prowlarr in Settings → External Search, then try again."
                 writeProbeLog("[search] external search not configured")
                 return
             }
-            let id = await engine.startSearch(pattern: trimmed, category: "all")
-            activeSearchID = id
-            guard id != nil else {
+            guard let id = await engine.startSearch(pattern: trimmed, category: "all") else {
+                guard !Task.isCancelled else { return }
                 searchRunning = false
                 searchNotice = "The engine could not start the search."
-                writeProbeLog("[search] start failed")
                 return
             }
-            writeProbeLog("[search] started id=\(id!) pattern=\(trimmed)")
-            pollSearch()
+            guard !Task.isCancelled else {
+                engine.deleteSearch(id: id)
+                return
+            }
+            activeSearchID = id
+            await pollSearch(id: id, engine: engine)
         }
     }
 
-    private func pollSearch() {
-        searchPollTask?.cancel()
-        guard let id = activeSearchID else { return }
-        searchPollTask = Task { @MainActor in
-            var lastStatus = "Running"
-            for _ in 0..<120 {
-                try? await Task.sleep(for: .seconds(1))
-                if Task.isCancelled { return }
-                guard let engine, isConnected else { return }
-                guard let response = await engine.searchResults(id: id) else { continue }
-                lastStatus = response.status
+    private func pollSearch(id: Int64, engine: any TorrentEngine) async {
+        for _ in 0..<120 {
+            if let response = await engine.searchResults(id: id),
+               !Task.isCancelled, activeSearchID == id {
                 searchResults = response.results
-                if response.status == "Stopped" { break }
+                if response.status != "Running" {
+                    searchRunning = false
+                    searchNotice = response.errorMessage
+                    if searchNotice == nil, searchResults.isEmpty {
+                        searchNotice = "No results for “\(searchQuery)”."
+                    }
+                    return
+                }
             }
-            searchRunning = lastStatus == "Running"
-            if !searchRunning, searchResults.isEmpty {
-                searchNotice = "No results for “\(searchQuery)”."
-            }
-            writeProbeLog("[search] ended status=\(lastStatus)")
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { return }
         }
+        guard !Task.isCancelled, activeSearchID == id else { return }
+        engine.stopSearch(id: id)
+        searchRunning = false
+        searchNotice = "Search timed out."
     }
 
     func stopSearch() {
-        guard let id = activeSearchID else { return }
         searchPollTask?.cancel()
-        engine?.stopSearch(id: id)
+        if let id = activeSearchID { engine?.stopSearch(id: id) }
         searchRunning = false
         writeProbeLog("[search] stopped")
     }

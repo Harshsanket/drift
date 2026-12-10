@@ -114,6 +114,14 @@ struct ContentView: View {
         .sheet(isPresented: $updateChecker.promptVisible) {
             GitHubUpdatePrompt()
         }
+        .alert("Torrent operation failed", isPresented: Binding(
+            get: { model.commandError != nil },
+            set: { if !$0 { model.commandError = nil } }
+        )) {
+            Button("OK", role: .cancel) { model.commandError = nil }
+        } message: {
+            Text(model.commandError ?? "")
+        }
         .onOpenURL { url in
             if let handoff = Self.handoff(for: url) {
                 model.handleOSHandoff(handoff)

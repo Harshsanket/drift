@@ -118,25 +118,6 @@ struct LeechGuardPolicyTests {
         )
     }
 
-    @Test("China unknown-client rule fires only when enabled")
-    func chinaUnknown() {
-        var config = config
-        config.banUnknownCountry = true
-        let violation = LeechGuard.violation(
-            for: makeRow(client: "", countryCode: "cn"),
-            config: config, now: baseDate, seenSince: baseDate
-        )
-        #expect(violation?.reason == "unknown client from CN")
-
-        config.banUnknownCountry = false
-        #expect(
-            LeechGuard.violation(
-                for: makeRow(client: "", countryCode: "cn"),
-                config: config, now: baseDate, seenSince: baseDate
-            ) == nil
-        )
-    }
-
     @Test("CIDR whitelist matches ranges and rejects non-members")
     func cidrWhitelist() {
         #expect(LeechGuard.ip("192.168.1.55", matchesEntry: "192.168.1.0/24"))

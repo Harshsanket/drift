@@ -106,14 +106,14 @@ private struct BoostRow: View {
                 }
             }
             Spacer()
-            if task.status == .boosting || task.status == .planning || task.status == .finishing {
+            if task.status == .boosting || task.status == .planning {
                 Button {
                     task.cancel()
                 } label: {
                     Image(systemName: "stop.circle")
                 }
                 .buttonStyle(.plain)
-                .help("Cancel boost (resumes the torrent)")
+                .help("Cancel boost")
             }
         }
         .padding(.vertical, 4)
@@ -124,7 +124,6 @@ private struct BoostRow: View {
         case .done: "checkmark.circle.fill"
         case .failed: "xmark.circle.fill"
         case .boosting: "bolt.circle.fill"
-        case .finishing: "arrow.triangle.2.circlepath"
         case .planning: "hourglass"
         }
     }
@@ -134,7 +133,6 @@ private struct BoostRow: View {
         case .done: .green
         case .failed: .red
         case .boosting: .orange
-        case .finishing: .yellow
         case .planning: .secondary
         }
     }
@@ -143,7 +141,6 @@ private struct BoostRow: View {
         switch task.status {
         case .planning: "Planning…"
         case .boosting: "Boosting"
-        case .finishing: "Rechecking + resuming…"
         case .done: "Done"
         case .failed: "Stopped"
         }

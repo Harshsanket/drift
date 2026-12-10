@@ -6,7 +6,7 @@
 </p>
 
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
-![Version 2.2.0](https://img.shields.io/badge/version-2.2.0-blue)
+![Version 2.2.1](https://img.shields.io/badge/version-2.2.1-blue)
 
 ## Screenshots
 
@@ -24,7 +24,7 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-**Status: beta (v2.2.0).** It is in active development; expect rough edges
+**Status: beta (v2.2.1).** It is in active development; expect rough edges
 and please report anything odd via [Issues](https://github.com/Harshsanket/drift/issues).
 
 ## Features
@@ -51,22 +51,24 @@ and please report anything odd via [Issues](https://github.com/Harshsanket/drift
 - **Speed control** — set global download/upload limits on the embedded
   engine from Settings.
 - **WireGuard tunnel** — optional per-app HTTP tunnel powered by Partout
-  through a privileged helper. It currently covers external search, booster
-  downloads and update checks, not torrent peer traffic. The host keeps its
-  normal routes and DNS. Paste a WireGuard `.conf` in Settings.
+  through a privileged helper. It covers external search, HTTP torrent adds,
+  Booster downloads, and GitHub release checks. Covered requests fail if the
+  enabled tunnel is unavailable. Local destinations, torrent peers, and DNS
+  use the host network. Signed Sparkle updates are available when the tunnel
+  is off. Paste a WireGuard `.conf` in Settings.
 - **Peer Protection** — qBEE-style anti-leech: flags known leecher
   clients (Xunlei, Thunder, QQ, Baidu, Xfplay, DLBT, offline downloaders…),
-  media players parked in the swarm, peers that connect but never move
-  data (configurable timeout), and unknown clients from flagged regions.
+  media players parked in the swarm, and peers that connect but never move
+  data (configurable timeout).
   Runs in three modes — Off, Shadow (log only) and Auto-ban — with a
   client/IP whitelist and a log of recent decisions; bans are persisted by
   the embedded engine.
-- **Connection Booster** — available for every incomplete torrent: Drift
-  pauses the torrent, fetches missing pieces over parallel ranged HTTP,
-  verifies each piece against the torrent's SHA-1, writes the files and
-  resumes the torrent. A torrent's own HTTP web seeds are used automatically;
-  without one, Drift asks for a direct HTTP(S) mirror of the files. Boost
-  tasks and direct downloads live in the Downloads window.
+- **Connection Booster** — fetches missing pieces over parallel HTTP byte
+  ranges for BitTorrent v1 and hybrid torrents with pieces up to 16 MiB.
+  Drift verifies each piece before handing it to libtorrent for storage,
+  while the torrent keeps its existing run state. Drift can use BEP 19 web
+  seeds or a user-supplied HTTP(S) mirror. Boost tasks and direct downloads
+  live in the Downloads window.
 - **Search** — queries **Jackett or Prowlarr** natively (base URL +
   Keychain API key) and feeds results straight into the built-in engine.
 - **Statistics pane**, **dock badge** for active downloads, and
@@ -89,11 +91,11 @@ and please report anything odd via [Issues](https://github.com/Harshsanket/drift
   over a length-prefixed JSON protocol on a Unix socket, with resume
   persistence, heartbeats, crash restart and the `TorrentEngine` surface.
   The engine is arm64-only and statically linked.
-- **LeechGuard** runs peer reviews against every detail refresh and applies
+- **LeechGuard** periodically reviews connected peers and applies
   ban decisions to the embedded engine; **Booster** (`DownloadCenter`) plans
-  and races parallel ranged piece fetches for any incomplete torrent, from
-  its web seeds or a user-supplied HTTP(S) mirror, with persisted progress
-  for direct downloads.
+  and verifies parallel ranged piece fetches from web seeds or a
+  user-supplied HTTP(S) mirror. The embedded engine owns piece storage and
+  completion. Direct downloads persist their progress separately.
 - **TunnelService** drives `drift-tunnel-helper`, a root daemon that owns
   the utun and exposes a loopback-only HTTP relay; Partout handles WireGuard.
 - The WireGuard profile and search API key are stored in the **macOS
@@ -130,9 +132,12 @@ Foundation, SwiftUI, AppKit, URLSession and the two packages above.
 
 ### 1. Grab a release build (embedded mode)
 
-`Drift-2.2.0-arm64.dmg` — or the matching `Drift-2.2.0-arm64.zip` — from
+`Drift-2.2.1-arm64.dmg` or the matching `Drift-2.2.1-arm64.zip` is available from
 the [Releases](https://github.com/Harshsanket/drift/releases) page. Open
 the DMG and drag Drift to Applications (or unzip and move `Drift.app`).
+
+If 2.2.0 shows a missing appcast feed when checking for updates, install 2.2.1
+from the DMG or ZIP. Version 2.2.1 resolves the default feed automatically.
 
 This build is ad-hoc signed and not notarized. On first launch macOS may
 block it: open **System Settings → Privacy & Security → Open Anyway**, or
@@ -147,6 +152,7 @@ That is the whole setup for embedded mode. Downloads live in
 ```sh
 git clone https://github.com/Harshsanket/drift
 cd drift
+git submodule update --init engine/third_party/libtorrent
 (cd engine && ./build.sh)           # static libtorrent engine (arm64)
 swift build --arch arm64
 ./Scripts/package-dev-app.sh        # → .build/Drift.app
@@ -157,14 +163,14 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-2.2.0-arm64.dmg
-# → dist/Drift-2.2.0-arm64.zip
+# → dist/Drift-2.2.1-arm64.dmg
+# → dist/Drift-2.2.1-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 
 Run the unit suite with `swift test --arch arm64`.
 
-> Building needs a recent Xcode with the macOS 26 SDK, CMake, and
+> Building needs Xcode 26.4 or later (Swift 6.3+), CMake, and
 > Homebrew `boost` + `openssl@3` (the engine links them statically).
 
 ## Languages used

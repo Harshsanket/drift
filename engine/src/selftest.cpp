@@ -3,6 +3,7 @@
 // it to the engine as a magnet, download it over loopback, then restart the
 // engine and verify the resume data restored the transfer.
 #include "engine.hpp"
+#include "base64.hpp"
 
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/bencode.hpp>
@@ -79,8 +80,8 @@ bool runSelfTest(std::string const& root, std::string& error) {
     return false;
   }
 
-  // 512 KiB payload, 16 KiB pieces.
-  constexpr std::size_t kSize = 512 * 1024;
+  // Mostly full 16 KiB pieces and one short final piece.
+  constexpr std::size_t kSize = 512 * 1024 + 733;
   std::vector<char> payload(kSize);
   for (std::size_t i = 0; i < payload.size(); ++i) {
     payload[i] = static_cast<char>((i * 31 + 7) & 0xff);
@@ -116,7 +117,9 @@ bool runSelfTest(std::string const& root, std::string& error) {
     return false;
   }
   std::cout << "selftest: fixture torrent created" << std::endl;
-  auto const magnet = lt::make_magnet_uri(info);
+  // Enter with only the v1 hash, then receive metadata for the hybrid torrent.
+  auto const v1Hash = hashHex(info.info_hashes().v1);
+  auto const magnet = "magnet:?xt=urn:btih:" + v1Hash;
   std::cout << "selftest: magnet " << magnet << std::endl;
 
   std::cout << "selftest: creating fixture" << std::endl;
@@ -161,6 +164,7 @@ bool runSelfTest(std::string const& root, std::string& error) {
 
   AddOptions options;
   options.savePath = (base / "download").string();
+  options.category = "selftest";
   std::string hash;
   if (!engine.addMagnet(magnet, options, hash, error)) {
     error = "selftest: add magnet failed: " + error;
@@ -183,6 +187,13 @@ bool runSelfTest(std::string const& root, std::string& error) {
     return false;
   }
   std::cout << "selftest: download complete" << std::endl;
+  auto const active = engine.handle({{"op", "list"}}).at("torrents").as_object();
+  if (hash != v1Hash || active.size() != 1 || !active.contains(hash)
+      || active.at(hash).as_object().at("id").as_string() != hash
+      || active.at(hash).as_object().at("category").as_string() != options.category) {
+    error = "selftest: v1 magnet lost its public ID or metadata";
+    return false;
+  }
 
   auto const downloaded = base / "download" / "payload.bin";
   std::ifstream in(downloaded, std::ios::binary);
@@ -219,8 +230,57 @@ bool runSelfTest(std::string const& root, std::string& error) {
             + std::to_string(restoredProgress) + ")";
     return false;
   }
+  auto const state = restored.handle({{"op", "list"}}).at("torrents").as_object();
+  if (state.size() != 1 || state.at(hash).as_object().at("category").as_string() != options.category) {
+    error = "selftest: torrent identity or category changed on restart";
+    return false;
+  }
   std::cout << "selftest: resume restored progress " << restoredProgress << std::endl;
   restored.shutdown();
+
+  EngineConfig boostConfig;
+  boostConfig.savePath = (base / "boost").string();
+  Engine boost((base / "boost-state").string(), boostConfig);
+  if (!boost.init(error)) return false;
+  AddOptions boostOptions;
+  boostOptions.stopped = true;
+  std::string boostID;
+  if (!boost.addTorrentFile(std::string(torrentBytes.begin(), torrentBytes.end()),
+                            boostOptions, boostID, error)) return false;
+  boost::json::object statusRequest{{"op", "boost_piece_status"}, {"id", boostID},
+                                   {"piece", info.num_pieces() - 1}};
+  if (!waitFor(10s, [&] {
+        boost.tick();
+        return boost.handle(statusRequest).at("ok") == true;
+      })) {
+    error = "selftest: native boost storage did not become ready";
+    return false;
+  }
+  auto const finalPiece = lt::piece_index_t{info.num_pieces() - 1};
+  auto const finalLength = static_cast<std::size_t>(info.piece_size(finalPiece));
+  std::string_view piece(payload.data() + payload.size() - finalLength, finalLength);
+  auto const submit = [&](std::string_view bytes) {
+    return boost.handle({{"op", "boost_piece"}, {"id", boostID},
+                         {"piece", static_cast<int>(finalPiece)}, {"data", base64Encode(bytes)}});
+  };
+  std::string corrupted(piece);
+  corrupted.front() ^= 1;
+  if (submit(corrupted).at("ok") != false || submit(piece).at("accepted") != true
+      || !waitFor(10s, [&] {
+           boost.tick();
+           auto const result = boost.handle(statusRequest);
+           return result.at("ok") == true && result.at("havePiece") == true;
+         }) || submit(piece).at("accepted") != false) {
+    error = "selftest: native boost failed validation, acknowledgement or duplicate handling";
+    return false;
+  }
+  auto const boostState = boost.handle({{"op", "list"}}).at("torrents").as_object();
+  if (boostState.at(boostID).as_object().at("status") != "stopped") {
+    error = "selftest: native boost changed the torrent's paused state";
+    return false;
+  }
+  boost.shutdown();
+  std::cout << "selftest: native piece submission and acknowledgement verified" << std::endl;
 
   fs::remove_all(base, fsEc);
   std::cout << "SELFTEST PASS" << std::endl;

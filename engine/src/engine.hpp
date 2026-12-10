@@ -17,12 +17,15 @@
 
 namespace drift {
 
+enum class ContentLayout { original, subfolder, noSubfolder };
+
 struct AddOptions {
   std::string savePath;
   bool stopped = false;
   bool sequential = false;
   bool firstLastPiecePriority = false;
   bool autoManaged = true;
+  ContentLayout contentLayout = ContentLayout::original;
   std::string category;
   std::vector<std::string> tags;
 };
@@ -77,8 +80,10 @@ class Engine {
   boost::json::object startStop(boost::json::object const& request, bool start);
   boost::json::object list();
   boost::json::object details(std::string const& hash);
+  boost::json::object peers(std::string const& hash);
   boost::json::object exportTorrent(std::string const& hash);
   boost::json::object pieceStates(std::string const& hash);
+  boost::json::object boostPiece(boost::json::object const& request, bool submit);
   boost::json::object limits();
   boost::json::object setLimits(boost::json::object const& request);
   boost::json::object setFlags(boost::json::object const& request);
@@ -109,6 +114,7 @@ class Engine {
   boost::json::object summary(lt::torrent_handle const& handle) const;
   boost::json::object summaryForHash(std::string const& hash) const;
   boost::json::object detailsFor(lt::torrent_handle const& handle) const;
+  static boost::json::array peersFor(lt::torrent_handle const& handle);
 
   void popAlerts();
   void saveResume(lt::torrent_handle const& handle);
@@ -119,7 +125,9 @@ class Engine {
   void loadConfig();
   void saveConfig() const;
   std::string resumePath(std::string const& hash) const;
+  void removeResumeAliases(std::string const& id, lt::info_hash_t const& hashes) const;
   std::string torrentHash(lt::torrent_handle const& handle) const;
+  std::string registerTorrent(lt::torrent_handle const& handle, std::string id);
   lt::torrent_handle find(std::string const& hash) const;
   void applyAddOptions(lt::add_torrent_params& atp, AddOptions const& options) const;
   std::string effectiveSavePath(AddOptions const& options) const;
@@ -134,6 +142,7 @@ class Engine {
 
   std::unique_ptr<lt::session> session_;
   std::map<std::string, lt::torrent_handle> torrents_;
+  std::map<lt::torrent_handle, std::string> torrentIDs_;
   std::map<std::string, TorrentMeta> meta_;
   std::map<std::string, std::string> categoryPaths_;
   std::vector<std::string> knownTags_;

@@ -34,7 +34,6 @@ final class LeechGuard {
         var leecherClients: [String] = Defaults.leecherClients
         var banIdleLeechers = true
         var idleMinutes = 15
-        var banUnknownCountry = false
         var banMediaPlayers = false
         var playerClients: [String] = []
         var whitelistClients: [String] = []
@@ -76,25 +75,55 @@ final class LeechGuard {
     var engineBans: (() async -> [String])?
     var performUnban: (([String]) async -> Void)?
 
-    /// Peer id -> first tick we saw it (drives the idle-leech timer).
-    private var firstSeen: [String: Date] = [:]
+    private var reviewTask: Task<Void, Never>?
+    /// Track each peer's observation window per torrent.
+    private var firstSeen: [String: [String: Date]] = [:]
 
-    func review(details: TorrentDetails) {
+    func startReview(using engine: EmbeddedEngine) {
+        guard reviewTask == nil else { return }
+        reviewTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard self != nil else { return }
+                await self?.reviewConnectedPeers(using: engine)
+                do { try await Task.sleep(for: .seconds(15)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func reviewConnectedPeers(using engine: EmbeddedEngine) async {
+        guard config.mode != .off, engine.isConnected else {
+            firstSeen.removeAll()
+            return
+        }
+        let torrents = engine.loadTorrents().filter { $0.peers > 0 }
+        let ids = Set(torrents.map(\.id))
+        firstSeen = firstSeen.filter { ids.contains($0.key) }
+        for torrent in torrents {
+            guard config.mode != .off, engine.isConnected, !Task.isCancelled else { return }
+            if let peers = try? await engine.fetchPeers(for: torrent.id) {
+                await review(peers: peers, torrentID: torrent.id)
+            }
+        }
+    }
+
+    private func review(peers: [PeerRow], torrentID: String) async {
         guard config.mode != .off else { return }
         let now = Date()
-        let current = Set(details.peers.map(\.id))
-        firstSeen = firstSeen.filter { current.contains($0.key) }
+        let current = Set(peers.map(\.id))
+        var observationTimes = (firstSeen[torrentID] ?? [:]).filter { current.contains($0.key) }
 
         var violations: [Violation] = []
-        for row in details.peers {
-            let since = firstSeen[row.id] ?? now
-            firstSeen[row.id] = since
+        for row in peers {
+            let since = observationTimes[row.id] ?? now
+            observationTimes[row.id] = since
             if let violation = Self.violation(
                 for: row, config: config, now: now, seenSince: since
             ) {
                 violations.append(violation)
             }
         }
+        firstSeen[torrentID] = observationTimes
         guard !violations.isEmpty else { return }
 
         append(violations, reasonPrefix: config.mode == .live ? "auto-banned" : "shadow")
@@ -102,7 +131,7 @@ final class LeechGuard {
         if config.mode == .live {
             let ips = Array(Set(violations.map(\.ip)))
             ips.forEach { writeProbeLog("[leechguard] ban ip=\($0)") }
-            Task { await performBan?(ips) }
+            await performBan?(ips)
         }
     }
 
@@ -164,15 +193,6 @@ final class LeechGuard {
             return Violation(
                 ip: row.ip, client: row.client,
                 reason: "media player", matched: matched, time: now
-            )
-        }
-
-        if config.banUnknownCountry,
-           row.client.isEmpty,
-           row.countryCode.lowercased() == "cn" {
-            return Violation(
-                ip: row.ip, client: row.client,
-                reason: "unknown client from CN", matched: "", time: now
             )
         }
 

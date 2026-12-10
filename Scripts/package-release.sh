@@ -25,6 +25,7 @@ if [[ "${1:-}" == "--dev-id" ]]; then
     shift 2
 fi
 VERSION="${1:-}"
+DEFAULT_VERSION="$(plutil -extract CFBundleShortVersionString raw Support/Info.plist)"
 
 BIN=".build/out/Products/Release/Drift"
 HELPER=".build/out/Products/Release/drift-tunnel-helper"
@@ -43,9 +44,9 @@ if [[ ! -f "$BIN" || ! -f "$HELPER" ]]; then
 fi
 
 if [[ -z "$VERSION" ]]; then
-    VERSION=$(xcrun plutil -extract CFBundleShortVersionString raw \
-        .build/Drift.app/Contents/Info.plist 2>/dev/null || echo "2.2.0")
+    VERSION="$DEFAULT_VERSION"
 fi
+BUILD="${BUILD:-$(plutil -extract CFBundleVersion raw Support/Info.plist)}"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
@@ -99,7 +100,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>${VERSION}</string>
+    <string>${BUILD}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

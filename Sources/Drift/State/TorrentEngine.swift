@@ -61,12 +61,14 @@ protocol TorrentEngine: Sendable {
     func torrentExportData(id: String) async throws -> Data
     func webSeedURLs(id: String) async -> [String]
     func pieceStates(id: String) async throws -> [Int]
+    func submitBoostPiece(id: String, piece: Int, data: Data) async throws -> Bool
+    func hasBoostPiece(id: String, piece: Int) async throws -> Bool
 
     // Search (embedded Jackett/Prowlarr)
     func startSearch(pattern: String, category: String) async -> Int64?
     func stopSearch(id: Int64)
     func deleteSearch(id: Int64)
-    func searchResults(id: Int64) async -> (status: String, results: [SearchResult])?
+    func searchResults(id: Int64) async -> SearchSnapshot?
 }
 
 extension TorrentEngine {
@@ -124,10 +126,16 @@ extension TorrentEngine {
     }
     func webSeedURLs(id: String) async -> [String] { [] }
     func pieceStates(id: String) async throws -> [Int] { [] }
+    func submitBoostPiece(id: String, piece: Int, data: Data) async throws -> Bool {
+        throw BoostError.unsupported("The engine does not support submitting pieces")
+    }
+    func hasBoostPiece(id: String, piece: Int) async throws -> Bool {
+        throw BoostError.unsupported("The engine does not support confirming pieces")
+    }
     func startSearch(pattern: String, category: String) async -> Int64? { nil }
     func stopSearch(id: Int64) {}
     func deleteSearch(id: Int64) {}
-    func searchResults(id: Int64) async -> (status: String, results: [SearchResult])? {
+    func searchResults(id: Int64) async -> SearchSnapshot? {
         nil
     }
 }

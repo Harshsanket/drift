@@ -2,20 +2,9 @@
 import Foundation
 import Sparkle
 
-/// Update plumbing around Sparkle.
-///
-/// Division of labor:
-///   - Drift owns the decision: feed URL (off by default), auto-install
-///     switch, and the splash-level "Update now / Later" prompt.
-///   - Sparkle owns verification (EdDSA mandatory) and the installer.
-///
-/// Policy pins:
-///   - No feed URL configured → no check is performed at all; the surface
-///     never invents a "found update" state.
-///   - `updateAuto` never bypasses EdDSA: Sparkle refuses unsigned/invalid
-///     packages; DigestChecker additionally verifies EdDSA before running.
-///   - EdDSA public key is embedded; the matching private key exists only
-///     with the release signer.
+/// Sparkle schedules checks, verifies the signed update archive, and installs it.
+/// Its downloader uses a separate system network session, so Drift defers
+/// signed checks while its per-app HTTP tunnel is enabled.
 @MainActor
 @Observable
 final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
@@ -42,80 +31,108 @@ final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDe
     private(set) var state: State = .idle
 
     private var updater: SPUUpdater?
-    private var driver: SPUStandardUserDriver?
 
-    /// Feed chosen by the user in Settings; nil when unset/disabled.
-    func currentFeedURL() -> String? {
-        let raw = AppSettings.shared.updateFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, let url = URL(string: raw), url.scheme != nil else {
-            return nil
-        }
-        return url.absoluteString
-    }
-
-    /// Sparkle delegate hook (may be called off the main actor): read the
-    /// stored value straight through UserDefaults, which is thread-safe.
-    nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
-        let raw = (UserDefaults.standard.string(forKey: "update.feedURL") ?? "")
+    nonisolated static func feedURL(in defaults: UserDefaults = .standard) -> String? {
+        let raw = AppSettings.savedUpdateFeed(in: defaults)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, let url = URL(string: raw), url.scheme != nil else { return nil }
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return nil }
         return url.absoluteString
     }
 
-    /// Frequency/behaviour knobs.
+    /// Read the same preference and default used by the Settings editor.
+    nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
+        Self.feedURL()
+    }
+
     func allowedChannels(for updater: SPUUpdater) -> Set<String> {
         ["default"]
+    }
+
+    private enum CheckUnavailable: LocalizedError {
+        case tunnelEnabled, invalidFeed
+
+        var errorDescription: String? {
+            switch self {
+            case .tunnelEnabled: "Turn off Drift’s HTTP tunnel to check for signed updates."
+            case .invalidFeed: "Enter a valid HTTP or HTTPS appcast feed URL in Settings."
+            }
+        }
+    }
+
+    private func validateCheck() throws {
+        guard !TunnelService.shared.enabled else { throw CheckUnavailable.tunnelEnabled }
+        guard Self.feedURL() != nil else { throw CheckUnavailable.invalidFeed }
+    }
+
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        try validateCheck()
+    }
+
+    func updater(_ updater: SPUUpdater, shouldDownloadReleaseNotesForUpdate updateItem: SUAppcastItem) -> Bool {
+        !TunnelService.shared.enabled
+    }
+
+    func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
+        // The tunnel can be enabled while Sparkle's update prompt is open.
+        // Its downloader rejects requests without an HTTP(S) URL.
+        if TunnelService.shared.enabled { request.url = nil }
     }
 
     // MARK: - Lifecycle
 
     func start() {
-        guard updater == nil else {
-            if case .idle = state { check(userInitiated: false) }
-            return
+        guard AppSettings.shared.updateAuto, Self.feedURL() != nil else { return }
+        _ = startUpdaterIfNeeded()
+    }
+
+    func automaticChecksChanged() {
+        if let updater {
+            updater.automaticallyChecksForUpdates = AppSettings.shared.updateAuto
+        } else {
+            start()
         }
-        guard AppSettings.shared.updateAuto else {
-            writeProbeLog("[update] auto off, updater dormant")
-            return
-        }
-        guard let feed = currentFeedURL() else {
-            writeProbeLog("[update] no feed configured (disabled)")
-            return
-        }
+    }
+
+    private func startUpdaterIfNeeded() -> SPUUpdater? {
+        if let updater { return updater }
         let host = Bundle.main
         let driver = SPUStandardUserDriver(hostBundle: host, delegate: self)
         let updater = SPUUpdater(
             hostBundle: host, applicationBundle: host, userDriver: driver, delegate: self)
+        let automaticChecks = AppSettings.shared.updateAuto
+        if updater.automaticallyChecksForUpdates != automaticChecks {
+            updater.automaticallyChecksForUpdates = automaticChecks
+        }
         do {
             try updater.start()
         } catch {
-            state = .error("\(error)")
-            return
+            state = .error(describe(error))
+            return nil
         }
         self.updater = updater
-        self.driver = driver
-        writeProbeLog("[update] started (feed host \(URL(string: feed)?.host ?? "?"))")
-        check(userInitiated: false)
+        writeProbeLog("[update] signed checks initialized")
+        return updater
     }
 
     /// Explicit user "Check now" gesture.
-    func check(userInitiated: Bool) {
-        guard let updater else {
-            start()
+    func check() {
+        do {
+            try validateCheck()
+        } catch {
+            state = .error(describe(error))
             return
         }
-        state = .checking
-        if userInitiated {
-            updater.checkForUpdates()
-        } else {
-            updater.checkForUpdatesInBackground()
-        }
+        guard let updater = startUpdaterIfNeeded(), updater.canCheckForUpdates else { return }
+        if !updater.sessionInProgress { state = .checking }
+        updater.checkForUpdates()
     }
 
     /// "Update now" from the splash surface: re-running the check drives the
     /// standard driver into its own verified install flow.
     func install() {
-        check(userInitiated: true)
+        check()
     }
 
     // MARK: - SPUUpdaterDelegate observations
@@ -138,6 +155,9 @@ final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDe
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        let error = error as NSError
+        if case .none = state, error.domain == SUSparkleErrorDomain,
+           error.code == SUError.noUpdateError.rawValue { return }
         state = .error(describe(error))
     }
 

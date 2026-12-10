@@ -229,15 +229,11 @@ final class IPLeakProbe {
     }
 
     nonisolated private static func oneEcho(host: String) async -> String? {
-        // Tunnel-only rule: the configuration must have the relay attached.
-        // A nil proxy dictionary would make this a direct request (banned).
         let config = URLSessionConfiguration.ephemeral
-        TunnelProxy.apply(to: config)
-        guard config.connectionProxyDictionary != nil else { return nil }
         config.timeoutIntervalForRequest = 8
         config.waitsForConnectivity = true
-        guard let url = URL(string: host) else { return nil }
-        let session = URLSession(configuration: config)
+        guard let url = URL(string: host),
+              let session = try? TunnelProxy.makeSession(config, tunnelOnly: true) else { return nil }
         defer { session.finishTasksAndInvalidate() }
         do {
             let (data, _) = try await session.data(from: url)

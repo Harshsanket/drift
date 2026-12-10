@@ -7,11 +7,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-BIN=".build/out/Products/Debug/Drift"
+SWIFT_PRODUCTS="$(swift build --show-bin-path --arch arm64)"
+BIN="$SWIFT_PRODUCTS/Drift"
 APP=".build/Drift.app"
 
 if [[ ! -f "$BIN" ]]; then
-    echo "error: $BIN not found — run: DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift build --arch arm64" >&2
+    echo "error: $BIN not found — run: swift build --arch arm64" >&2
     exit 1
 fi
 
@@ -23,7 +24,7 @@ cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 # Tunnel helper: bundled alongside the app so HelperLauncher finds it
 # (Bundle.main executable dir lookup) without a .build path dependency.
-HELPER=".build/out/Products/Debug/drift-tunnel-helper"
+HELPER="$SWIFT_PRODUCTS/drift-tunnel-helper"
 if [[ -f "$HELPER" ]]; then
     cp "$HELPER" "$APP/Contents/MacOS/drift-tunnel-helper"
 else
@@ -41,7 +42,7 @@ fi
 
 # PartoutNative dynamic framework: both binaries link it; embed under
 # Frameworks and point rpath there before sealing.
-FRAMEWORK=".build/out/Products/Debug/PartoutNative.framework"
+FRAMEWORK="$SWIFT_PRODUCTS/PartoutNative.framework"
 if [[ -d "$FRAMEWORK" ]]; then
     cp -R "$FRAMEWORK" "$APP/Contents/Frameworks/"
     for EXE in "$APP/Contents/MacOS/Drift" "$APP/Contents/MacOS/drift-tunnel-helper"; do
@@ -52,45 +53,13 @@ fi
 
 # Sparkle (update chain): the app binary links it whenever the security
 # build is live; without the framework the app dies in dyld.
-SPARKLE=".build/out/Products/Debug/Sparkle.framework"
-[[ -d "$SPARKLE" ]] || SPARKLE=".build/out/Products/Release/Sparkle.framework"
+SPARKLE="$SWIFT_PRODUCTS/Sparkle.framework"
 if [[ -d "$SPARKLE" ]]; then
     cp -R "$SPARKLE" "$APP/Contents/Frameworks/"
     codesign --force -s - "$APP/Contents/Frameworks/Sparkle.framework"
 fi
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleExecutable</key>
-    <string>Drift</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.harshsanket.drift</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>Drift</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>2.2.0</string>
-    <key>CFBundleVersion</key>
-    <string>220</string>
-    <key>LSApplicationCategoryType</key>
-    <string>public.app-category.utilities</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>26.0</string>
-    <key>NSPrincipalClass</key>
-    <string>NSApplication</string>
-</dict>
-</plist>
-PLIST
+cp Support/Info.plist "$APP/Contents/Info.plist"
 
 echo "Packaged $APP"
 
@@ -103,5 +72,8 @@ echo "Packaged $APP"
 if [[ -d "$APP/Contents/Frameworks/PartoutNative.framework" ]]; then
     codesign --force -s - "$APP/Contents/Frameworks/PartoutNative.framework"
 fi
+if [[ -f "$APP/Contents/MacOS/drift-tunnel-helper" ]]; then
+    codesign --force -s - "$APP/Contents/MacOS/drift-tunnel-helper"
+fi
 codesign --force -s - --entitlements Scripts/entitlements-dev.plist "$APP"
-codesign -v "$APP"
+codesign --verify --deep --strict "$APP"

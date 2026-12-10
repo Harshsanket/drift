@@ -2,6 +2,8 @@
 // Small helpers shared by the engine sources.
 #pragma once
 
+#include <openssl/evp.h>
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -24,6 +26,15 @@ inline std::string hexEncode(const void* data, std::size_t size) {
 template <typename Hash>
 inline std::string hashHex(Hash const& hash) {
   return hexEncode(hash.data(), static_cast<std::size_t>(hash.size()));
+}
+
+// Callers bound input to the protocol frame size before encoding.
+inline std::string base64Encode(std::string_view input) {
+  std::string out((input.size() + 2) / 3 * 4 + 1, '\0');
+  auto const size = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()),
+      reinterpret_cast<unsigned char const*>(input.data()), static_cast<int>(input.size()));
+  out.resize(static_cast<std::size_t>(size));
+  return out;
 }
 
 inline std::string base64Decode(std::string_view input) {

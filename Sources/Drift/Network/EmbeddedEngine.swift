@@ -15,6 +15,8 @@ enum EmbeddedEngineError: LocalizedError {
     case notRunning
     case timeout
     case protocolError(String)
+    case commandRejected(String)
+    case metadataTooLarge
     case protocolVersion(Int)
     case shortRead
     case connectionClosed
@@ -31,6 +33,10 @@ enum EmbeddedEngineError: LocalizedError {
             "Timed out connecting to the embedded engine."
         case .protocolError(let message):
             "Embedded engine protocol error: \(message)"
+        case .commandRejected(let message):
+            message
+        case .metadataTooLarge:
+            "The torrent metadata exceeds the 20 MiB limit."
         case .protocolVersion(let version):
             "Drift and drift-engine versions do not match (engine protocol \(version)). Update the app."
         case .shortRead:
@@ -81,7 +87,7 @@ final class EmbeddedStore: @unchecked Sendable {
         }
         lock.lock()
         torrentMap = next
-        if let categories { categoryMap = nextCategories }
+        if categories != nil { categoryMap = nextCategories }
         if let tags { tagList = tags }
         if let stats { statsValue = Self.statistics(stats) }
         lock.unlock()
@@ -131,26 +137,12 @@ final class EmbeddedStore: @unchecked Sendable {
         return torrentMap[id]
     }
 
-    func setStatus(_ ids: [String], _ status: TorrentStatus) {
-        lock.lock()
-        for id in ids {
-            torrentMap[id]?.status = status
-        }
-        lock.unlock()
-    }
-
     func remove(_ ids: [String]) {
         lock.lock()
         for id in ids {
             torrentMap.removeValue(forKey: id)
             detailMap.removeValue(forKey: id)
         }
-        lock.unlock()
-    }
-
-    func upsert(_ summary: TorrentSummary) {
-        lock.lock()
-        torrentMap[summary.id] = summary
         lock.unlock()
     }
 
@@ -255,22 +247,6 @@ final class EmbeddedStore: @unchecked Sendable {
                 downloaded: int(row["downloaded"])
             )
         }
-        let peers = (raw["peers"] as? [[String: Any]] ?? []).map { row in
-            PeerRow(
-                ip: string(row["ip"]) ?? "?",
-                port: Int(int(row["port"])),
-                client: string(row["client"]) ?? "",
-                flags: string(row["flags"]) ?? "",
-                connection: string(row["connection"]) ?? "",
-                progress: double(row["progress"]),
-                downSpeed: int(row["downSpeed"]),
-                upSpeed: int(row["upSpeed"]),
-                country: string(row["country"]) ?? "",
-                countryCode: string(row["countryCode"]) ?? "",
-                downloaded: int(row["downloaded"]),
-                uploaded: int(row["uploaded"])
-            )
-        }
         let webSeeds = (raw["webSeeds"] as? [[String: Any]] ?? []).compactMap { row -> WebSeedRow? in
             guard let url = string(row["url"]), !url.isEmpty else { return nil }
             return WebSeedRow(url: url)
@@ -286,10 +262,29 @@ final class EmbeddedStore: @unchecked Sendable {
         return TorrentDetails(
             general: general,
             trackers: trackers,
-            peers: peers,
+            peers: peers(raw["peers"]),
             webSeeds: webSeeds,
             files: files
         )
+    }
+
+    static func peers(_ raw: Any?) -> [PeerRow] {
+        (raw as? [[String: Any]] ?? []).map { row in
+            PeerRow(
+                ip: string(row["ip"]) ?? "?",
+                port: Int(int(row["port"])),
+                client: string(row["client"]) ?? "",
+                flags: string(row["flags"]) ?? "",
+                connection: string(row["connection"]) ?? "",
+                progress: double(row["progress"]),
+                downSpeed: int(row["downSpeed"]),
+                upSpeed: int(row["upSpeed"]),
+                country: string(row["country"]) ?? "",
+                countryCode: string(row["countryCode"]) ?? "",
+                downloaded: int(row["downloaded"]),
+                uploaded: int(row["uploaded"])
+            )
+        }
     }
 }
 
@@ -335,6 +330,8 @@ private final class ReadyGate: @unchecked Sendable {
 actor EmbeddedConnection {
     private let connection: NWConnection
     private var pending: CheckedContinuation<EngineMessage, Error>?
+    private var pendingRequestID: Int64?
+    private var nextRequestID: Int64 = 0
     private var requestTimeout: Task<Void, Never>?
     private var busy = false
     private var closed = false
@@ -389,22 +386,27 @@ actor EmbeddedConnection {
         guard !closed else { throw EmbeddedEngineError.connectionClosed }
         busy = true
         defer { busy = false }
-        let frame = try Self.makeFrame(object.raw)
+        nextRequestID += 1
+        let requestID = nextRequestID
+        var payload = object.raw
+        payload["requestId"] = requestID
+        let frame = try Self.makeFrame(payload)
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<EngineMessage, Error>) in
             pending = continuation
+            pendingRequestID = requestID
             requestTimeout = Task { [weak self] in
                 do {
                     try await Task.sleep(nanoseconds: 20_000_000_000)
                 } catch {
                     return // response arrived; do not fail the next request
                 }
-                await self?.failPending(EmbeddedEngineError.timeout)
+                await self?.failRequest(id: requestID, error: EmbeddedEngineError.timeout)
             }
             Task { [weak self] in
                 do {
                     try await self?.sendFrame(frame)
                 } catch {
-                    await self?.failPending(error)
+                    await self?.failRequest(id: requestID, error: error)
                 }
             }
         }
@@ -444,6 +446,7 @@ actor EmbeddedConnection {
         closed = true
         requestTimeout?.cancel()
         requestTimeout = nil
+        pendingRequestID = nil
         connection.cancel()
         if let pending {
             self.pending = nil
@@ -454,11 +457,9 @@ actor EmbeddedConnection {
         for waiter in waiters { waiter.resume() }
     }
 
-    private func failPending(_ error: Error) {
-        requestTimeout?.cancel()
-        requestTimeout = nil
-        pending?.resume(throwing: error)
-        pending = nil
+    private func failRequest(id: Int64, error: Error) {
+        guard pendingRequestID == id else { return }
+        close(error: error)
     }
 
     private func pump() async {
@@ -492,10 +493,20 @@ actor EmbeddedConnection {
             return
         }
         guard let pending else { return }
+        guard let requestID = message.raw["requestId"] as? Int64, requestID == pendingRequestID else {
+            close(error: EmbeddedEngineError.protocolError("reply did not match the pending request"))
+            return
+        }
         requestTimeout?.cancel()
         requestTimeout = nil
+        pendingRequestID = nil
         self.pending = nil
-        pending.resume(returning: message)
+        if message.raw["ok"] as? Bool == false {
+            let reason = message.raw["message"] as? String ?? "The embedded engine rejected the command."
+            pending.resume(throwing: EmbeddedEngineError.commandRejected(reason))
+        } else {
+            pending.resume(returning: message)
+        }
     }
 
     private func receiveExactly(_ count: Int) async throws -> Data {
@@ -546,17 +557,19 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     static let shared = EmbeddedEngine()
 
     var onUpdate: (@MainActor @Sendable () -> Void)?
+    var onCommandError: (@MainActor @Sendable (String) -> Void)?
+    var onTorrentAdded: (@MainActor @Sendable (_ pendingID: String, _ id: String) -> Void)?
     var onConnectionLost: (@MainActor @Sendable (String) -> Void)?
 
     private let stateDir: URL
     private let socketPath: String
     private let binaryURL: URL?
     private let searchConfigurationOverride: ExternalSearchConfiguration?
-    private let urlSession: URLSession
+    private let urlSessionOverride: URLSession?
     private let store = EmbeddedStore()
     private let stateLock = NSLock()
     private let searchLock = NSLock()
-    private var searchStates: [Int64: (status: String, results: [SearchResult])] = [:]
+    private var searchStates: [Int64: SearchSnapshot] = [:]
     private var searchTasks: [Int64: Task<Void, Never>] = [:]
     private var nextSearchID: Int64 = 1
     private let refreshLock = NSLock()
@@ -577,7 +590,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         socketPath: String? = nil,
         binaryURL: URL? = nil,
         searchConfiguration: ExternalSearchConfiguration? = nil,
-        urlSession: URLSession = .shared
+        urlSession: URLSession? = nil
     ) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -586,7 +599,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         self.socketPath = socketPath ?? defaultDir.appendingPathComponent("engine.sock").path
         self.binaryURL = binaryURL
         self.searchConfigurationOverride = searchConfiguration
-        self.urlSession = urlSession
+        self.urlSessionOverride = urlSession
     }
 
     var isConnected: Bool {
@@ -778,6 +791,13 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         Task { @MainActor in onUpdate() }
     }
 
+    private func notifyCommandError(_ error: Error) {
+        let message = error.localizedDescription
+        writeProbeLog("[embedded] command failed: \(message)")
+        guard let onCommandError else { return }
+        Task { @MainActor in onCommandError(message) }
+    }
+
     private func notifyConnectionLost(_ message: String) {
         guard let onConnectionLost else { return }
         Task { @MainActor in onConnectionLost(message) }
@@ -950,6 +970,11 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
 
     func torrentExportData(id: String) async throws -> Data {
         let response = try await request(["op": "export_torrent", "id": id])
+        if response["encoding"] as? String == "base64",
+           let string = response["data"] as? String,
+           let data = Data(base64Encoded: string) {
+            return data
+        }
         guard let hex = response["data"] as? String, hex.count % 2 == 0 else {
             throw EmbeddedEngineError.protocolError("engine did not return torrent metadata")
         }
@@ -968,8 +993,12 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     }
 
     func webSeedURLs(id: String) async -> [String] {
-        let details = await fetchDetails(for: id)
-        return details.webSeeds.map(\.url)
+        guard let response = try? await request(["op": "details", "id": id]),
+              let details = response["torrent"] as? [String: Any],
+              let seeds = details["webSeeds"] as? [[String: Any]] else { return [] }
+        return seeds.compactMap { seed in
+            seed["seedType"] as? String == "url" ? seed["url"] as? String : nil
+        }
     }
 
     func pieceStates(id: String) async throws -> [Int] {
@@ -978,6 +1007,24 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             throw EmbeddedEngineError.protocolError("engine did not return piece states")
         }
         return states
+    }
+
+    func submitBoostPiece(id: String, piece: Int, data: Data) async throws -> Bool {
+        let response = try await request([
+            "op": "boost_piece", "id": id, "piece": piece, "data": data.base64EncodedString(),
+        ])
+        guard let accepted = response["accepted"] as? Bool else {
+            throw BoostError.torrentState(response["message"] as? String ?? "The engine did not accept the piece")
+        }
+        return accepted
+    }
+
+    func hasBoostPiece(id: String, piece: Int) async throws -> Bool {
+        let response = try await request(["op": "boost_piece_status", "id": id, "piece": piece])
+        guard let havePiece = response["havePiece"] as? Bool else {
+            throw BoostError.torrentState(response["message"] as? String ?? "The engine did not report the piece status")
+        }
+        return havePiece
     }
 
     func fetchDetails(for id: String) async -> TorrentDetails {
@@ -994,6 +1041,11 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             writeProbeLog("[embedded] details failed: \(error.localizedDescription)")
             return loadDetails(for: id)
         }
+    }
+
+    func fetchPeers(for id: String) async throws -> [PeerRow] {
+        let response = try await request(["op": "peers", "id": id])
+        return EmbeddedStore.peers(response["peers"])
     }
 
     func transferActivity() -> Bool {
@@ -1045,129 +1097,129 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
 
     func addTorrent(source: AddSource, options: AddOptions) -> TorrentSummary {
         let placeholder = Self.placeholder(for: source)
-        let optionsDictionary = Self.optionsDictionary(options)
+        let optionsMessage = EngineMessage(raw: Self.optionsDictionary(options))
 
         switch source {
         case .magnetOrURL(let text):
             let lower = text.lowercased()
             if lower.hasPrefix("magnet:") || lower.contains("xt=urn:btih") {
-                submitAdd([
-                    "op": "add",
-                    "magnet": text,
-                    "options": optionsDictionary,
-                ], placeholder: placeholder)
+                submitAdd(placeholder: placeholder) { _ in
+                    EngineMessage(raw: ["op": "add", "magnet": text, "options": optionsMessage.raw])
+                }
             } else if let url = URL(string: text),
                       let scheme = url.scheme?.lowercased(),
                       scheme == "http" || scheme == "https" {
-                store.upsert(placeholder)
-                notifyUpdate()
-                downloadAndAdd(url, options: optionsDictionary, placeholder: placeholder)
+                submitAdd(placeholder: placeholder) { engine in
+                    let data = try await engine.downloadTorrentMetadata(from: url)
+                    return EngineMessage(raw: [
+                        "op": "add", "torrent": data.base64EncodedString(), "options": optionsMessage.raw,
+                    ])
+                }
             } else {
-                let redacted = ExternalSearchClient.redactAPIKey(text)
-                writeProbeLog("[embedded] add rejected source=\(redacted.prefix(40))")
+                notifyCommandError(EmbeddedEngineError.commandRejected("Enter a magnet link or an HTTP(S) torrent URL."))
             }
         case .torrentFile(let url):
-            guard let data = try? Data(contentsOf: url),
-                  data.count <= Self.maxTorrentMetadataBytes else {
-                writeProbeLog("[embedded] add rejected file=\(url.lastPathComponent)")
-                return placeholder
+            submitAdd(placeholder: placeholder) { _ in
+                let data = try Self.readTorrentMetadata(from: url)
+                return EngineMessage(raw: [
+                    "op": "add", "torrent": data.base64EncodedString(), "options": optionsMessage.raw,
+                ])
             }
-            submitAdd([
-                "op": "add",
-                "torrent": data.base64EncodedString(),
-                "options": optionsDictionary,
-            ], placeholder: placeholder)
         }
         return placeholder
     }
 
-    private func submitAdd(_ request: [String: Any], placeholder: TorrentSummary) {
-        store.upsert(placeholder)
-        notifyUpdate()
-        writeProbeLog("[embedded] add id=\(placeholder.id) name=\(placeholder.name)")
-        let message = EngineMessage(raw: request)
+    private func submitAdd(
+        placeholder: TorrentSummary,
+        buildRequest: @escaping @Sendable (EmbeddedEngine) async throws -> EngineMessage
+    ) {
         Task { [weak self] in
             guard let self else { return }
             do {
+                let message = try await buildRequest(self)
                 let response = try await self.request(message)
-                if let id = response["id"] as? String {
-                    writeProbeLog("[embedded] add accepted id=\(id)")
-                }
                 if let connection = self.currentConnection() {
                     try? await self.refresh(using: connection)
                 }
+                if let id = response["id"] as? String, let onTorrentAdded = self.onTorrentAdded {
+                    await onTorrentAdded(placeholder.id, id)
+                }
             } catch {
-                writeProbeLog("[embedded] add failed: \(error.localizedDescription)")
-                self.store.remove([placeholder.id])
-                self.notifyUpdate()
+                self.notifyCommandError(error)
             }
         }
     }
 
-    /// Search results may point at a .torrent URL rather than a magnet. Fetch
-    /// it with the same HTTP stack and add it as a torrent file.
-    private func downloadAndAdd(
-        _ url: URL,
-        options: [String: Any],
-        placeholder: TorrentSummary
-    ) {
-        let session = urlSession
-        let optionsMessage = EngineMessage(raw: options)
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 30
-                request.cachePolicy = .reloadIgnoringLocalCacheData
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                      data.count <= Self.maxTorrentMetadataBytes
-                else {
-                    throw EmbeddedEngineError.protocolError("torrent download rejected")
-                }
-                let message = EngineMessage(raw: [
-                    "op": "add",
-                    "torrent": data.base64EncodedString(),
-                    "options": optionsMessage.raw,
-                ])
-                _ = try await self.request(message)
-                if let connection = self.currentConnection() {
-                    try? await self.refresh(using: connection)
-                }
-            } catch {
-                writeProbeLog("[embedded] torrent URL add failed: \(error.localizedDescription)")
-                self.store.remove([placeholder.id])
-                self.notifyUpdate()
-            }
+    private static func readTorrentMetadata(from url: URL) throws -> Data {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true else {
+            throw EmbeddedEngineError.commandRejected("Choose a regular .torrent file.")
         }
+        if let fileSize = values.fileSize, fileSize > maxTorrentMetadataBytes {
+            throw EmbeddedEngineError.metadataTooLarge
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maxTorrentMetadataBytes + 1) ?? Data()
+        guard data.count <= maxTorrentMetadataBytes else {
+            throw EmbeddedEngineError.metadataTooLarge
+        }
+        return data
+    }
+
+    private func downloadTorrentMetadata(from url: URL) async throws -> Data {
+        let session = try urlSessionOverride ?? TunnelProxy.makeSession()
+        defer { if urlSessionOverride == nil { session.finishTasksAndInvalidate() } }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            bytes.task.cancel()
+            throw EmbeddedEngineError.commandRejected("The torrent URL did not return a torrent file.")
+        }
+        let limit = Self.maxTorrentMetadataBytes
+        guard response.expectedContentLength <= Int64(limit) else {
+            bytes.task.cancel()
+            throw EmbeddedEngineError.metadataTooLarge
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in bytes {
+            guard data.count < limit else {
+                bytes.task.cancel()
+                throw EmbeddedEngineError.metadataTooLarge
+            }
+            data.append(byte)
+        }
+        return data
     }
 
     func start(ids: [String]) {
         guard !ids.isEmpty else { return }
-        Task { [weak self] in
-            _ = try? await self?.request(["op": "start", "ids": ids])
-        }
+        mutate(["op": "start", "ids": ids])
     }
 
     func stop(ids: [String]) {
         guard !ids.isEmpty else { return }
-        store.setStatus(ids, .stopped)
-        notifyUpdate()
-        Task { [weak self] in
-            _ = try? await self?.request(["op": "stop", "ids": ids])
-        }
+        mutate(["op": "stop", "ids": ids])
     }
 
     func remove(ids: [String], deleteFiles: Bool) {
         guard !ids.isEmpty else { return }
-        store.remove(ids)
-        notifyUpdate()
         Task { [weak self] in
-            _ = try? await self?.request([
-                "op": "remove",
-                "ids": ids,
-                "deleteFiles": deleteFiles,
-            ])
+            guard let self else { return }
+            do {
+                let response = try await self.request(["op": "remove", "ids": ids, "deleteFiles": deleteFiles])
+                self.store.remove(response["removed"] as? [String] ?? [])
+                self.notifyUpdate()
+            } catch {
+                self.notifyCommandError(error)
+            }
         }
     }
 
@@ -1175,8 +1227,12 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         let message = EngineMessage(raw: request)
         Task { [weak self] in
             guard let self else { return }
-            _ = try? await self.request(message)
-            if refresh { self.refreshSoon() }
+            do {
+                _ = try await self.request(message)
+                if refresh { self.refreshSoon() }
+            } catch {
+                self.notifyCommandError(error)
+            }
         }
     }
 
@@ -1417,35 +1473,33 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         }
         guard let configuration, configuration.isConfigured else { return nil }
 
-        let id: Int64 = searchLock.withLock {
+        return searchLock.withLock {
             let value = nextSearchID
             nextSearchID += 1
-            searchStates[value] = (status: "Running", results: [])
+            searchStates[value] = SearchSnapshot()
+            searchTasks[value] = Task { [weak self] in
+                await self?.runSearch(id: value, configuration: configuration, pattern: pattern, category: category)
+            }
             return value
         }
-
-        let session = urlSession
-        let task = Task { [weak self] in
-            do {
-                let results = try await ExternalSearchClient(session: session).search(
-                    configuration: configuration,
-                    query: pattern,
-                    category: category
-                )
-                self?.finishSearch(id, results: results)
-            } catch {
-                writeProbeLog("[search] external failed: \(error.localizedDescription)")
-                self?.finishSearch(id, results: [])
-            }
-        }
-        searchLock.withLock {
-            searchTasks[id] = task
-        }
-        writeProbeLog("[search] external started id=\(id)")
-        return id
     }
 
-    func searchResults(id: Int64) async -> (status: String, results: [SearchResult])? {
+    private func runSearch(
+        id: Int64, configuration: ExternalSearchConfiguration, pattern: String, category: String
+    ) async {
+        do {
+            let session = try urlSessionOverride ?? TunnelProxy.makeSession()
+            defer { if urlSessionOverride == nil { session.finishTasksAndInvalidate() } }
+            let results = try await ExternalSearchClient(session: session).search(
+                configuration: configuration, query: pattern, category: category
+            )
+            finishSearch(id, with: SearchSnapshot(status: "Stopped", results: results))
+        } catch {
+            finishSearch(id, with: SearchSnapshot(status: "Stopped", errorMessage: error.localizedDescription))
+        }
+    }
+
+    func searchResults(id: Int64) async -> SearchSnapshot? {
         searchLock.withLock {
             searchStates[id]
         }
@@ -1471,12 +1525,12 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         task?.cancel()
     }
 
-    private func finishSearch(_ id: Int64, results: [SearchResult]) {
-        searchLock.lock()
-        searchStates[id] = (status: "Stopped", results: results)
-        searchTasks[id] = nil
-        searchLock.unlock()
-        writeProbeLog("[search] external finished id=\(id) results=\(results.count)")
+    private func finishSearch(_ id: Int64, with snapshot: SearchSnapshot) {
+        searchLock.withLock {
+            searchTasks[id] = nil
+            guard searchStates[id]?.status == "Running" else { return }
+            searchStates[id] = snapshot
+        }
     }
 
     // MARK: Placeholders
@@ -1488,6 +1542,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             "sequential": options.sequentialDownload,
             "firstLastPiecePriority": options.firstLastPiecePriority,
             "autoManaged": options.autoManaged,
+            "contentLayout": options.contentLayout.rawValue,
         ]
         if let category = options.category, !category.isEmpty {
             values["category"] = category

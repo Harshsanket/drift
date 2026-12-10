@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 import Darwin
+import Network
 import Partout
 import PartoutNative
 
@@ -14,7 +15,7 @@ import PartoutNative
 /// Access model:
 ///   - The helper is a long-lived root process started once per machine
 ///     boot via an admin-password prompt (osascript). It owns the utun.
-///   - The app talks to it over a 0600 root-owned Unix socket
+///   - The app talks to it over a Unix socket with peer credential checks
 ///     (/var/run/drift/tunnel-ctl.sock): ping/start/status/stop, line JSON.
 ///   - The profile is a plain WireGuard .conf, pasted into Settings and
 ///     stored in the classic keychain (service com.drift.connection,
@@ -56,22 +57,22 @@ final class TunnelService {
     // MARK: - Persistence
 
     private static func loadEnabled() -> Bool {
-        UserDefaults.standard.bool(forKey: "tunnel.enabled")
+        TunnelProxy.isRequired
     }
 
     private static let profileAccount = "tunnel.wireguard"
-    private static let enabledKey = "tunnel.enabled"
 
     /// Bindable switch. Toggling off also tears everything down.
     var enabled: Bool = TunnelService.loadEnabled() {
         didSet {
             guard oldValue != enabled else { return }
-            UserDefaults.standard.set(enabled, forKey: TunnelService.enabledKey)
+            TunnelProxy.setRequired(enabled)
             writeProbeLog("[tunnel] enabled=\(enabled)")
             if enabled {
                 phase = .needsElevation
                 refresh()
             } else {
+                stopPolling()
                 stopTunnel()
             }
         }
@@ -87,6 +88,7 @@ final class TunnelService {
 
     /// User gesture path: elevate once, wait for ctl, start the tunnel.
     func startWithElevation() async {
+        guard enabled else { return }
         setPhase(.starting)
         do {
             if CtlClient.ping() == nil {
@@ -100,6 +102,7 @@ final class TunnelService {
                 setPhase(.down("helper not reachable"))
                 return
             }
+            guard enabled else { return }
             port = ping.socksPort
             TunnelProxy.publish(port: ping.socksPort, active: false)
             try await startTunnel()
@@ -134,15 +137,12 @@ final class TunnelService {
         pollTask = Task { [weak self] in
             while let self, self.enabled, !Task.isCancelled {
                 if let response = CtlClient.status() {
-                    await self.absorb(response)
+                    self.absorb(response)
                 } else if self.phase == .up || self.phase == .starting {
-                    // Helper vanished: kill-switch stays enforced by the
-                    // relay's death, we just drop to a down state.
-                    self.phase = .down("helper exited")
-                    IPLeakProbe.shared.observePhase(.down("helper exited"))
+                    TunnelProxy.publish(port: 0, active: false)
+                    self.setPhase(.down("helper exited"))
                     self.deviceName = nil
                 }
-                TunnelProxy.sweepKillSwitch()
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
@@ -191,6 +191,7 @@ final class TunnelService {
         let payload = try await Task.detached(priority: .userInitiated) {
             try CProfileImport.wireguardPayload(text: text)
         }.value
+        guard enabled else { return }
         // OpenVPN statics live only in the raw text (`ifconfig` directive);
         // WireGuard carries its address inside the imported payload.
         let staticSetup = CProfileImport.staticIPv4(fromProfileText: text)
@@ -432,52 +433,70 @@ enum HelperLauncher {
 /// Nonisolated, safe for any thread. URL session configuration consults the
 /// live snapshot; the only writer is the status poller / lifecycle calls.
 enum TunnelProxy {
+    private static let enabledKey = "tunnel.enabled"
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var livePort = 0
-    nonisolated(unsafe) private static var active = false
+    nonisolated(unsafe) private static var relayPort: UInt16?
+    nonisolated(unsafe) private static let sessions = NSHashTable<URLSession>.weakObjects()
 
-    nonisolated(unsafe) static var onRebuild: (@Sendable () -> Void)?
+    static var isRequired: Bool {
+        UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
+    static func setRequired(_ required: Bool) {
+        let obsoleteSessions = lock.withLock {
+            relayPort = nil
+            UserDefaults.standard.set(required, forKey: enabledKey)
+            return drainSessions()
+        }
+        obsoleteSessions.forEach { $0.invalidateAndCancel() }
+    }
 
     static func publish(port: Int, active: Bool) {
-        lock.lock()
-        let changed = livePort != port || active != TunnelProxy.active
-        TunnelProxy.livePort = port
-        TunnelProxy.active = active
-        lock.unlock()
-        if changed {
-            onRebuild?()
+        let obsoleteSessions = lock.withLock { () -> [URLSession] in
+            let newPort = active && port > 0 ? UInt16(exactly: port) : nil
+            guard relayPort != newPort else { return [] }
+            relayPort = newPort
+            return drainSessions()
+        }
+        obsoleteSessions.forEach { $0.invalidateAndCancel() }
+    }
+
+    private static func drainSessions() -> [URLSession] {
+        let obsoleteSessions = sessions.allObjects
+        sessions.removeAllObjects()
+        return obsoleteSessions
+    }
+
+    static func configure(
+        _ configuration: URLSessionConfiguration, required: Bool, port: UInt16?
+    ) throws {
+        guard required else { return }
+        guard let port, let endpointPort = NWEndpoint.Port(rawValue: port), port != 0 else {
+            throw RouteError.tunnelUnavailable
+        }
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: endpointPort)
+        var proxy = ProxyConfiguration(httpCONNECTProxy: endpoint)
+        proxy.allowFailover = false
+        configuration.proxyConfigurations = [proxy]
+    }
+
+    static func makeSession(
+        _ configuration: URLSessionConfiguration = .ephemeral, tunnelOnly: Bool = false
+    ) throws -> URLSession {
+        try lock.withLock {
+            try configure(configuration, required: tunnelOnly || isRequired, port: relayPort)
+            let session = URLSession(configuration: configuration)
+            sessions.add(session)
+            return session
         }
     }
 
-    /// Teardown safety: no relay port → never apply a proxy.
-    static func apply(to configuration: URLSessionConfiguration) {
-        lock.lock()
-        let port = livePort
-        let isActive = active
-        lock.unlock()
-        guard isActive, port > 0 else {
-            configuration.connectionProxyDictionary = nil
-            return
-        }
-        configuration.connectionProxyDictionary = [
-            "HTTPEnable": 1,
-            "HTTPProxy": "127.0.0.1",
-            "HTTPPort": port,
-            "HTTPSEnable": 1,
-            "HTTPSProxy": "127.0.0.1",
-            "HTTPSPort": port
-        ]
-    }
+    enum RouteError: LocalizedError {
+        case tunnelUnavailable
 
-    /// Defensive: if pollers die, drop the proxy so nothing routes to a
-    /// dead relay. Called from the poll loop only.
-    static func sweepKillSwitch() {
-        lock.lock()
-        let isActive = active
-        lock.unlock()
-        guard isActive else { return }
-        // Relay death: connect refused → the URL session fails rather than
-        // bypassing; nothing more is needed here.
+        var errorDescription: String? {
+            "Connect the Drift tunnel or turn it off to continue."
+        }
     }
 }
 

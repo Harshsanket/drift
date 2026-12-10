@@ -12,11 +12,10 @@ struct UpdatePromptSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             switch UpdateService.shared.state {
             case .available(let version):
-                Text("Drift \(version) is ready")
+                Text("Drift \(version) is available")
                     .font(.headline)
                 Text("""
-                    A verified update is available. The package is \
-                    checked with the release key before anything runs.
+                    Sparkle checks the downloaded package against the release key before installation.
                     """)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -53,7 +52,7 @@ struct UpdatePromptSheet: View {
                     .foregroundStyle(.secondary)
                 HStack {
                     Button("Try again") {
-                        UpdateService.shared.check(userInitiated: true)
+                        UpdateService.shared.check()
                     }
                     Button("Close", role: .cancel) { dismiss() }
                 }

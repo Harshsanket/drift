@@ -36,6 +36,9 @@ struct BencodeTests {
         #expect(throws: (any Error).self) {
             _ = try Bencode.decode(Data("i999999999999999999999e".utf8))
         }
+        #expect(throws: (any Error).self) { _ = try Bencode.decode(Data("i3ei4e".utf8)) }
+        let deepList = String(repeating: "l", count: 66) + String(repeating: "e", count: 66)
+        #expect(throws: (any Error).self) { _ = try Bencode.decode(Data(deepList.utf8)) }
     }
 }
 
@@ -156,6 +159,42 @@ struct TorrentMetaTests {
         #expect(spans[1].fileOffset == 0)
         #expect(spans[1].length == 2)
         #expect(spans[1].pieceOffset == 2)
+    }
+
+    @Test func multiFileWebSeedUsesFileRelativeRangesAndRetainsQuery() throws {
+        let meta = try TorrentMeta.decode(Self.makeTorrent(
+            pieceLength: 4, fileLengths: [6, 6], topLevel: false
+        ))
+        let base = try #require(URL(string: "https://example.test/mirror/?token=value"))
+        let ranges = try #require(TorrentBoostSource.webSeed(base).ranges(for: 1, meta: meta))
+        #expect(ranges.map(\.url.absoluteString) == [
+            "https://example.test/mirror/boosted.bin/part0.bin?token=value",
+            "https://example.test/mirror/boosted.bin/part1.bin?token=value",
+        ])
+        #expect(ranges.map(\.offset) == [4, 0])
+        #expect(ranges.map(\.pieceOffset) == [0, 2])
+        #expect(ranges.map(\.length) == [2, 2])
+        #expect(ranges.map(\.fileLength) == [6, 6])
+    }
+
+    @Test func fileMirrorRequiresTheExactPartialResponse() throws {
+        let meta = try TorrentMeta.decode(Self.makeTorrent(
+            pieceLength: 4, fileLengths: [10], topLevel: true
+        ))
+        let url = try #require(URL(string: "https://example.test/fixture.bin"))
+        let range = try #require(TorrentBoostSource.mirror(url).ranges(for: 2, meta: meta)?.first)
+        func response(_ status: Int, _ contentRange: String, _ length: String) throws -> HTTPURLResponse {
+            try #require(HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": contentRange, "Content-Length": length,
+                ]
+            ))
+        }
+        #expect(try range.matches(response(206, "bytes 8-9/10", "2")))
+        #expect(try !range.matches(response(200, "bytes 8-9/10", "2")))
+        #expect(try !range.matches(response(206, "bytes 0-1/10", "2")))
+        #expect(try !range.matches(response(206, "bytes 8-9/1000", "2")))
+        #expect(try !range.matches(response(206, "bytes 8-9/10", "1000")))
     }
 
     @Test func lastPieceIsShorter() throws {

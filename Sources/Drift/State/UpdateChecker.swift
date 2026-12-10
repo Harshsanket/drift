@@ -33,7 +33,7 @@ final class UpdateChecker {
 
     var appVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            ?? "2.2.0"
+            ?? "0.0.0"
     }
 
     private static let latestReleaseURL =
@@ -61,9 +61,7 @@ final class UpdateChecker {
         }
     }
 
-    /// Manual-only: update checks never run automatically. The only
-    /// sanctioned launch-time updater is `UpdateService` (Sparkle), which
-    /// stays silent unless a feed is configured and auto-updates are on.
+    /// Checks release metadata for the launch prompt and the manual button.
     func check() async {
         guard !checking else { return }
         checking = true
@@ -78,7 +76,9 @@ final class UpdateChecker {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Drift/\(appVersion)", forHTTPHeaderField: "User-Agent")
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let session = try TunnelProxy.makeSession()
+            defer { session.finishTasksAndInvalidate() }
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 status = .failed("Could not check for updates.")
                 return
@@ -105,6 +105,8 @@ final class UpdateChecker {
                 status = .upToDate
                 writeProbeLog("[update] up to date \(release.tagName)")
             }
+        } catch let error as TunnelProxy.RouteError {
+            status = .failed(error.localizedDescription)
         } catch {
             status = .failed("Could not check for updates.")
             writeProbeLog("[update] failed \(error.localizedDescription)")

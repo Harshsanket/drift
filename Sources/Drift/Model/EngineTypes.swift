@@ -41,7 +41,6 @@ struct AddOptions: Equatable {
     var category: String? = nil
     var tags: [String] = []
     var startAutomatically = true
-    var skipChecking = false
     var sequentialDownload = false
     var firstLastPiecePriority = false
     var contentLayout: ContentLayout = .original
@@ -58,4 +57,10 @@ struct SearchResult: Identifiable, Equatable, Hashable {
     var siteURL: String
     var engineName: String
     var id: String { fileURL + siteURL }
+}
+
+struct SearchSnapshot: Sendable {
+    var status = "Running"
+    var results: [SearchResult] = []
+    var errorMessage: String?
 }

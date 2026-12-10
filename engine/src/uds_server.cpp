@@ -112,8 +112,6 @@ void UdsServer::poll(int timeoutMs) {
     if (errno == EINTR) return;
     return;
   }
-  if (fds[0].revents & POLLIN) acceptClients();
-
   for (std::size_t i = 0; i < clients_.size(); ++i) {
     auto& client = clients_[i];
     if (client.fd < 0) continue;
@@ -128,6 +126,8 @@ void UdsServer::poll(int timeoutMs) {
   clients_.erase(std::remove_if(clients_.begin(), clients_.end(),
                                 [](Client const& client) { return client.fd < 0; }),
                  clients_.end());
+  // New clients join the descriptor set on the next poll.
+  if (fds[0].revents & POLLIN) acceptClients();
 }
 
 void UdsServer::acceptClients() {
@@ -201,6 +201,10 @@ void UdsServer::handleFrame(Client& client, std::string const& payload) {
     response["message"] = "no handler";
   } else {
     response = handler_(value.as_object());
+  }
+  if (!ec && value.is_object()) {
+    auto const* requestId = value.as_object().if_contains("requestId");
+    if (requestId && requestId->is_int64()) response["requestId"] = *requestId;
   }
   enqueue(client, boost::json::serialize(response));
 }

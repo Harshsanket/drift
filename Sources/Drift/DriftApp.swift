@@ -36,6 +36,7 @@ struct DriftApp: App {
         case .unavailable(let reason):
             writeProbeLog("[integrity] verification unavailable: \(reason)")
         }
+        TunnelService.shared.refresh()
         UpdateService.shared.start()
         // GitHub launch check, gated by the About-card toggle: prompts are
         // always user-decided (Download and Update / Later), never silent.

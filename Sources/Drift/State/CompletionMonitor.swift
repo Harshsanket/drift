@@ -13,6 +13,7 @@ final class CompletionMonitor {
     private var lastBadge = -1
 
     func requestPermission() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         UNUserNotificationCenter.current().requestAuthorization(
             options: [.alert, .sound]
         ) { granted, _ in
@@ -23,22 +24,8 @@ final class CompletionMonitor {
     }
 
     func observe(torrents: [TorrentSummary]) {
-        // Test hosts crash on NSApp/UNUserNotificationCenter access.
-        guard !isTestHost else {
-            lastStatuses = [String: TorrentStatus](
-                uniqueKeysWithValues: torrents.map { ($0.id, $0.status) }
-            )
-            return
-        }
         updateBadge(torrents)
         notifyCompletions(torrents)
-    }
-
-    private var isTestHost: Bool {
-        Bundle.main.bundlePath.contains(".xctest")
-            || Bundle.main.bundlePath.contains("swiftpm")
-            || Bundle.main.bundlePath.contains("swift/pm")
-            || ProcessInfo.processInfo.arguments.contains("- XCTestConfigurationFilePath")
     }
 
     private func updateBadge(_ torrents: [TorrentSummary]) {
@@ -74,8 +61,7 @@ final class CompletionMonitor {
     }
 
     private func sendCompletion(_ torrent: TorrentSummary) {
-        // UNUserNotificationCenter.current() throws in test/bundle-less hosts.
-        guard !isTestHost else { return }
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let content = UNMutableNotificationContent()
         content.title = "Download complete"
         content.body = torrent.name

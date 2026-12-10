@@ -25,6 +25,7 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 std::atomic<std::int64_t> g_lastTick{0};
+std::atomic<std::int64_t> g_lastClientFrame{0};
 
 std::int64_t unixNow() {
   return std::chrono::duration_cast<std::chrono::seconds>(
@@ -153,13 +154,11 @@ int main(int argc, char** argv) {
                   << (now - g_lastTick) << "s)" << std::endl;
         ::_exit(70);
       }
-      if (server.hasClient()) {
-        auto const last = server.lastClientFrame();
-        if (last > 0 && now - last > watchdogSeconds) {
-          std::cerr << "drift-engine: watchdog fired (client silent "
-                    << (now - last) << "s)" << std::endl;
-          ::_exit(71);
-        }
+      auto const last = g_lastClientFrame.load();
+      if (last > 0 && now - last > watchdogSeconds) {
+        std::cerr << "drift-engine: watchdog fired (client silent "
+                  << (now - last) << "s)" << std::endl;
+        ::_exit(71);
       }
     }
   });
@@ -169,6 +168,8 @@ int main(int argc, char** argv) {
   auto const startedAt = unixNow();
   while (!g_stop) {
     server.poll(50);
+    // The socket server is owned by this loop. The watchdog reads snapshots.
+    g_lastClientFrame = server.lastClientFrame();
     engine.tick();
     g_lastTick = unixNow();
     if (server.hasClient()) {

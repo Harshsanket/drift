@@ -34,7 +34,7 @@ final class DownloadCenter {
     @MainActor
     @discardableResult
     func startBoost(
-        id: String, name: String, savePath: String, extraMirror: String? = nil
+        id: String, name: String, extraMirror: String? = nil
     ) -> TorrentBoostTask? {
         guard BoosterSettings.shared.enabled else {
             writeProbeLog("[booster] boost ignored: booster disabled")
@@ -47,7 +47,7 @@ final class DownloadCenter {
         let existing = boosts.first { $0.hash == id && $0.status != .failed && $0.status != .done }
         if let existing { return existing }
         let task = TorrentBoostTask(
-            engine: real, hash: id, torrentName: name, savePath: savePath,
+            engine: real, hash: id, torrentName: name,
             extraMirror: extraMirror
         )
         boosts.append(task)
@@ -77,9 +77,7 @@ final class DownloadCenter {
             let current = boostable[torrent.hash]
             if let current, Date().timeIntervalSince(current.fresh) < 3600 { continue }
             let seeds = await real.webSeedURLs(id: torrent.hash)
-            let usable = seeds.filter { url in
-                url.lowercased().hasPrefix("http")
-            }
+            let usable = seeds.filter { TorrentBoostSource.url($0) != nil }
             boostable[torrent.hash] = BoostEligibility(
                 webSeedCount: usable.count, seeds: Array(usable.prefix(6)), fresh: Date()
             )
@@ -374,7 +372,8 @@ final class DirectDownload {
     // MARK: - Start/pause
 
     func start() {
-        guard status != .running, status != .probing else { return }
+        guard status != .running, status != .probing,
+              state.withLock({ $0.runTask == nil }) else { return }
         status = .probing
         phase = "probing"
         let runTask = Task { await run() }
@@ -418,9 +417,19 @@ final class DirectDownload {
     // MARK: - Coordination
 
     private func run() async {
+        defer { state.withLock { $0.runTask = nil } }
+        let session: URLSession
+        do {
+            session = try Self.agentSession(allowCellular: allowCellular)
+        } catch {
+            errorMessage = error.localizedDescription
+            status = .failed
+            return
+        }
+        defer { session.finishTasksAndInvalidate() }
         if totalBytes <= 0 {
             do {
-                totalBytes = try await probe()
+                totalBytes = try await probe(session: session)
             } catch {
                 errorMessage = error.localizedDescription
                 status = .failed
@@ -456,14 +465,13 @@ final class DirectDownload {
         status = .running
         phase = "streams \(streams)"
         await withTaskGroup(of: Void.self) { group in
-            for agent in 0..<streams {
+            for _ in 0..<streams {
                 group.addTask { [weak self] in
-                    await self?.agentLoop(agent: agent)
+                    await self?.agentLoop(session: session)
                 }
             }
             await group.waitForAll()
         }
-        state.withLock { $0.runTask = nil }
         try? handle.close()
         writeHandle = nil
         if Task.isCancelled {
@@ -484,8 +492,7 @@ final class DirectDownload {
         liveSpeedBps = 0
     }
 
-    private func agentLoop(agent: Int) async {
-        let session = Self.agentSession(allowCellular: allowCellular)
+    private func agentLoop(session: URLSession) async {
         var consecutive = 0
         while !Task.isCancelled {
             let chunk: DownloadSidecar.Chunk? = takeNext()
@@ -516,7 +523,7 @@ final class DirectDownload {
                 }
             } catch {
                 consecutive += 1
-                state.withLock { $0.claimed.remove(chunk.index) }
+                _ = state.withLock { $0.claimed.remove(chunk.index) }
                 if consecutive >= 3 {
                     errorMessage = error.localizedDescription
                     status = .failed
@@ -539,13 +546,12 @@ final class DirectDownload {
         }
     }
 
-    private nonisolated static func agentSession(allowCellular: Bool) -> URLSession {
+    private nonisolated static func agentSession(allowCellular: Bool) throws -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 120
         configuration.allowsCellularAccess = allowCellular
-        TunnelProxy.apply(to: configuration)
-        return URLSession(configuration: configuration)
+        return try TunnelProxy.makeSession(configuration)
     }
 
     private func fetchRange(
@@ -615,8 +621,7 @@ final class DirectDownload {
 
     // MARK: - Probe + plan
 
-    private func probe() async throws -> Int64 {
-        let session = Self.agentSession(allowCellular: allowCellular)
+    private func probe(session: URLSession) async throws -> Int64 {
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
         request.timeoutInterval = 15
