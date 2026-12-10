@@ -641,21 +641,18 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     func stop() async {
         let current = stateLock.withLock {
             stopping = true
-            let task = supervisorTask
-            let connection = connection
-            let process = process
+            let snapshot = (task: supervisorTask, connection: self.connection, process: self.process)
             supervisorTask = nil
             self.connection = nil
             connected = false
             startError = nil
             self.process = nil
-            return (task, connection, process)
+            return snapshot
         }
-        let (task, connection, process) = current
 
-        task?.cancel()
-        if let connection { await connection.close() }
-        if let process, process.isRunning {
+        current.task?.cancel()
+        if let connection = current.connection { await connection.close() }
+        if let process = current.process, process.isRunning {
             process.terminate()
             for _ in 0..<50 {
                 if !process.isRunning { break }
