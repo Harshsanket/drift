@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct AddTorrentSheet: View {
     @Bindable var model: ListViewModel
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var sourceFocused: Bool
 
     @State private var sourceText = ""
     @State private var sourceFile: URL?
@@ -29,10 +30,15 @@ struct AddTorrentSheet: View {
     }
 
     private var textIsValid: Bool {
-        let lower = trimmed.lowercased()
-        return lower.hasPrefix("magnet:")
-            || lower.hasPrefix("http://")
-            || lower.hasPrefix("https://")
+        guard !trimmed.contains(where: \.isNewline),
+              let url = URL(string: trimmed), let scheme = url.scheme?.lowercased()
+        else { return false }
+        if scheme == "magnet" {
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains {
+                $0.name.lowercased() == "xt" && $0.value?.isEmpty == false
+            } == true
+        }
+        return (scheme == "http" || scheme == "https") && url.host?.isEmpty == false
     }
 
     private var supportsContentLayout: Bool {
@@ -44,7 +50,7 @@ struct AddTorrentSheet: View {
     }
 
     private var canAdd: Bool {
-        sourceFile != nil || (textIsValid && !trimmed.contains(where: \.isNewline))
+        sourceFile != nil || textIsValid
     }
 
     private var destinationDisplay: String {
@@ -56,8 +62,10 @@ struct AddTorrentSheet: View {
             Text("Add Torrent")
                 .font(.headline)
 
-            TextField("magnet:?xt=… or https://…", text: $sourceText)
+            TextField("Magnet link or URL", text: $sourceText, prompt: Text("magnet:?xt=… or https://…"))
                 .textFieldStyle(.roundedBorder)
+                .focused($sourceFocused)
+                .disabled(sourceFile != nil)
 
             Text("Or choose a .torrent file")
                 .font(.caption)
@@ -71,7 +79,10 @@ struct AddTorrentSheet: View {
                     .truncationMode(.middle)
                     .foregroundStyle(sourceFile == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
                 Spacer()
-                Button("Choose…") { showFileImporter = true }
+                if sourceFile != nil {
+                    Button("Clear File") { sourceFile = nil }
+                }
+                Button("Choose Torrent…") { showFileImporter = true }
             }
 
             Text("Destination")
@@ -85,7 +96,7 @@ struct AddTorrentSheet: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                Button("Choose…") { showDestinationImporter = true }
+                Button("Choose Folder…") { showDestinationImporter = true }
             }
 
             Text("Torrent options")
@@ -95,7 +106,7 @@ struct AddTorrentSheet: View {
             optionsGrid
 
             if showValidationError {
-                Text("Not a valid magnet link or URL")
+                Label("Enter a valid magnet link or HTTP(S) URL.", systemImage: "exclamationmark.circle")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
@@ -145,6 +156,7 @@ struct AddTorrentSheet: View {
                 }
                 model.pendingAddHandoff = nil
             }
+            sourceFocused = sourceFile == nil
         }
         .fileImporter(
             isPresented: $showFileImporter,

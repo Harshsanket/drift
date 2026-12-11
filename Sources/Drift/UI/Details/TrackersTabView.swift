@@ -32,6 +32,7 @@ struct TrackersTabView: View {
                 Table(rows) {
                     TableColumn("URL") { row in
                         Text(row.url)
+                            .help(row.url)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .contextMenu {
@@ -39,7 +40,7 @@ struct TrackersTabView: View {
                                     model.requestEditTracker(row.url)
                                 }
                                 .disabled(!model.isConnected)
-                                Button("Delete") {
+                                Button("Remove", role: .destructive) {
                                     model.removeTrackers([row.url])
                                 }
                                 .disabled(!model.isConnected)
@@ -78,7 +79,6 @@ struct TrackersTabView: View {
                     .width(100)
                 }
                 .scrollContentBackground(.hidden)
-                .frame(height: 178)
             }
         }
     }

@@ -8,9 +8,23 @@ import Foundation
 enum VerificationHooks {
     private static var didRunShowDetails = false
     private static var didRunPeers = false
+    private static var didRunFrontendLayout = false
+    nonisolated static let measuresFrontendLayout = ProcessInfo.processInfo.arguments.contains("--test-frontend-layout")
+    private static var paneFrame = CGRect.zero
+    private static var dockFrame = CGRect.zero
+
+    static func recordFrontendFrame(_ frame: CGRect, isDock: Bool) {
+        guard measuresFrontendLayout else { return }
+        if isDock {
+            dockFrame = frame
+        } else {
+            paneFrame = frame
+        }
+    }
 
     static func runIfNeeded(model: ListViewModel, openWindow: @escaping (String) -> Void) {
         let arguments = ProcessInfo.processInfo.arguments
+        frontendLayout(model: model)
         showDetails(model: model, arguments: arguments)
         peers(model: model, arguments: arguments)
         windows(model: model, arguments: arguments, openWindow: openWindow)
@@ -18,6 +32,104 @@ enum VerificationHooks {
         addAndMutations(model: model, arguments: arguments)
         details(model: model, arguments: arguments)
         runtimeHooks(model: model, arguments: arguments)
+        captureWindows(model: model, arguments: arguments)
+    }
+
+    private static var didRunCapture = false
+
+    private static func captureWindows(model: ListViewModel, arguments: [String]) {
+        guard !didRunCapture,
+              let idx = arguments.firstIndex(of: "--capture-windows"),
+              idx + 1 < arguments.count else { return }
+        didRunCapture = true
+        let outDir = URL(fileURLWithPath: arguments[idx + 1], isDirectory: true)
+        Task { @MainActor in
+            NSApp.activate(ignoringOtherApps: true)
+            let needsSettings = arguments.contains("--show-settings")
+            for _ in 0..<30 {
+                let settingsReady = !needsSettings || NSApp.windows.contains { $0.title == "Settings" && $0.isVisible }
+                if model.isConnected && settingsReady { break }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            try? await Task.sleep(for: .seconds(1.5))
+            try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+            for (index, window) in NSApp.windows.enumerated() where window.isVisible && window.frame.width > 120 {
+                guard let view = window.contentView?.superview ?? window.contentView else { continue }
+                view.layoutSubtreeIfNeeded()
+                let bounds = view.bounds
+                guard let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { continue }
+                view.cacheDisplay(in: bounds, to: rep)
+                guard let data = rep.representation(using: .png, properties: [:]) else { continue }
+                let rawTitle = window.title.isEmpty ? "sheet" : window.title
+                let safeTitle = rawTitle.lowercased()
+                    .replacingOccurrences(of: " ", with: "_")
+                    .replacingOccurrences(of: "/", with: "_")
+                let fileURL = outDir.appendingPathComponent("\(index)_\(safeTitle).png")
+                try? data.write(to: fileURL)
+                writeProbeLog("[capture] saved \(fileURL.path) \(Int(bounds.width))x\(Int(bounds.height))")
+            }
+            EmbeddedEngine.shared.terminateNow()
+            exit(0)
+        }
+    }
+
+    // Exercises the actual SwiftUI window even when desktop capture is unavailable.
+    private static func frontendLayout(model: ListViewModel) {
+        guard measuresFrontendLayout, !didRunFrontendLayout else { return }
+        didRunFrontendLayout = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            if let window = NSApp.windows.first(where: { $0.title == "Drift" }) {
+                let centers = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                    .compactMap { window.standardWindowButton($0) }
+                    .map { button in
+                        let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+                        let parent = button.superview
+                        let point = parent?.superview?.convert(center, from: nil) ?? .zero
+                        return "[\(Int(center.x)), \(Int(window.frame.height - center.y)), hit=\(parent?.hitTest(point) === button)]"
+                    }
+                let appearance = window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                    ? "dark" : "light"
+                writeProbeLog("[frontend] window \(Int(window.frame.width))x\(Int(window.frame.height))"
+                    + " \(appearance) fullscreen=\(window.styleMask.contains(.fullScreen)) traffic=\(centers)")
+            }
+            let items = NSApp.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []
+            for title in ["Add Torrent…", "Settings…", "Downloads…"] {
+                let shortcut = items.first { $0.title == title && $0.keyEquivalentModifierMask.contains(.command) }
+                writeProbeLog("[frontend] shortcut \(title) key=\(shortcut?.keyEquivalent ?? "missing")")
+            }
+            await exerciseDock(model, pane: "torrents")
+            model.toggleSearchPane(true)
+            await exerciseDock(model, pane: "search")
+            model.toggleStatsPane(true)
+            await exerciseDock(model, pane: "statistics")
+            model.selectStatus(.all)
+            writeProbeLog("[frontend] layout exercise done")
+        }
+    }
+
+    private static func exerciseDock(_ model: ListViewModel, pane: String) async {
+        model.openDetails()
+        await sampleDockTransition(model, pane: pane, state: "expanded")
+        model.collapseDetailsFromOutsideClick()
+        await sampleDockTransition(model, pane: pane, state: "collapsed")
+    }
+
+    private static func sampleDockTransition(_ model: ListViewModel, pane: String, state: String) async {
+        let initialPaneFrame = paneFrame
+        var paneStaysFixed = true
+        var heights: Set<Int> = []
+        let samples = ProcessInfo.processInfo.arguments.contains("--slow-anim") ? 24 : 8
+        for _ in 0..<samples {
+            try? await Task.sleep(for: .milliseconds(50))
+            paneStaysFixed = paneStaysFixed && paneFrame == initialPaneFrame
+            if model.detailsProgress > 0 && model.detailsProgress < 1 {
+                heights.insert(Int(paneFrame.height.rounded()))
+            }
+        }
+        writeProbeLog("[frontend] \(pane) \(state) progress=\(model.detailsProgress)"
+            + " dockOverPane=\(paneFrame.intersects(dockFrame))"
+            + " paneStaysFixed=\(paneStaysFixed) paneHeightsWhileAnimating=\(heights.sorted())")
     }
 
     // MARK: - Details / peers
@@ -117,6 +229,18 @@ enum VerificationHooks {
         }
         if arguments.contains("--show-add-sheet") {
             model.showAddSheet = true
+        }
+        if arguments.contains("--show-stats") {
+            model.toggleStatsPane(true)
+        }
+        if arguments.contains("--show-rss") {
+            model.toggleRSSPane(true)
+        }
+        if arguments.contains("--show-search") {
+            model.toggleSearchPane(true)
+        }
+        if arguments.contains("--show-torrent-creator") {
+            model.showTorrentCreatorSheet = true
         }
     }
 

@@ -36,7 +36,6 @@ final class StatusItemController: NSObject {
     private var statusItem: NSStatusItem?
     private var statsItem: NSMenuItem?
     private var countsItem: NSMenuItem?
-    private var connectionItem: NSMenuItem?
     private var pauseItem: NSMenuItem?
     private var resumeItem: NSMenuItem?
     private weak var model: ListViewModel?
@@ -70,8 +69,6 @@ final class StatusItemController: NSObject {
         counts.isEnabled = false
         let open = NSMenuItem(title: "Open Drift", action: #selector(openMainAction), keyEquivalent: "o")
         open.target = self
-        let connection = NSMenuItem(title: "Engine Settings…", action: #selector(openSettingsAction), keyEquivalent: "")
-        connection.target = self
         let pause = NSMenuItem(title: "Pause All", action: #selector(pauseAllAction), keyEquivalent: "")
         pause.target = self
         let resume = NSMenuItem(title: "Resume All", action: #selector(resumeAllAction), keyEquivalent: "")
@@ -87,7 +84,6 @@ final class StatusItemController: NSObject {
         menu.addItem(counts)
         menu.addItem(.separator())
         menu.addItem(open)
-        menu.addItem(connection)
         menu.addItem(pause)
         menu.addItem(resume)
         menu.addItem(downloads)
@@ -99,7 +95,6 @@ final class StatusItemController: NSObject {
         statusItem = item
         statsItem = stats
         countsItem = counts
-        connectionItem = connection
         pauseItem = pause
         resumeItem = resume
 
@@ -152,6 +147,9 @@ final class StatusItemController: NSObject {
         let statsText = "↓ \(downText)   ↑ \(DesignSystem.Format.speed(up))"
         if statsItem?.title != statsText {
             statsItem?.title = statsText
+            statusItem.button?.setAccessibilityLabel(
+                "Drift. Download \(downText). Upload \(DesignSystem.Format.speed(up))."
+            )
         }
         let percent = Int((stats.progress * 100).rounded())
         let countsText: String
@@ -168,12 +166,6 @@ final class StatusItemController: NSObject {
         }
         pauseItem?.isEnabled = model.canPauseAll
         resumeItem?.isEnabled = model.canResumeAll
-        let connectionText = model.isConnected
-            ? "Connected — Embedded engine"
-            : "Engine unavailable"
-        if connectionItem?.title != connectionText {
-            connectionItem?.title = connectionText
-        }
     }
 
     @objc private func openMainAction() {

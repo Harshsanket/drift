@@ -30,12 +30,106 @@ struct AddOptions {
   std::vector<std::string> tags;
 };
 
+struct SessionSettings {
+  // Connection
+  int listenPort = 0;
+  bool randomPort = false;
+  std::string listenInterface;
+  std::string outgoingInterface;
+  std::string protocolMode = "both";  // both | tcp | utp
+  bool enableUPnP = false;
+  bool enableNATPMP = false;
+  int connectionsLimit = 500;
+  int maxConnectionsPerTorrent = 100;
+  int uploadSlotsLimit = 20;
+  int maxUploadsPerTorrent = 8;
+  std::string proxyType = "none";  // none | socks4 | socks5 | http
+  std::string proxyHost;
+  int proxyPort = 8080;
+  std::string proxyUsername;
+  std::string proxyPassword;
+  bool proxyPeerConnections = true;
+  bool proxyTrackerConnections = true;
+  bool proxyHostnames = true;
+  bool ipFilterEnabled = false;
+  std::string ipFilterPath;
+  bool applyIPFilterToTrackers = true;
+
+  // BitTorrent & Privacy
+  bool enableDHT = true;
+  bool enableLSD = true;
+  bool enablePeX = true;
+  std::string encryptionMode = "prefer";  // prefer | require | disable
+  bool anonymousMode = false;
+  int activeDownloads = 4;
+  int activeSeeds = 4;
+  int activeLimit = 8;
+  bool dontCountSlowTorrents = true;
+  int inactiveDownRate = 2048;
+  int inactiveUpRate = 2048;
+  int autoManageStartup = 60;
+  double seedingRatioLimit = -1.0;
+  int seedingTimeLimit = -1;
+  int inactiveSeedingTimeLimit = -1;
+  std::string seedingLimitAction = "stop";  // stop | remove | removeWithFiles
+  std::vector<std::string> defaultTrackers;
+
+  // Speed & Rate Limiting
+  bool rateLimitIPOverhead = false;
+  std::string mixedModeAlgorithm = "peer_proportional";  // prefer_tcp | peer_proportional
+
+  // Downloads & Files
+  bool preallocateDisk = false;
+  bool incompleteTempDirEnabled = false;
+  std::string incompleteTempDir;
+  bool appendIncompleteExtension = false;
+  bool autoTorrentManagement = false;
+
+  // Advanced (libtorrent settings_pack & engine behavior)
+  bool allowMultipleConnectionsPerIP = true;
+  bool validateHTTPSTrackers = true;
+  bool ssrfMitigation = true;
+  bool announceToAllTrackers = false;
+  bool announceToAllTiers = false;
+  int outgoingPort = 0;
+  int numOutgoingPorts = 0;
+  int peerTOS = 0;
+  int peerTurnover = 4;
+  int peerTurnoverCutoff = 90;
+  int peerTurnoverInterval = 300;
+  int aioThreads = 4;
+  int hashingThreads = 1;
+  int filePoolSize = 40;
+  std::string diskIOReadMode = "enable_os_cache";
+  std::string diskIOWriteMode = "enable_os_cache";
+  int checkingMemUsage = 1024;
+  int maxQueuedDiskBytes = 1048576;
+  int sendBufferWatermark = 512000;
+  int sendBufferLowWatermark = 10240;
+  int sendBufferWatermarkFactor = 50;
+  int maxOutRequestQueue = 500;
+  int maxAllowedInRequestQueue = 500;
+  std::string chokingAlgorithm = "fixed_slots";
+  std::string seedChokingAlgorithm = "round_robin";
+  std::string suggestMode = "no_piece_suggestions";
+  int connectionSpeed = 30;
+  int maxConcurrentHTTPAnnounces = 50;
+  int trackerCompletionTimeout = 30;
+  int peerConnectTimeout = 15;
+  int requestTimeout = 60;
+  std::string dhtBootstrapNodes =
+      "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.aelitis.com:6881";
+  bool autoRecheckOnCompletion = false;
+  int resumeSaveInterval = 30;
+};
+
 struct EngineConfig {
   std::string stateDir;
   std::string savePath;
   int listenPort = 0;
   int downloadLimit = 0;
   int uploadLimit = 0;
+  SessionSettings session;
 };
 
 class Engine {
@@ -73,6 +167,41 @@ class Engine {
     std::vector<std::string> tags;
     std::string displayName;
     bool firstLastPiecePriority = false;
+    std::string finalSavePath;
+    bool autoRechecked = false;
+  };
+
+  struct SessionStatsSnapshot {
+    std::int64_t netSentPayload = 0;
+    std::int64_t netSentTotal = 0;
+    std::int64_t netSentIPOverhead = 0;
+    std::int64_t netSentTracker = 0;
+    std::int64_t netRecvPayload = 0;
+    std::int64_t netRecvTotal = 0;
+    std::int64_t netRecvIPOverhead = 0;
+    std::int64_t netRecvTracker = 0;
+    std::int64_t netRecvFailed = 0;
+    std::int64_t netRecvRedundant = 0;
+    bool hasIncomingConnections = false;
+    std::int64_t peersConnected = 0;
+    std::int64_t peersHalfOpen = 0;
+    std::int64_t peersTCP = 0;
+    std::int64_t peersUTP = 0;
+    std::int64_t peersBanned = 0;
+    std::int64_t peersBannedHash = 0;
+    std::int64_t dhtNodes = 0;
+    std::int64_t dhtTorrents = 0;
+    std::int64_t dhtBytesIn = 0;
+    std::int64_t dhtBytesOut = 0;
+    std::int64_t diskQueuedBytes = 0;
+    std::int64_t diskQueuedJobs = 0;
+    std::int64_t diskReadOps = 0;
+    std::int64_t diskWriteOps = 0;
+    std::int64_t diskBlocksRead = 0;
+    std::int64_t diskBlocksWritten = 0;
+    std::int64_t diskFilePoolHits = 0;
+    std::int64_t diskFilePoolMisses = 0;
+    std::int64_t sesUnchokeSlots = 0;
   };
 
   boost::json::object add(boost::json::object const& request);
@@ -110,6 +239,9 @@ class Engine {
   boost::json::object banIPs(boost::json::object const& request, bool ban);
   boost::json::object importQbittorrent(boost::json::object const& request);
   boost::json::object stats();
+  boost::json::object getSessionSettings();
+  boost::json::object setSessionSettings(boost::json::object const& request);
+  boost::json::object createTorrent(boost::json::object const& request);
 
   boost::json::object summary(lt::torrent_handle const& handle) const;
   boost::json::object summaryForHash(std::string const& hash) const;
@@ -133,6 +265,14 @@ class Engine {
   std::string effectiveSavePath(AddOptions const& options) const;
   void applyIPFilter();
   void applyFirstLastPiecePriority(lt::torrent_handle const& handle, bool enabled);
+  void applySessionSettings(lt::settings_pack& pack, bool includeListenInterfaces) const;
+  void applyTorrentSessionDefaults(lt::torrent_handle const& handle) const;
+  void applyIncompleteExtension(lt::torrent_handle const& handle, bool addExtension) const;
+  void enforceSeedingLimits(std::int64_t now);
+  void initMetricIndices();
+  void updateSessionStats(lt::span<std::int64_t const> counters);
+  boost::json::object serializeSessionSettings() const;
+  void parseSessionSettings(boost::json::object const& obj, SessionSettings& target) const;
   static std::vector<std::string> idsFrom(boost::json::object const& request);
   static std::vector<std::string> stringsFrom(boost::json::object const& request, char const* key);
 
@@ -149,6 +289,10 @@ class Engine {
   std::vector<std::string> bannedIPs_;
   std::map<std::string, std::string> lastSummary_;
   std::map<std::string, std::int64_t> resumeRequestedAt_;
+  SessionStatsSnapshot sessionStats_;
+  std::map<std::string, int> metricIdx_;
+  std::int64_t startedAt_ = 0;
+  std::int64_t lastStatsPostedAt_ = 0;
   bool configDirty_ = false;
   std::uint64_t rid_ = 0;
   bool initialized_ = false;

@@ -100,5 +100,6 @@ struct GeneralTabView: View {
 
     private func value(_ text: String) -> some View {
         Text(text)
+            .help(text)
     }
 }

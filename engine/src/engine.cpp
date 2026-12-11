@@ -8,16 +8,19 @@
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/announce_entry.hpp>
 #include <libtorrent/bdecode.hpp>
+#include <libtorrent/create_torrent.hpp>
 #include <libtorrent/hasher.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/peer_info.hpp>
 #include <libtorrent/read_resume_data.hpp>
+#include <libtorrent/session_stats.hpp>
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/version.hpp>
 #include <libtorrent/write_resume_data.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -143,37 +146,42 @@ bool Engine::init(std::string& error) {
   }
 
   loadConfig();
-  int port = config_.listenPort;
+  startedAt_ = unixNow();
+  initMetricIndices();
+
+  if (config_.listenPort > 0 && config_.session.listenPort == 0 && !config_.session.randomPort) {
+    config_.session.listenPort = config_.listenPort;
+  }
+  int port = config_.session.randomPort ? 0 : config_.session.listenPort;
   if (port == 0) port = pickFreePort();
+  config_.session.listenPort = port;
 
   lt::settings_pack settings;
-  settings.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:" + std::to_string(port));
   settings.set_int(lt::settings_pack::alert_mask,
                    static_cast<std::uint32_t>(lt::alert_category::error
                                               | lt::alert_category::storage
-                                              | lt::alert_category::status));
-  settings.set_bool(lt::settings_pack::enable_dht, true);
-  settings.set_bool(lt::settings_pack::enable_lsd, true);
-  settings.set_bool(lt::settings_pack::enable_upnp, false);
-  settings.set_bool(lt::settings_pack::enable_natpmp, false);
-  settings.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
-  settings.set_int(lt::settings_pack::download_rate_limit, config_.downloadLimit);
-  settings.set_int(lt::settings_pack::upload_rate_limit, config_.uploadLimit);
-  settings.set_str(lt::settings_pack::user_agent,
-                   "Drift/0.1 libtorrent/" LIBTORRENT_VERSION);
+                                              | lt::alert_category::status
+                                              | lt::alert_category::stats));
+  applySessionSettings(settings, true);
 
   lt::session_params params(settings);
   session_ = std::make_unique<lt::session>(params);
   config_.listenPort = session_->listen_port();
+  config_.session.listenPort = config_.listenPort;
   if (config_.savePath.empty()) {
     char const* home = std::getenv("HOME");
     config_.savePath = home != nullptr ? std::string(home) + "/Downloads" : ".";
   }
   config_.savePath = expandHome(config_.savePath);
   fs::create_directories(config_.savePath, ec);
+  if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
+    fs::create_directories(expandHome(config_.session.incompleteTempDir), ec);
+  }
 
   applyIPFilter();
   loadResumeFiles();
+  session_->post_session_stats();
+  lastStatsPostedAt_ = unixNow();
   initialized_ = true;
   saveConfig();
   emitLog("engine started libtorrent=" LIBTORRENT_VERSION
@@ -251,8 +259,19 @@ void Engine::loadConfig() {
           firstLast && firstLast->is_bool()) {
         meta.firstLastPiecePriority = firstLast->as_bool();
       }
+      if (auto const* finalSave = m.if_contains("finalSavePath");
+          finalSave && finalSave->is_string()) {
+        meta.finalSavePath = finalSave->as_string().c_str();
+      }
+      if (auto const* rechecked = m.if_contains("autoRechecked");
+          rechecked && rechecked->is_bool()) {
+        meta.autoRechecked = rechecked->as_bool();
+      }
       meta_[std::string(hash)] = std::move(meta);
     }
+  }
+  if (auto const* ss = obj.if_contains("sessionSettings"); ss && ss->is_object()) {
+    parseSessionSettings(ss->as_object(), config_.session);
   }
 }
 
@@ -262,6 +281,7 @@ void Engine::saveConfig() const {
   obj["listenPort"] = config_.listenPort;
   obj["downloadLimit"] = config_.downloadLimit;
   obj["uploadLimit"] = config_.uploadLimit;
+  obj["sessionSettings"] = serializeSessionSettings();
   boost::json::array categories;
   for (auto const& [name, savePath] : categoryPaths_) {
     boost::json::object entry;
@@ -283,6 +303,8 @@ void Engine::saveConfig() const {
     if (!meta.category.empty()) entry["category"] = meta.category;
     if (!meta.displayName.empty()) entry["displayName"] = meta.displayName;
     if (meta.firstLastPiecePriority) entry["firstLastPiecePriority"] = true;
+    if (!meta.finalSavePath.empty()) entry["finalSavePath"] = meta.finalSavePath;
+    if (meta.autoRechecked) entry["autoRechecked"] = true;
     boost::json::array tags;
     for (auto const& tag : meta.tags) tags.push_back(boost::json::value(tag));
     entry["tags"] = std::move(tags);
@@ -384,6 +406,7 @@ void Engine::loadResumeFiles() {
     // hash while leaving the torrent's organizer data under the original ID.
     if (id != v1 && !v1.empty() && meta_.count(id) == 0 && meta_.count(v1) > 0) id = v1;
     registerTorrent(handle, std::move(id));
+    applyTorrentSessionDefaults(handle);
   }
   if (!torrents_.empty()) {
     emitLog("restored " + std::to_string(torrents_.size()) + " torrent(s) from resume data");
@@ -391,7 +414,30 @@ void Engine::loadResumeFiles() {
 }
 
 void Engine::applyAddOptions(lt::add_torrent_params& atp, AddOptions const& options) const {
-  atp.save_path = effectiveSavePath(options);
+  auto const finalPath = effectiveSavePath(options);
+  if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
+    atp.save_path = expandHome(config_.session.incompleteTempDir);
+  } else {
+    atp.save_path = finalPath;
+  }
+  atp.storage_mode = config_.session.preallocateDisk
+                         ? lt::storage_mode_allocate
+                         : lt::storage_mode_sparse;
+  if (config_.session.maxConnectionsPerTorrent > 0) {
+    atp.max_connections = config_.session.maxConnectionsPerTorrent;
+  }
+  if (config_.session.maxUploadsPerTorrent > 0) {
+    atp.max_uploads = config_.session.maxUploadsPerTorrent;
+  }
+  if (!config_.session.enablePeX) {
+    atp.flags |= lt::torrent_flags::disable_pex;
+  }
+  for (auto const& tracker : config_.session.defaultTrackers) {
+    if (!tracker.empty()
+        && std::find(atp.trackers.begin(), atp.trackers.end(), tracker) == atp.trackers.end()) {
+      atp.trackers.push_back(tracker);
+    }
+  }
   if (options.stopped) {
     atp.flags |= lt::torrent_flags::paused;
     atp.flags &= ~lt::torrent_flags::auto_managed;
@@ -416,8 +462,14 @@ void Engine::applyAddOptions(lt::add_torrent_params& atp, AddOptions const& opti
 }
 
 std::string Engine::effectiveSavePath(AddOptions const& options) const {
-  auto path = options.savePath.empty() ? config_.savePath : expandHome(options.savePath);
-  return path;
+  if (!options.savePath.empty()) return expandHome(options.savePath);
+  if (config_.session.autoTorrentManagement && !options.category.empty()) {
+    auto it = categoryPaths_.find(options.category);
+    if (it != categoryPaths_.end() && !it->second.empty()) {
+      return expandHome(it->second);
+    }
+  }
+  return config_.savePath;
 }
 
 bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
@@ -432,6 +484,7 @@ bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
     error = "invalid magnet: " + ec.message();
     return false;
   }
+  auto const finalPath = effectiveSavePath(options);
   applyAddOptions(atp, options);
   auto handle = session_->add_torrent(std::move(atp), ec);
   if (ec) {
@@ -440,6 +493,10 @@ bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
   }
   hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
   auto& meta = meta_[hash];
+  if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
+    meta.finalSavePath = finalPath;
+    configDirty_ = true;
+  }
   if (!options.category.empty()) meta.category = options.category;
   for (auto const& tag : options.tags) {
     if (std::find(meta.tags.begin(), meta.tags.end(), tag) == meta.tags.end()) {
@@ -472,6 +529,7 @@ bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
     error = "invalid torrent file: " + ec.message();
     return false;
   }
+  auto const finalPath = effectiveSavePath(options);
   lt::add_torrent_params atp;
   atp.ti = std::make_shared<lt::torrent_info>(info);
   applyAddOptions(atp, options);
@@ -482,6 +540,10 @@ bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
   }
   hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
   auto& meta = meta_[hash];
+  if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
+    meta.finalSavePath = finalPath;
+    configDirty_ = true;
+  }
   if (!options.category.empty()) meta.category = options.category;
   for (auto const& tag : options.tags) {
     if (std::find(meta.tags.begin(), meta.tags.end(), tag) == meta.tags.end()) {
@@ -491,6 +553,9 @@ bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
   if (options.firstLastPiecePriority) {
     meta.firstLastPiecePriority = true;
     applyFirstLastPiecePriority(handle, true);
+  }
+  if (config_.session.appendIncompleteExtension) {
+    applyIncompleteExtension(handle, true);
   }
   if (!options.category.empty() || !options.tags.empty() || options.firstLastPiecePriority) {
     configDirty_ = true;
@@ -573,6 +638,10 @@ void Engine::popAlerts() {
   std::vector<lt::alert*> alerts;
   session_->pop_alerts(&alerts);
   for (auto* alert : alerts) {
+    if (auto* statsAlert = lt::alert_cast<lt::session_stats_alert>(alert)) {
+      updateSessionStats(statsAlert->counters());
+      continue;
+    }
     if (auto* saved = lt::alert_cast<lt::save_resume_data_alert>(alert)) {
       writeResume(saved->handle, saved->params);
       continue;
@@ -600,7 +669,35 @@ void Engine::popAlerts() {
       if (metaIt != meta_.end() && metaIt->second.firstLastPiecePriority) {
         applyFirstLastPiecePriority(metadata->handle, true);
       }
+      if (config_.session.appendIncompleteExtension) {
+        applyIncompleteExtension(metadata->handle, true);
+      }
       saveResume(metadata->handle);
+      continue;
+    }
+    if (auto* finished = lt::alert_cast<lt::torrent_finished_alert>(alert)) {
+      auto hash = torrentHash(finished->handle);
+      emitLog("torrent finished " + hash);
+      applyIncompleteExtension(finished->handle, false);
+      auto metaIt = meta_.find(hash);
+      if (metaIt != meta_.end()) {
+        if (!metaIt->second.finalSavePath.empty()) {
+          auto const st = finished->handle.status(lt::torrent_handle::query_save_path);
+          if (st.save_path != metaIt->second.finalSavePath) {
+            std::error_code ec;
+            fs::create_directories(metaIt->second.finalSavePath, ec);
+            finished->handle.move_storage(metaIt->second.finalSavePath);
+          }
+          metaIt->second.finalSavePath.clear();
+          configDirty_ = true;
+        }
+        if (config_.session.autoRecheckOnCompletion && !metaIt->second.autoRechecked) {
+          metaIt->second.autoRechecked = true;
+          configDirty_ = true;
+          finished->handle.force_recheck();
+        }
+      }
+      saveResume(finished->handle);
       continue;
     }
     if (auto* listen = lt::alert_cast<lt::listen_succeeded_alert>(alert)) {
@@ -621,17 +718,23 @@ void Engine::tick() {
   if (!session_) return;
   popAlerts();
   auto const now = unixNow();
+  if (now - lastStatsPostedAt_ >= 1) {
+    session_->post_session_stats();
+    lastStatsPostedAt_ = now;
+  }
 
+  int const resumeInterval = std::max(5, config_.session.resumeSaveInterval);
   for (auto& [hash, handle] : torrents_) {
     if (!handle.is_valid()) continue;
     auto& requested = resumeRequestedAt_[hash];
     auto const status = handle.status(lt::torrent_handle::query_name
                                       | lt::torrent_handle::query_save_path);
-    if (now - requested >= 30 && status.need_save_resume_data) {
+    if (now - requested >= resumeInterval && status.need_save_resume_data) {
       saveResume(handle);
       requested = now;
     }
   }
+  enforceSeedingLimits(now);
   for (auto it = torrents_.begin(); it != torrents_.end();) {
     if (!it->second.is_valid()) {
       torrentIDs_.erase(it->second);
@@ -639,6 +742,10 @@ void Engine::tick() {
     } else {
       ++it;
     }
+  }
+  if (configDirty_) {
+    saveConfig();
+    configDirty_ = false;
   }
   broadcastState(false);
 }
@@ -1216,6 +1323,96 @@ std::vector<std::string> Engine::stringsFrom(boost::json::object const& request,
   return values;
 }
 
+namespace {
+
+std::string trimCopy(std::string_view sv) {
+  std::size_t start = 0;
+  while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start]))) ++start;
+  std::size_t end = sv.size();
+  while (end > start && std::isspace(static_cast<unsigned char>(sv[end - 1]))) --end;
+  return std::string(sv.substr(start, end - start));
+}
+
+std::string normalizeDatOctets(std::string const& raw) {
+  // Converts eMule zero-padded IPv4 octets (e.g. 001.002.003.004) to 1.2.3.4
+  std::string out;
+  std::stringstream ss(raw);
+  std::string part;
+  int count = 0;
+  while (std::getline(ss, part, '.')) {
+    if (part.empty()) return raw;
+    for (unsigned char ch : part) {
+      if (!std::isdigit(ch)) return raw;
+    }
+    int val = std::atoi(part.c_str());
+    if (val < 0 || val > 255) return raw;
+    if (count++ > 0) out.push_back('.');
+    out += std::to_string(val);
+  }
+  return count == 4 ? out : raw;
+}
+
+void addFilterLine(lt::ip_filter& filter, std::string line) {
+  auto hashPos = line.find('#');
+  if (hashPos != std::string::npos) line.resize(hashPos);
+  line = trimCopy(line);
+  if (line.empty()) return;
+
+  // PeerGuardian .p2p format: "Description:startIP-endIP"
+  auto colonPos = line.rfind(':');
+  if (colonPos != std::string::npos) {
+    auto candidate = trimCopy(std::string_view(line).substr(colonPos + 1));
+    auto dashPos = candidate.find('-');
+    if (dashPos != std::string::npos) {
+      lt::error_code ec1, ec2;
+      auto a = lt::make_address(trimCopy(std::string_view(candidate).substr(0, dashPos)), ec1);
+      auto b = lt::make_address(trimCopy(std::string_view(candidate).substr(dashPos + 1)), ec2);
+      if (!ec1 && !ec2 && a <= b) {
+        filter.add_rule(a, b, lt::ip_filter::blocked);
+        return;
+      }
+    }
+  }
+
+  // eMule .dat format: "startIP - endIP , level , description"
+  auto commaPos = line.find(',');
+  auto rangePart = commaPos == std::string::npos ? line : trimCopy(std::string_view(line).substr(0, commaPos));
+  auto dashPos = rangePart.find('-');
+  if (dashPos != std::string::npos) {
+    auto s1 = normalizeDatOctets(trimCopy(std::string_view(rangePart).substr(0, dashPos)));
+    auto s2 = normalizeDatOctets(trimCopy(std::string_view(rangePart).substr(dashPos + 1)));
+    lt::error_code ec1, ec2;
+    auto a = lt::make_address(s1, ec1);
+    auto b = lt::make_address(s2, ec2);
+    if (!ec1 && !ec2 && a <= b) {
+      filter.add_rule(a, b, lt::ip_filter::blocked);
+      return;
+    }
+  }
+
+  // CIDR v4: "a.b.c.d/prefix"
+  auto slashPos = rangePart.find('/');
+  if (slashPos != std::string::npos) {
+    auto ipStr = normalizeDatOctets(trimCopy(std::string_view(rangePart).substr(0, slashPos)));
+    int prefix = std::atoi(trimCopy(std::string_view(rangePart).substr(slashPos + 1)).c_str());
+    lt::error_code ec;
+    auto addr = lt::make_address_v4(ipStr, ec);
+    if (!ec && prefix >= 0 && prefix <= 32) {
+      std::uint32_t mask = prefix == 0 ? 0u : (~0u << (32 - prefix));
+      std::uint32_t base = addr.to_uint() & mask;
+      std::uint32_t top = base | ~mask;
+      filter.add_rule(lt::address_v4(base), lt::address_v4(top), lt::ip_filter::blocked);
+      return;
+    }
+  }
+
+  lt::error_code ec;
+  auto single = lt::make_address(normalizeDatOctets(rangePart), ec);
+  if (!ec) filter.add_rule(single, single, lt::ip_filter::blocked);
+}
+
+}  // namespace
+
 void Engine::applyIPFilter() {
   lt::ip_filter filter;
   for (auto const& text : bannedIPs_) {
@@ -1223,6 +1420,18 @@ void Engine::applyIPFilter() {
     auto address = lt::make_address(text, ec);
     if (ec) continue;
     filter.add_rule(address, address, lt::ip_filter::blocked);
+  }
+  if (config_.session.ipFilterEnabled && !config_.session.ipFilterPath.empty()) {
+    auto resolved = expandHome(config_.session.ipFilterPath);
+    std::error_code ec;
+    auto const size = fs::file_size(resolved, ec);
+    if (!ec && size <= 32u * 1024u * 1024u) {
+      std::ifstream in(resolved);
+      std::string line;
+      while (std::getline(in, line)) {
+        addFilterLine(filter, line);
+      }
+    }
   }
   session_->set_ip_filter(filter);
 }
@@ -1418,6 +1627,12 @@ boost::json::object Engine::stats() {
   std::int64_t downSpeed = 0;
   std::int64_t upSpeed = 0;
   std::int64_t wasted = 0;
+  std::int64_t totalFailed = 0;
+  std::int64_t totalRedundant = 0;
+  std::int64_t totalSeeds = 0;
+  std::int64_t totalLeeches = 0;
+  std::int64_t totalSize = 0;
+  std::int64_t totalRemaining = 0;
   for (auto const& [hash, handle] : torrents_) {
     (void)hash;
     if (!handle.is_valid()) continue;
@@ -1428,22 +1643,80 @@ boost::json::object Engine::stats() {
     sentAll += status.all_time_upload;
     downSpeed += status.download_payload_rate;
     upSpeed += status.upload_payload_rate;
+    totalFailed += status.total_failed_bytes;
+    totalRedundant += status.total_redundant_bytes;
     wasted += status.total_failed_bytes + status.total_redundant_bytes;
+    totalSeeds += status.num_seeds;
+    totalLeeches += std::max(0, status.num_peers - status.num_seeds);
+    totalSize += status.total_wanted;
+    if (status.total_wanted > status.total_wanted_done) {
+      totalRemaining += status.total_wanted - status.total_wanted_done;
+    }
   }
   std::error_code ec;
   auto const space = fs::space(config_.savePath, ec);
+  auto const now = unixNow();
   boost::json::object out;
   out["received"] = received;
   out["sent"] = sent;
   out["wasted"] = wasted;
-  out["receivedAllTime"] = receivedAll;
-  out["sentAllTime"] = sentAll;
   out["globalRatio"] = receivedAll > 0
                            ? static_cast<double>(sentAll) / static_cast<double>(receivedAll)
                            : 0.0;
   out["freeSpaceOnDisk"] = ec ? 0 : static_cast<std::int64_t>(space.available);
   out["downloadSpeed"] = downSpeed;
   out["uploadSpeed"] = upSpeed;
+
+  // Detailed metrics
+  out["allTimeDownload"] = receivedAll;
+  out["allTimeUpload"] = sentAll;
+  out["totalFailedBytes"] = totalFailed;
+  out["totalRedundantBytes"] = totalRedundant;
+  out["totalSeeds"] = totalSeeds;
+  out["totalLeeches"] = totalLeeches;
+  out["totalSize"] = totalSize;
+  out["totalRemaining"] = totalRemaining;
+  out["uptimeSeconds"] = startedAt_ > 0 ? std::max<std::int64_t>(0, now - startedAt_) : 0;
+  out["listenPort"] = listenPort();
+
+  out["payloadDownload"] = sessionStats_.netRecvPayload;
+  out["payloadUpload"] = sessionStats_.netSentPayload;
+  out["protocolOverheadDown"] = sessionStats_.netRecvIPOverhead;
+  out["protocolOverheadUp"] = sessionStats_.netSentIPOverhead;
+  out["trackerDownload"] = sessionStats_.netRecvTracker;
+  out["trackerUpload"] = sessionStats_.netSentTracker;
+  out["hasIncomingConnections"] = sessionStats_.hasIncomingConnections;
+
+  out["peersConnected"] = sessionStats_.peersConnected;
+  out["peersHalfOpen"] = sessionStats_.peersHalfOpen;
+  out["peersTCP"] = sessionStats_.peersTCP;
+  out["peersUTP"] = sessionStats_.peersUTP;
+  out["peersBanned"] = sessionStats_.peersBanned;
+  out["peersBannedHash"] = sessionStats_.peersBannedHash;
+  out["unchokeSlots"] = sessionStats_.sesUnchokeSlots;
+
+  out["dhtNodes"] = sessionStats_.dhtNodes;
+  out["dhtTorrents"] = sessionStats_.dhtTorrents;
+  out["dhtBytesIn"] = sessionStats_.dhtBytesIn;
+  out["dhtBytesOut"] = sessionStats_.dhtBytesOut;
+
+  out["diskQueuedBytes"] = sessionStats_.diskQueuedBytes;
+  out["diskQueuedJobs"] = sessionStats_.diskQueuedJobs;
+  out["diskReadOps"] = sessionStats_.diskReadOps;
+  out["diskWriteOps"] = sessionStats_.diskWriteOps;
+  out["diskBlocksRead"] = sessionStats_.diskBlocksRead;
+  out["diskBlocksWritten"] = sessionStats_.diskBlocksWritten;
+  out["diskFilePoolHits"] = sessionStats_.diskFilePoolHits;
+  out["diskFilePoolMisses"] = sessionStats_.diskFilePoolMisses;
+
+  out["dhtEnabled"] = config_.session.enableDHT;
+  out["lsdEnabled"] = config_.session.enableLSD;
+  out["pexEnabled"] = config_.session.enablePeX;
+  out["upnpEnabled"] = config_.session.enableUPnP;
+  out["natpmpEnabled"] = config_.session.enableNATPMP;
+  out["anonymousMode"] = config_.session.anonymousMode;
+  out["encryptionMode"] = config_.session.encryptionMode;
+  out["proxyType"] = config_.session.proxyType;
   return out;
 }
 
@@ -1633,8 +1906,31 @@ boost::json::object Engine::setCategory(boost::json::object const& request) {
   if (!name.empty() && categoryPaths_.find(name) == categoryPaths_.end()) {
     categoryPaths_[name] = "";
   }
+  std::string targetDir = config_.savePath;
+  if (!name.empty()) {
+    auto it = categoryPaths_.find(name);
+    if (it != categoryPaths_.end() && !it->second.empty()) {
+      targetDir = expandHome(it->second);
+    }
+  }
   for (auto const& id : idsFrom(request)) {
-    meta_[id].category = name;
+    auto& meta = meta_[id];
+    meta.category = name;
+    if (config_.session.autoTorrentManagement) {
+      auto handle = find(id);
+      if (handle.is_valid()) {
+        if (!meta.finalSavePath.empty()) {
+          meta.finalSavePath = targetDir;
+        } else {
+          auto const st = handle.status(lt::torrent_handle::query_save_path);
+          if (st.save_path != targetDir) {
+            std::error_code ec;
+            fs::create_directories(targetDir, ec);
+            handle.move_storage(targetDir);
+          }
+        }
+      }
+    }
   }
   configDirty_ = true;
   broadcastState(false);
@@ -1846,8 +2142,9 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       out["ok"] = true;
       out["v"] = 1;
       out["engine"] = "drift-engine";
+      out["engineVersion"] = DRIFT_ENGINE_VERSION;
       out["libtorrent"] = LIBTORRENT_VERSION;
-      out["listenPort"] = config_.listenPort;
+      out["listenPort"] = listenPort();
       return out;
     }
     if (name == "ping") {
@@ -1855,8 +2152,9 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       out["op"] = "pong";
       out["ok"] = true;
       out["engine"] = "drift-engine";
+      out["engineVersion"] = DRIFT_ENGINE_VERSION;
       out["libtorrent"] = LIBTORRENT_VERSION;
-      out["listenPort"] = config_.listenPort;
+      out["listenPort"] = listenPort();
       return out;
     }
     if (name == "list") return list();
@@ -1935,6 +2233,9 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       return out;
     }
     if (name == "import_qb") return importQbittorrent(request);
+    if (name == "get_session_settings") return getSessionSettings();
+    if (name == "set_session_settings") return setSessionSettings(request);
+    if (name == "create_torrent") return createTorrent(request);
     if (name == "stats") {
       auto out = stats();
       out["op"] = "stats";
@@ -1969,6 +2270,629 @@ void Engine::shutdown() {
   session_->pause();
   session_.reset();
   initialized_ = false;
+}
+
+void Engine::initMetricIndices() {
+  metricIdx_.clear();
+  for (auto const& m : lt::session_stats_metrics()) {
+    metricIdx_[m.name] = m.value_index;
+  }
+}
+
+void Engine::updateSessionStats(lt::span<std::int64_t const> counters) {
+  auto get = [&](char const* name) -> std::int64_t {
+    auto it = metricIdx_.find(name);
+    if (it == metricIdx_.end() || it->second < 0) return 0;
+    auto const idx = static_cast<std::size_t>(it->second);
+    return idx < static_cast<std::size_t>(counters.size()) ? counters[idx] : 0;
+  };
+  sessionStats_.netSentPayload = get("net.sent_payload_bytes");
+  sessionStats_.netSentTotal = get("net.sent_bytes");
+  sessionStats_.netSentIPOverhead = get("net.sent_ip_overhead_bytes");
+  sessionStats_.netSentTracker = get("net.sent_tracker_bytes");
+  sessionStats_.netRecvPayload = get("net.recv_payload_bytes");
+  sessionStats_.netRecvTotal = get("net.recv_bytes");
+  sessionStats_.netRecvIPOverhead = get("net.recv_ip_overhead_bytes");
+  sessionStats_.netRecvTracker = get("net.recv_tracker_bytes");
+  sessionStats_.netRecvFailed = get("net.recv_failed_bytes");
+  sessionStats_.netRecvRedundant = get("net.recv_redundant_bytes");
+  sessionStats_.hasIncomingConnections = get("net.has_incoming_connections") > 0;
+  sessionStats_.peersConnected = get("peer.num_peers_connected");
+  sessionStats_.peersHalfOpen = get("peer.num_peers_half_open");
+  sessionStats_.peersTCP = get("peer.num_tcp_peers");
+  sessionStats_.peersUTP = get("peer.num_utp_peers");
+  sessionStats_.peersBanned = get("peer.num_banned_peers");
+  sessionStats_.peersBannedHash = get("peer.banned_for_hash_failure");
+  sessionStats_.dhtNodes = get("dht.dht_nodes");
+  sessionStats_.dhtTorrents = get("dht.dht_torrents");
+  sessionStats_.dhtBytesIn = get("dht.dht_bytes_in");
+  sessionStats_.dhtBytesOut = get("dht.dht_bytes_out");
+  sessionStats_.diskQueuedBytes = get("disk.queued_write_bytes");
+  sessionStats_.diskQueuedJobs = get("disk.queued_disk_jobs");
+  sessionStats_.diskReadOps = get("disk.num_read_ops");
+  sessionStats_.diskWriteOps = get("disk.num_write_ops");
+  sessionStats_.diskBlocksRead = get("disk.num_blocks_read");
+  sessionStats_.diskBlocksWritten = get("disk.num_blocks_written");
+  sessionStats_.diskFilePoolHits = get("disk.file_pool_hits");
+  sessionStats_.diskFilePoolMisses = get("disk.file_pool_misses");
+  sessionStats_.sesUnchokeSlots = get("ses.num_unchoke_slots");
+}
+
+void Engine::applySessionSettings(lt::settings_pack& pack, bool includeListenInterfaces) const {
+  auto const& s = config_.session;
+  if (includeListenInterfaces) {
+    std::string iface = s.listenInterface.empty() ? "0.0.0.0" : s.listenInterface;
+    int port = s.randomPort ? 0 : s.listenPort;
+    pack.set_str(lt::settings_pack::listen_interfaces, iface + ":" + std::to_string(port));
+  }
+  pack.set_str(lt::settings_pack::outgoing_interfaces, s.outgoingInterface);
+
+  bool tcp = (s.protocolMode != "utp");
+  bool utp = (s.protocolMode != "tcp");
+  pack.set_bool(lt::settings_pack::enable_incoming_tcp, tcp);
+  pack.set_bool(lt::settings_pack::enable_outgoing_tcp, tcp);
+  pack.set_bool(lt::settings_pack::enable_incoming_utp, utp);
+  pack.set_bool(lt::settings_pack::enable_outgoing_utp, utp);
+
+  pack.set_bool(lt::settings_pack::enable_upnp, s.anonymousMode ? false : s.enableUPnP);
+  pack.set_bool(lt::settings_pack::enable_natpmp, s.anonymousMode ? false : s.enableNATPMP);
+  pack.set_bool(lt::settings_pack::enable_dht, s.enableDHT);
+  pack.set_bool(lt::settings_pack::enable_lsd, s.anonymousMode ? false : s.enableLSD);
+  pack.set_bool(lt::settings_pack::anonymous_mode, s.anonymousMode);
+
+  pack.set_int(lt::settings_pack::connections_limit, std::max(2, s.connectionsLimit));
+  pack.set_int(lt::settings_pack::unchoke_slots_limit, s.uploadSlotsLimit);
+
+  int proxyType = lt::settings_pack::none;
+  if (s.proxyType == "socks4") proxyType = lt::settings_pack::socks4;
+  else if (s.proxyType == "socks5") {
+    proxyType = s.proxyUsername.empty() ? lt::settings_pack::socks5 : lt::settings_pack::socks5_pw;
+  } else if (s.proxyType == "http") {
+    proxyType = s.proxyUsername.empty() ? lt::settings_pack::http : lt::settings_pack::http_pw;
+  }
+  pack.set_int(lt::settings_pack::proxy_type, proxyType);
+  pack.set_str(lt::settings_pack::proxy_hostname, s.proxyHost);
+  pack.set_int(lt::settings_pack::proxy_port, std::clamp(s.proxyPort, 0, 65535));
+  pack.set_str(lt::settings_pack::proxy_username, s.proxyUsername);
+  pack.set_str(lt::settings_pack::proxy_password, s.proxyPassword);
+  pack.set_bool(lt::settings_pack::proxy_peer_connections, s.proxyPeerConnections);
+  pack.set_bool(lt::settings_pack::proxy_tracker_connections, s.proxyTrackerConnections);
+  pack.set_bool(lt::settings_pack::proxy_hostnames, s.proxyHostnames);
+
+  pack.set_bool(lt::settings_pack::apply_ip_filter_to_trackers, s.applyIPFilterToTrackers);
+
+  int encPolicy = lt::settings_pack::pe_enabled;
+  if (s.encryptionMode == "require") encPolicy = lt::settings_pack::pe_forced;
+  else if (s.encryptionMode == "disable") encPolicy = lt::settings_pack::pe_disabled;
+  pack.set_int(lt::settings_pack::out_enc_policy, encPolicy);
+  pack.set_int(lt::settings_pack::in_enc_policy, encPolicy);
+  pack.set_int(lt::settings_pack::allowed_enc_level, lt::settings_pack::pe_both);
+
+  pack.set_int(lt::settings_pack::active_downloads, s.activeDownloads);
+  pack.set_int(lt::settings_pack::active_seeds, s.activeSeeds);
+  pack.set_int(lt::settings_pack::active_limit, s.activeLimit);
+  pack.set_bool(lt::settings_pack::dont_count_slow_torrents, s.dontCountSlowTorrents);
+  pack.set_int(lt::settings_pack::inactive_down_rate, std::max(0, s.inactiveDownRate));
+  pack.set_int(lt::settings_pack::inactive_up_rate, std::max(0, s.inactiveUpRate));
+  pack.set_int(lt::settings_pack::auto_manage_startup, std::max(1, s.autoManageStartup));
+
+  pack.set_int(lt::settings_pack::download_rate_limit, config_.downloadLimit);
+  pack.set_int(lt::settings_pack::upload_rate_limit, config_.uploadLimit);
+  pack.set_bool(lt::settings_pack::rate_limit_ip_overhead, s.rateLimitIPOverhead);
+  pack.set_int(lt::settings_pack::mixed_mode_algorithm,
+               s.mixedModeAlgorithm == "prefer_tcp"
+                   ? lt::settings_pack::prefer_tcp
+                   : lt::settings_pack::peer_proportional);
+
+  pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip,
+                s.allowMultipleConnectionsPerIP);
+  pack.set_bool(lt::settings_pack::validate_https_trackers, s.validateHTTPSTrackers);
+  pack.set_bool(lt::settings_pack::ssrf_mitigation, s.ssrfMitigation);
+  pack.set_bool(lt::settings_pack::announce_to_all_trackers, s.announceToAllTrackers);
+  pack.set_bool(lt::settings_pack::announce_to_all_tiers, s.announceToAllTiers);
+  pack.set_int(lt::settings_pack::outgoing_port, std::clamp(s.outgoingPort, 0, 65535));
+  pack.set_int(lt::settings_pack::num_outgoing_ports, std::max(0, s.numOutgoingPorts));
+  pack.set_int(lt::settings_pack::peer_tos, std::clamp(s.peerTOS, 0, 255));
+  pack.set_int(lt::settings_pack::peer_turnover, std::clamp(s.peerTurnover, 0, 100));
+  pack.set_int(lt::settings_pack::peer_turnover_cutoff, std::clamp(s.peerTurnoverCutoff, 0, 100));
+  pack.set_int(lt::settings_pack::peer_turnover_interval, std::max(10, s.peerTurnoverInterval));
+
+  pack.set_int(lt::settings_pack::aio_threads, std::clamp(s.aioThreads, 1, 64));
+  pack.set_int(lt::settings_pack::hashing_threads, std::clamp(s.hashingThreads, 1, 16));
+  pack.set_int(lt::settings_pack::file_pool_size, std::clamp(s.filePoolSize, 1, 5000));
+
+  auto ioMode = [](std::string const& mode) {
+    if (mode == "disable_os_cache") return lt::settings_pack::disable_os_cache;
+    if (mode == "write_through") return lt::settings_pack::write_through;
+    return lt::settings_pack::enable_os_cache;
+  };
+  pack.set_int(lt::settings_pack::disk_io_read_mode,
+               s.diskIOReadMode == "disable_os_cache"
+                   ? lt::settings_pack::disable_os_cache
+                   : lt::settings_pack::enable_os_cache);
+  pack.set_int(lt::settings_pack::disk_io_write_mode, ioMode(s.diskIOWriteMode));
+  pack.set_int(lt::settings_pack::checking_mem_usage, std::max(64, s.checkingMemUsage));
+  pack.set_int(lt::settings_pack::max_queued_disk_bytes, std::max(1024, s.maxQueuedDiskBytes));
+  pack.set_int(lt::settings_pack::send_buffer_watermark, std::max(1024, s.sendBufferWatermark));
+  pack.set_int(lt::settings_pack::send_buffer_low_watermark,
+               std::max(1024, s.sendBufferLowWatermark));
+  pack.set_int(lt::settings_pack::send_buffer_watermark_factor,
+               std::clamp(s.sendBufferWatermarkFactor, 1, 500));
+  pack.set_int(lt::settings_pack::max_out_request_queue, std::max(1, s.maxOutRequestQueue));
+  pack.set_int(lt::settings_pack::max_allowed_in_request_queue,
+               std::max(1, s.maxAllowedInRequestQueue));
+
+  pack.set_int(lt::settings_pack::choking_algorithm,
+               s.chokingAlgorithm == "rate_based"
+                   ? lt::settings_pack::rate_based_choker
+                   : lt::settings_pack::fixed_slots_choker);
+  int seedChoker = lt::settings_pack::round_robin;
+  if (s.seedChokingAlgorithm == "fastest_upload") seedChoker = lt::settings_pack::fastest_upload;
+  else if (s.seedChokingAlgorithm == "anti_leech") seedChoker = lt::settings_pack::anti_leech;
+  pack.set_int(lt::settings_pack::seed_choking_algorithm, seedChoker);
+  pack.set_int(lt::settings_pack::suggest_mode,
+               s.suggestMode == "suggest_read_cache"
+                   ? lt::settings_pack::suggest_read_cache
+                   : lt::settings_pack::no_piece_suggestions);
+
+  pack.set_int(lt::settings_pack::connection_speed, std::clamp(s.connectionSpeed, 1, 1000));
+  pack.set_int(lt::settings_pack::max_concurrent_http_announces,
+               std::max(1, s.maxConcurrentHTTPAnnounces));
+  pack.set_int(lt::settings_pack::tracker_completion_timeout,
+               std::max(5, s.trackerCompletionTimeout));
+  pack.set_int(lt::settings_pack::peer_connect_timeout, std::max(1, s.peerConnectTimeout));
+  pack.set_int(lt::settings_pack::request_timeout, std::max(5, s.requestTimeout));
+  if (!s.dhtBootstrapNodes.empty()) {
+    pack.set_str(lt::settings_pack::dht_bootstrap_nodes, s.dhtBootstrapNodes);
+  }
+  pack.set_str(lt::settings_pack::user_agent,
+               s.anonymousMode ? "" : "Drift/" DRIFT_ENGINE_VERSION " libtorrent/" LIBTORRENT_VERSION);
+}
+
+void Engine::applyTorrentSessionDefaults(lt::torrent_handle const& handle) const {
+  if (!handle.is_valid()) return;
+  auto const& s = config_.session;
+  handle.set_max_connections(s.maxConnectionsPerTorrent > 0 ? s.maxConnectionsPerTorrent : -1);
+  handle.set_max_uploads(s.maxUploadsPerTorrent > 0 ? s.maxUploadsPerTorrent : -1);
+  if (s.enablePeX) handle.unset_flags(lt::torrent_flags::disable_pex);
+  else handle.set_flags(lt::torrent_flags::disable_pex);
+}
+
+void Engine::applyIncompleteExtension(lt::torrent_handle const& handle, bool addExtension) const {
+  if (!handle.is_valid()) return;
+  auto info = handle.torrent_file();
+  if (!info) return;
+  auto const& files = info->layout();
+  static constexpr std::string_view kExt = ".!drift";
+  for (auto i : files.file_range()) {
+    auto const current = files.file_path(i);
+    if (addExtension) {
+      if (current.size() < kExt.size()
+          || current.compare(current.size() - kExt.size(), kExt.size(), kExt) != 0) {
+        handle.rename_file(i, current + std::string(kExt));
+      }
+    } else {
+      if (current.size() > kExt.size()
+          && current.compare(current.size() - kExt.size(), kExt.size(), kExt) == 0) {
+        handle.rename_file(i, current.substr(0, current.size() - kExt.size()));
+      }
+    }
+  }
+}
+
+void Engine::enforceSeedingLimits(std::int64_t now) {
+  auto const& s = config_.session;
+  if (s.seedingRatioLimit < 0 && s.seedingTimeLimit < 0 && s.inactiveSeedingTimeLimit < 0) return;
+
+  std::vector<std::string> toRemove;
+  bool deleteFiles = (s.seedingLimitAction == "removeWithFiles");
+  bool removeTorrent = deleteFiles || (s.seedingLimitAction == "remove");
+
+  for (auto const& [hash, handle] : torrents_) {
+    if (!handle.is_valid()) continue;
+    auto const status = handle.status();
+    if (!status.is_seeding || (status.flags & lt::torrent_flags::paused)) continue;
+
+    bool exceeded = false;
+    if (s.seedingRatioLimit >= 0 && status.all_time_download > 0) {
+      double ratio = static_cast<double>(status.all_time_upload)
+                     / static_cast<double>(status.all_time_download);
+      if (ratio >= s.seedingRatioLimit) exceeded = true;
+    }
+    if (!exceeded && s.seedingTimeLimit >= 0) {
+      auto seedingSecs = static_cast<std::int64_t>(status.seeding_duration.count());
+      if (seedingSecs >= static_cast<std::int64_t>(s.seedingTimeLimit) * 60) exceeded = true;
+    }
+    if (!exceeded && s.inactiveSeedingTimeLimit >= 0 && status.last_upload.time_since_epoch().count() > 0) {
+      auto idleSecs = std::chrono::duration_cast<std::chrono::seconds>(
+                          lt::clock_type::now() - status.last_upload)
+                          .count();
+      if (idleSecs >= static_cast<std::int64_t>(s.inactiveSeedingTimeLimit) * 60) exceeded = true;
+    }
+    (void)now;
+    if (!exceeded) continue;
+
+    if (removeTorrent) {
+      toRemove.push_back(hash);
+    } else {
+      handle.unset_flags(lt::torrent_flags::auto_managed);
+      handle.pause();
+      saveResume(handle);
+      emitLog("seeding limit reached: paused " + hash);
+    }
+  }
+
+  for (auto const& id : toRemove) {
+    auto it = torrents_.find(id);
+    if (it == torrents_.end()) continue;
+    if (it->second.is_valid()) {
+      removeResumeAliases(id, it->second.info_hashes());
+      session_->remove_torrent(
+          it->second, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
+    }
+    torrentIDs_.erase(it->second);
+    torrents_.erase(it);
+    meta_.erase(id);
+    resumeRequestedAt_.erase(id);
+    std::error_code ec;
+    fs::remove(resumePath(id), ec);
+    configDirty_ = true;
+    emitLog("seeding limit reached: removed " + id);
+  }
+}
+
+boost::json::object Engine::serializeSessionSettings() const {
+  auto const& s = config_.session;
+  boost::json::object out;
+  out["savePath"] = config_.savePath;
+  out["listenPort"] = s.listenPort;
+  out["randomPort"] = s.randomPort;
+  out["listenInterface"] = s.listenInterface;
+  out["outgoingInterface"] = s.outgoingInterface;
+  out["protocolMode"] = s.protocolMode;
+  out["enableUPnP"] = s.enableUPnP;
+  out["enableNATPMP"] = s.enableNATPMP;
+  out["connectionsLimit"] = s.connectionsLimit;
+  out["maxConnectionsPerTorrent"] = s.maxConnectionsPerTorrent;
+  out["uploadSlotsLimit"] = s.uploadSlotsLimit;
+  out["maxUploadsPerTorrent"] = s.maxUploadsPerTorrent;
+  out["proxyType"] = s.proxyType;
+  out["proxyHost"] = s.proxyHost;
+  out["proxyPort"] = s.proxyPort;
+  out["proxyUsername"] = s.proxyUsername;
+  out["proxyPassword"] = s.proxyPassword;
+  out["proxyPeerConnections"] = s.proxyPeerConnections;
+  out["proxyTrackerConnections"] = s.proxyTrackerConnections;
+  out["proxyHostnames"] = s.proxyHostnames;
+  out["ipFilterEnabled"] = s.ipFilterEnabled;
+  out["ipFilterPath"] = s.ipFilterPath;
+  out["applyIPFilterToTrackers"] = s.applyIPFilterToTrackers;
+
+  out["enableDHT"] = s.enableDHT;
+  out["enableLSD"] = s.enableLSD;
+  out["enablePeX"] = s.enablePeX;
+  out["encryptionMode"] = s.encryptionMode;
+  out["anonymousMode"] = s.anonymousMode;
+  out["activeDownloads"] = s.activeDownloads;
+  out["activeSeeds"] = s.activeSeeds;
+  out["activeLimit"] = s.activeLimit;
+  out["dontCountSlowTorrents"] = s.dontCountSlowTorrents;
+  out["inactiveDownRate"] = s.inactiveDownRate;
+  out["inactiveUpRate"] = s.inactiveUpRate;
+  out["autoManageStartup"] = s.autoManageStartup;
+  out["seedingRatioLimit"] = s.seedingRatioLimit;
+  out["seedingTimeLimit"] = s.seedingTimeLimit;
+  out["inactiveSeedingTimeLimit"] = s.inactiveSeedingTimeLimit;
+  out["seedingLimitAction"] = s.seedingLimitAction;
+  boost::json::array trackers;
+  for (auto const& t : s.defaultTrackers) trackers.push_back(boost::json::value(t));
+  out["defaultTrackers"] = std::move(trackers);
+
+  out["rateLimitIPOverhead"] = s.rateLimitIPOverhead;
+  out["mixedModeAlgorithm"] = s.mixedModeAlgorithm;
+
+  out["preallocateDisk"] = s.preallocateDisk;
+  out["incompleteTempDirEnabled"] = s.incompleteTempDirEnabled;
+  out["incompleteTempDir"] = s.incompleteTempDir;
+  out["appendIncompleteExtension"] = s.appendIncompleteExtension;
+  out["autoTorrentManagement"] = s.autoTorrentManagement;
+
+  out["allowMultipleConnectionsPerIP"] = s.allowMultipleConnectionsPerIP;
+  out["validateHTTPSTrackers"] = s.validateHTTPSTrackers;
+  out["ssrfMitigation"] = s.ssrfMitigation;
+  out["announceToAllTrackers"] = s.announceToAllTrackers;
+  out["announceToAllTiers"] = s.announceToAllTiers;
+  out["outgoingPort"] = s.outgoingPort;
+  out["numOutgoingPorts"] = s.numOutgoingPorts;
+  out["peerTOS"] = s.peerTOS;
+  out["peerTurnover"] = s.peerTurnover;
+  out["peerTurnoverCutoff"] = s.peerTurnoverCutoff;
+  out["peerTurnoverInterval"] = s.peerTurnoverInterval;
+  out["aioThreads"] = s.aioThreads;
+  out["hashingThreads"] = s.hashingThreads;
+  out["filePoolSize"] = s.filePoolSize;
+  out["diskIOReadMode"] = s.diskIOReadMode;
+  out["diskIOWriteMode"] = s.diskIOWriteMode;
+  out["checkingMemUsage"] = s.checkingMemUsage;
+  out["maxQueuedDiskBytes"] = s.maxQueuedDiskBytes;
+  out["sendBufferWatermark"] = s.sendBufferWatermark;
+  out["sendBufferLowWatermark"] = s.sendBufferLowWatermark;
+  out["sendBufferWatermarkFactor"] = s.sendBufferWatermarkFactor;
+  out["maxOutRequestQueue"] = s.maxOutRequestQueue;
+  out["maxAllowedInRequestQueue"] = s.maxAllowedInRequestQueue;
+  out["chokingAlgorithm"] = s.chokingAlgorithm;
+  out["seedChokingAlgorithm"] = s.seedChokingAlgorithm;
+  out["suggestMode"] = s.suggestMode;
+  out["connectionSpeed"] = s.connectionSpeed;
+  out["maxConcurrentHTTPAnnounces"] = s.maxConcurrentHTTPAnnounces;
+  out["trackerCompletionTimeout"] = s.trackerCompletionTimeout;
+  out["peerConnectTimeout"] = s.peerConnectTimeout;
+  out["requestTimeout"] = s.requestTimeout;
+  out["dhtBootstrapNodes"] = s.dhtBootstrapNodes;
+  out["autoRecheckOnCompletion"] = s.autoRecheckOnCompletion;
+  out["resumeSaveInterval"] = s.resumeSaveInterval;
+  return out;
+}
+
+void Engine::parseSessionSettings(boost::json::object const& obj, SessionSettings& target) const {
+  auto getBool = [&](char const* k, bool& dst) {
+    if (auto const* v = obj.if_contains(k); v && v->is_bool()) dst = v->as_bool();
+  };
+  auto getInt = [&](char const* k, int& dst) {
+    if (auto const* v = obj.if_contains(k); v && v->is_int64()) dst = static_cast<int>(v->as_int64());
+  };
+  auto getDouble = [&](char const* k, double& dst) {
+    if (auto const* v = obj.if_contains(k); v) {
+      if (v->is_double()) dst = v->as_double();
+      else if (v->is_int64()) dst = static_cast<double>(v->as_int64());
+    }
+  };
+  auto getStr = [&](char const* k, std::string& dst) {
+    if (auto const* v = obj.if_contains(k); v && v->is_string()) dst = v->as_string().c_str();
+  };
+
+  getInt("listenPort", target.listenPort);
+  getBool("randomPort", target.randomPort);
+  getStr("listenInterface", target.listenInterface);
+  getStr("outgoingInterface", target.outgoingInterface);
+  getStr("protocolMode", target.protocolMode);
+  getBool("enableUPnP", target.enableUPnP);
+  getBool("enableNATPMP", target.enableNATPMP);
+  getInt("connectionsLimit", target.connectionsLimit);
+  getInt("maxConnectionsPerTorrent", target.maxConnectionsPerTorrent);
+  getInt("uploadSlotsLimit", target.uploadSlotsLimit);
+  getInt("maxUploadsPerTorrent", target.maxUploadsPerTorrent);
+  getStr("proxyType", target.proxyType);
+  getStr("proxyHost", target.proxyHost);
+  getInt("proxyPort", target.proxyPort);
+  getStr("proxyUsername", target.proxyUsername);
+  getStr("proxyPassword", target.proxyPassword);
+  getBool("proxyPeerConnections", target.proxyPeerConnections);
+  getBool("proxyTrackerConnections", target.proxyTrackerConnections);
+  getBool("proxyHostnames", target.proxyHostnames);
+  getBool("ipFilterEnabled", target.ipFilterEnabled);
+  getStr("ipFilterPath", target.ipFilterPath);
+  getBool("applyIPFilterToTrackers", target.applyIPFilterToTrackers);
+
+  getBool("enableDHT", target.enableDHT);
+  getBool("enableLSD", target.enableLSD);
+  getBool("enablePeX", target.enablePeX);
+  getStr("encryptionMode", target.encryptionMode);
+  getBool("anonymousMode", target.anonymousMode);
+  getInt("activeDownloads", target.activeDownloads);
+  getInt("activeSeeds", target.activeSeeds);
+  getInt("activeLimit", target.activeLimit);
+  getBool("dontCountSlowTorrents", target.dontCountSlowTorrents);
+  getInt("inactiveDownRate", target.inactiveDownRate);
+  getInt("inactiveUpRate", target.inactiveUpRate);
+  getInt("autoManageStartup", target.autoManageStartup);
+  getDouble("seedingRatioLimit", target.seedingRatioLimit);
+  getInt("seedingTimeLimit", target.seedingTimeLimit);
+  getInt("inactiveSeedingTimeLimit", target.inactiveSeedingTimeLimit);
+  getStr("seedingLimitAction", target.seedingLimitAction);
+  if (auto const* list = obj.if_contains("defaultTrackers"); list && list->is_array()) {
+    target.defaultTrackers.clear();
+    for (auto const& item : list->as_array()) {
+      if (item.is_string() && !item.as_string().empty()) {
+        target.defaultTrackers.push_back(item.as_string().c_str());
+      }
+    }
+  }
+
+  getBool("rateLimitIPOverhead", target.rateLimitIPOverhead);
+  getStr("mixedModeAlgorithm", target.mixedModeAlgorithm);
+
+  getBool("preallocateDisk", target.preallocateDisk);
+  getBool("incompleteTempDirEnabled", target.incompleteTempDirEnabled);
+  getStr("incompleteTempDir", target.incompleteTempDir);
+  getBool("appendIncompleteExtension", target.appendIncompleteExtension);
+  getBool("autoTorrentManagement", target.autoTorrentManagement);
+
+  getBool("allowMultipleConnectionsPerIP", target.allowMultipleConnectionsPerIP);
+  getBool("validateHTTPSTrackers", target.validateHTTPSTrackers);
+  getBool("ssrfMitigation", target.ssrfMitigation);
+  getBool("announceToAllTrackers", target.announceToAllTrackers);
+  getBool("announceToAllTiers", target.announceToAllTiers);
+  getInt("outgoingPort", target.outgoingPort);
+  getInt("numOutgoingPorts", target.numOutgoingPorts);
+  getInt("peerTOS", target.peerTOS);
+  getInt("peerTurnover", target.peerTurnover);
+  getInt("peerTurnoverCutoff", target.peerTurnoverCutoff);
+  getInt("peerTurnoverInterval", target.peerTurnoverInterval);
+  getInt("aioThreads", target.aioThreads);
+  getInt("hashingThreads", target.hashingThreads);
+  getInt("filePoolSize", target.filePoolSize);
+  getStr("diskIOReadMode", target.diskIOReadMode);
+  getStr("diskIOWriteMode", target.diskIOWriteMode);
+  getInt("checkingMemUsage", target.checkingMemUsage);
+  getInt("maxQueuedDiskBytes", target.maxQueuedDiskBytes);
+  getInt("sendBufferWatermark", target.sendBufferWatermark);
+  getInt("sendBufferLowWatermark", target.sendBufferLowWatermark);
+  getInt("sendBufferWatermarkFactor", target.sendBufferWatermarkFactor);
+  getInt("maxOutRequestQueue", target.maxOutRequestQueue);
+  getInt("maxAllowedInRequestQueue", target.maxAllowedInRequestQueue);
+  getStr("chokingAlgorithm", target.chokingAlgorithm);
+  getStr("seedChokingAlgorithm", target.seedChokingAlgorithm);
+  getStr("suggestMode", target.suggestMode);
+  getInt("connectionSpeed", target.connectionSpeed);
+  getInt("maxConcurrentHTTPAnnounces", target.maxConcurrentHTTPAnnounces);
+  getInt("trackerCompletionTimeout", target.trackerCompletionTimeout);
+  getInt("peerConnectTimeout", target.peerConnectTimeout);
+  getInt("requestTimeout", target.requestTimeout);
+  getStr("dhtBootstrapNodes", target.dhtBootstrapNodes);
+  getBool("autoRecheckOnCompletion", target.autoRecheckOnCompletion);
+  getInt("resumeSaveInterval", target.resumeSaveInterval);
+}
+
+boost::json::object Engine::getSessionSettings() {
+  boost::json::object out;
+  out["op"] = "get_session_settings";
+  out["ok"] = true;
+  out["settings"] = serializeSessionSettings();
+  return out;
+}
+
+boost::json::object Engine::setSessionSettings(boost::json::object const& request) {
+  auto const* settingsObj = request.if_contains("settings");
+  if (!settingsObj || !settingsObj->is_object()) {
+    return errorResponse("set_session_settings", "missing settings object");
+  }
+  auto const& obj = settingsObj->as_object();
+  auto const prevPort = config_.session.listenPort;
+  auto const prevRandom = config_.session.randomPort;
+  auto const prevListenIface = config_.session.listenInterface;
+  auto const prevFilterEnabled = config_.session.ipFilterEnabled;
+  auto const prevFilterPath = config_.session.ipFilterPath;
+
+  if (auto const* save = obj.if_contains("savePath"); save && save->is_string() && !save->as_string().empty()) {
+    config_.savePath = expandHome(save->as_string().c_str());
+    std::error_code ec;
+    fs::create_directories(config_.savePath, ec);
+  }
+  parseSessionSettings(obj, config_.session);
+  if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
+    std::error_code ec;
+    fs::create_directories(expandHome(config_.session.incompleteTempDir), ec);
+  }
+
+  bool listenChanged = (prevPort != config_.session.listenPort)
+                       || (prevRandom != config_.session.randomPort)
+                       || (prevListenIface != config_.session.listenInterface);
+  lt::settings_pack pack;
+  applySessionSettings(pack, listenChanged);
+  session_->apply_settings(pack);
+  if (listenChanged) {
+    config_.listenPort = session_->listen_port();
+    config_.session.listenPort = config_.listenPort;
+  }
+  if (prevFilterEnabled != config_.session.ipFilterEnabled
+      || prevFilterPath != config_.session.ipFilterPath) {
+    applyIPFilter();
+  }
+  for (auto const& [hash, handle] : torrents_) {
+    (void)hash;
+    applyTorrentSessionDefaults(handle);
+  }
+  configDirty_ = true;
+  saveConfig();
+
+  boost::json::object out;
+  out["op"] = "set_session_settings";
+  out["ok"] = true;
+  out["settings"] = serializeSessionSettings();
+  out["stats"] = stats();
+  return out;
+}
+
+boost::json::object Engine::createTorrent(boost::json::object const& request) {
+  auto const* sourceVal = request.if_contains("sourcePath");
+  auto const* outputVal = request.if_contains("outputPath");
+  if (!sourceVal || !sourceVal->is_string() || !outputVal || !outputVal->is_string()) {
+    return errorResponse("create_torrent", "missing sourcePath or outputPath");
+  }
+  std::string sourcePath = expandHome(sourceVal->as_string().c_str());
+  std::string outputPath = expandHome(outputVal->as_string().c_str());
+  std::error_code fsEc;
+  if (!fs::exists(sourcePath, fsEc)) {
+    return errorResponse("create_torrent", "source path does not exist");
+  }
+
+  int pieceSize = 0;
+  if (auto const* ps = request.if_contains("pieceSize"); ps && ps->is_int64()) {
+    pieceSize = static_cast<int>(ps->as_int64());
+  }
+  bool isPrivate = false;
+  if (auto const* priv = request.if_contains("isPrivate"); priv && priv->is_bool()) {
+    isPrivate = priv->as_bool();
+  }
+  bool startSeeding = false;
+  if (auto const* seed = request.if_contains("startSeeding"); seed && seed->is_bool()) {
+    startSeeding = seed->as_bool();
+  }
+  std::string comment;
+  if (auto const* c = request.if_contains("comment"); c && c->is_string()) {
+    comment = c->as_string().c_str();
+  }
+
+  lt::file_storage storage;
+  lt::add_files(storage, sourcePath);
+  if (storage.num_files() == 0 || storage.total_size() <= 0) {
+    return errorResponse("create_torrent", "no non-empty files found in source path");
+  }
+
+  lt::create_torrent creator(storage, pieceSize);
+  creator.set_creator("Drift/" DRIFT_ENGINE_VERSION " libtorrent/" LIBTORRENT_VERSION);
+  if (!comment.empty()) creator.set_comment(comment.c_str());
+  if (isPrivate) creator.set_priv(true);
+
+  int tier = 0;
+  for (auto const& tracker : stringsFrom(request, "trackers")) {
+    if (!tracker.empty()) creator.add_tracker(tracker, tier++);
+  }
+  for (auto const& seed : stringsFrom(request, "webSeeds")) {
+    if (!seed.empty()) creator.add_url_seed(seed);
+  }
+
+  auto const parentDir = fs::path(sourcePath).parent_path();
+  lt::error_code ec;
+  lt::set_piece_hashes(creator, parentDir.empty() ? std::string(".") : parentDir.string(), ec);
+  if (ec) {
+    return errorResponse("create_torrent", "hashing failed: " + ec.message());
+  }
+
+  auto const entry = creator.generate();
+  std::string bencoded;
+  lt::bencode(std::back_inserter(bencoded), entry);
+
+  auto const outParent = fs::path(outputPath).parent_path();
+  if (!outParent.empty()) fs::create_directories(outParent, fsEc);
+  std::ofstream outFile(outputPath, std::ios::binary | std::ios::trunc);
+  if (!outFile) {
+    return errorResponse("create_torrent", "cannot open output path for writing");
+  }
+  outFile.write(bencoded.data(), static_cast<std::streamsize>(bencoded.size()));
+  outFile.close();
+  if (!outFile) {
+    return errorResponse("create_torrent", "failed writing torrent file");
+  }
+
+  std::string hash;
+  if (startSeeding) {
+    AddOptions opts;
+    opts.savePath = parentDir.empty() ? std::string(".") : parentDir.string();
+    opts.stopped = false;
+    std::string addErr;
+    if (!addTorrentFile(bencoded, opts, hash, addErr)) {
+      emitLog("create_torrent created file but seeding failed: " + addErr);
+    }
+  }
+
+  boost::json::object out;
+  out["op"] = "create_torrent";
+  out["ok"] = true;
+  out["outputPath"] = outputPath;
+  if (!hash.empty()) out["id"] = hash;
+  return out;
 }
 
 }  // namespace drift

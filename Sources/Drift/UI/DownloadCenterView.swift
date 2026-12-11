@@ -9,32 +9,22 @@ struct DownloadCenterView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "tray.and.arrow.down")
-                    .foregroundStyle(.orange)
-                Text("Downloads")
-                    .font(.headline)
-                Spacer()
-            }
-            .padding([.horizontal, .top], 14)
-            .padding(.bottom, 2)
-
+        Group {
             if center.boosts.isEmpty && center.downloads.isEmpty {
-                Text("No boosts or downloads right now.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 6)
+                ContentUnavailableView("No downloads", systemImage: "tray",
+                                       description: Text("Boost activity and download progress will appear here."))
             } else {
-                boostSection
-                legacySection
+                ScrollView {
+                    VStack(spacing: DesignSystem.Spacing.sm) {
+                        boostSection
+                        legacySection
+                    }
+                    .padding(.bottom, DesignSystem.Spacing.lg)
+                }
             }
-
-            Spacer(minLength: 0)
         }
-        .frame(width: 470, height: 400)
+        .frame(minWidth: 410, idealWidth: 470, minHeight: 270, idealHeight: 400)
+        .preferredColorScheme(AppSettings.shared.appearance.colorScheme)
         .onAppear {
             WindowOpener.openDownloads = { openWindow(id: "downloads") }
         }
@@ -82,6 +72,8 @@ private struct BoostRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(task.torrentName)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(task.torrentName)
                 HStack(spacing: 6) {
                     Text(statusText)
                         .font(.caption)
@@ -110,7 +102,8 @@ private struct BoostRow: View {
                 Button {
                     task.cancel()
                 } label: {
-                    Image(systemName: "stop.circle")
+                    Label("Cancel Boost", systemImage: "stop.circle")
+                        .labelStyle(.iconOnly)
                 }
                 .buttonStyle(.plain)
                 .help("Cancel boost")

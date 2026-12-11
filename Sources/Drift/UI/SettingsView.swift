@@ -1,6 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case general
+    case downloads
+    case connection
+    case bittorrent
+    case speed
+    case rss
+    case security
+    case advanced
+    case about
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .general: "General"
+        case .downloads: "Downloads"
+        case .connection: "Connection"
+        case .bittorrent: "BitTorrent"
+        case .speed: "Speed"
+        case .rss: "RSS"
+        case .security: "Security"
+        case .advanced: "Advanced"
+        case .about: "About"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: "gearshape"
+        case .downloads: "arrow.down.circle"
+        case .connection: "network"
+        case .bittorrent: "point.3.connected.trianglepath.dotted"
+        case .speed: "gauge.with.needle"
+        case .rss: "dot.radiowaves.up.forward"
+        case .security: "lock.shield"
+        case .advanced: "slider.horizontal.3"
+        case .about: "info.circle"
+        }
+    }
+}
 
 struct SettingsView: View {
     @Bindable var model: ListViewModel
@@ -21,18 +64,36 @@ struct SettingsView: View {
     @State private var externalSearchURL = ""
     @State private var externalSearchKey = ""
     @State private var externalSearchStatus: String?
+    @State private var externalSearchSaveFailed = false
+    @State private var lastSearchSettingsRequest = 0
     @State private var qbBackupPath = ""
     @State private var qbImportSavePath = ""
     @State private var qbImportStart = true
+    @State private var qbDetecting = false
     @State private var qbImporting = false
     @State private var qbImportStatus: String?
-    @State private var embeddedRestarting = false
+    @State private var creditHovered = false
+    @State private var showingTools = false
+    @State private var showingPeerRules = false
+    @State private var showingBannedIPs = false
+    @State private var showingManualProfile = false
+    @State private var showingLicenses = ProcessInfo.processInfo.arguments.contains("--show-licenses")
+    @State private var selectedTab: SettingsTab = SettingsView.initialTabFromArguments()
 
     @State private var tunnelProfileText = ""
+    @State private var loadingTunnelProfile = true
     @State private var startingTunnel = false
+    @State private var savingTunnelProfile = false
+    @State private var tunnelProfileFilename: String?
+    @State private var storedTunnelProfile = ""
+    @State private var tunnelProfileStatus: String?
+    @State private var tunnelProfileFailed = false
+    @State private var lastTunnelSettingsRequest = 0
 
+    private static let buyMeACoffeeURL = URL(string: "https://buymeacoffee.com/harshsanket")!
     private static let repositoryURL = URL(string: "https://github.com/Harshsanket/drift")!
     private static let issuesURL = URL(string: "https://github.com/Harshsanket/drift/issues")!
+    private static let authorURL = URL(string: "https://github.com/harshsanket")!
 
     static let appIcon: NSImage? = {
         guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -47,9 +108,134 @@ struct SettingsView: View {
     private let screenshotMode =
         ProcessInfo.processInfo.arguments.contains("--screenshot-settings")
 
+    private static func initialTabFromArguments() -> SettingsTab {
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--settings-tab"), idx + 1 < args.count,
+           let tab = SettingsTab(rawValue: args[idx + 1].lowercased()) {
+            return tab
+        }
+        return .general
+    }
+
     var body: some View {
-        Form {
+        VStack(spacing: 0) {
             if !screenshotMode {
+                settingsTabStrip
+                Divider().opacity(0.45)
+            }
+
+            ScrollViewReader { proxy in
+                tabContent
+                    .onChange(of: model.searchSettingsRequest, initial: true) { _, request in
+                        guard request != lastSearchSettingsRequest else { return }
+                        lastSearchSettingsRequest = request
+                        selectedTab = .general
+                        proxy.scrollTo("search-provider", anchor: .top)
+                    }
+                    .onChange(of: model.tunnelSettingsRequest, initial: true) { _, request in
+                        guard request != lastTunnelSettingsRequest else { return }
+                        lastTunnelSettingsRequest = request
+                        selectedTab = .security
+                        proxy.scrollTo("tunnel-section", anchor: .top)
+                    }
+            }
+        }
+        .frame(minWidth: 640, idealWidth: 700, minHeight: 540, idealHeight: 700)
+        .preferredColorScheme(app.appearance.colorScheme)
+        .onAppear(perform: loadSavedSettings)
+        .sheet(isPresented: $showingTools) {
+            toolsAndPluginsSheet
+        }
+        .sheet(isPresented: $showingLicenses) {
+            LicensesSheet()
+        }
+        .task {
+            tunnel.refresh()
+            loadingTunnelProfile = true
+            let service = tunnel
+            let saved = await Task.detached(priority: .userInitiated) { service.storedProfileText() }.value
+            guard !Task.isCancelled else { return }
+            storedTunnelProfile = saved ?? ""
+            tunnelProfileText = storedTunnelProfile
+            loadingTunnelProfile = false
+        }
+    }
+
+    private var settingsTabStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(SettingsTab.allCases) { tab in
+                    let active = selectedTab == tab
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: 14, weight: active ? .semibold : .regular))
+                            Text(tab.label)
+                                .font(.caption2.weight(active ? .semibold : .regular))
+                        }
+                        .foregroundStyle(active ? DesignSystem.Palette.accent : Color.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(active ? DesignSystem.Palette.accent.opacity(0.14) : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .background(.bar)
+    }
+
+    @ViewBuilder
+    private var tabContent: some View {
+        if screenshotMode {
+            screenshotForm
+        } else {
+            switch selectedTab {
+            case .general:
+                generalForm
+            case .downloads:
+                DownloadsSettingsTab(model: model)
+            case .connection:
+                NetworkConnectionTab(model: model)
+            case .bittorrent:
+                BitTorrentSettingsTab(model: model)
+            case .speed:
+                SpeedSettingsTab(model: model)
+            case .rss:
+                RSSSettingsTab(model: model)
+            case .security:
+                securityForm
+            case .advanced:
+                AdvancedSettingsTab(model: model)
+            case .about:
+                aboutForm
+            }
+        }
+    }
+
+    private var screenshotForm: some View {
+        Form {
+            Section("Connection Booster") {
+                ConnectionBoosterSectionView()
+            }
+            Section("Peer Protection") {
+                peerProtectionSection
+            }
+        }
+        .formStyle(.grouped)
+        .defaultScrollAnchor(.top)
+    }
+
+    private var generalForm: some View {
+        Form {
             Section("General") {
                 HStack {
                     TextField("Default save destination", text: $app.defaultSavePath)
@@ -61,33 +247,54 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 Toggle("Show menu bar status item", isOn: $app.showMenuBarItem)
                 Toggle("Notify when a download completes", isOn: $app.completionNotifications)
-                Toggle("Statistics", isOn: $app.statsEnabled)
-                Text("Statistics opens a full transfer-stats page. Turning it off hides it from the sidebar.")
+                Toggle("Prevent idle sleep while transfers are active", isOn: $app.preventIdleSleep)
+                Text("While enabled and transfers are actively moving data, this Mac will not enter idle sleep automatically. Display sleep, Apple-menu Sleep, and closing your MacBook lid are not affected. This protection exists only while this app is running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            if !screenshotMode {
-            Section("Transfer Limits") {
-                speedField("Download limit (KiB/s)", value: $speed.downloadLimit)
-                speedField("Upload limit (KiB/s)", value: $speed.uploadLimit)
-                HStack {
-                    Text("Applies to the embedded engine. 0 = unlimited.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Apply") {
-                        NotificationCenter.default.post(name: .driftSpeedSettingsSaved, object: self)
+            Section("Behavior & Confirmations") {
+                Picker("Double-click torrent action", selection: $app.doubleClickAction) {
+                    ForEach(TorrentDoubleClickAction.allCases) { action in
+                        Text(action.label).tag(action)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!speed.loaded || !model.isConnected)
+                }
+                Toggle("Confirm before removing torrents", isOn: $app.confirmDeleteTorrents)
+                Toggle("Confirm before deleting torrent files", isOn: $app.confirmDeleteFiles)
+                Toggle("Confirm before quitting when transfers are active", isOn: $app.confirmExitWhenActive)
+            }
+
+            Section("Appearance") {
+                Picker("Theme", selection: $app.appearance) {
+                    ForEach(Appearance.allCases) { theme in
+                        Text(theme.label).tag(theme)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Section("Tools & Plugins") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Manage Tools & Plugins")
+                        Text(toolsAndPluginsSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Create Torrent…") {
+                        model.showTorrentCreatorSheet = true
+                    }
+                    Button("Manage") { showingTools = true }
                 }
             }
 
             Section("Import from qBittorrent Backup (local files)") {
                 HStack {
-                    TextField("BT_backup folder", text: $qbBackupPath)
+                    TextField("Backup folder", text: $qbBackupPath)
                         .textFieldStyle(.roundedBorder)
+                    Button(qbDetecting ? "Scanning…" : "Auto-detect", action: autoDetectQBFolder)
+                        .disabled(qbDetecting)
                     Button("Choose…") { chooseQBFolder() }
                 }
                 HStack {
@@ -102,7 +309,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack {
-                    Text("Reads qBittorrent’s BT_backup folder: .torrent metadata plus fastresume progress, file priorities, category, tags and trackers. The download folder replaces qBittorrent’s save path.")
+                    Text("Find or choose your qBittorrent backup, pick the folder with your downloaded files, then click Import.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -110,172 +317,268 @@ struct SettingsView: View {
                         Task { await importQbittorrentBackup() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(qbImporting || qbBackupPath.isEmpty || !model.isConnected)
+                    .disabled(qbDetecting || qbBackupPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.isConnected)
                 }
             }
+            .disabled(qbImporting)
 
-            Section("Search Provider (Jackett / Prowlarr)") {
-                TextField("Jackett / Prowlarr URL", text: $externalSearchURL)
-                    .textFieldStyle(.roundedBorder)
-                SecureField("API key", text: $externalSearchKey)
-                    .textFieldStyle(.roundedBorder)
-                if let status = externalSearchStatus {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Embedded search queries Jackett or Prowlarr directly. qBittorrent Python plugins are server-only and are not used. The API key is stored in the Keychain; no plugin code is downloaded or executed.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Save") {
-                        externalSearch.save(baseURL: externalSearchURL, apiKey: externalSearchKey)
-                        externalSearchKey = externalSearch.apiKey
-                        externalSearchStatus = externalSearch.isConfigured
-                            ? "Configured — \(externalSearch.configuration.providerHint) at \(externalSearch.baseURL)"
-                            : "Enter a URL and API key."
-                        writeProbeLog("[settings] external search saved configured=\(externalSearch.isConfigured)")
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
+            Section("Search Provider") {
+                searchProviderSection
             }
-            }
-            Section("Embedded Engine") {
-                HStack {
-                    Text("Restart the engine if status looks stale. Torrent state is saved to disk first.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(embeddedRestarting ? "Restarting…" : "Restart engine") {
-                        Task {
-                            embeddedRestarting = true
-                            let ok = await EmbeddedEngine.shared.restart()
-                            embeddedRestarting = false
-                            qbImportStatus = ok
-                                ? "Engine restarted."
-                                : "Engine restart failed; check the status bar."
-                        }
-                    }
-                    .disabled(embeddedRestarting)
-                }
-            }
+            .id("search-provider")
+        }
+        .formStyle(.grouped)
+        .defaultScrollAnchor(.top)
+    }
 
-            Section("Connection Booster") {
-                Toggle("Enable Connection Booster", isOn: Binding(
-                    get: { booster.enabled },
-                    set: { booster.enabled = $0; booster.save() }
-                ))
-                Picker("Streams", selection: $booster.mode) {
-                    ForEach(
-                        BoosterSettings.StreamMode.allCases
-                    ) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                if booster.mode == .fixed {
-                    Stepper(
-                        "Fixed streams: \(booster.fixedStreams)",
-                        value: $booster.fixedStreams,
-                        in: 2...16
-                    )
-                }
-                HStack {
-                    Text("Slow mode cap (Mbps, 0 = off)")
-                        .font(.callout)
-                    Spacer()
-                    TextField("", value: $booster.slowModeMbps, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 90)
-                        .multilineTextAlignment(.trailing)
-                }
-                Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
-                Text("Torrent mode fetches missing pieces over HTTP from a BEP 19 web seed or mirror. It supports BitTorrent v1 and hybrid torrents with pieces up to 16 MiB. The torrent engine writes the verified pieces while keeping the torrent's existing run state.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                .onChange(of: booster.mode) { persistBooster() }
-                .onChange(of: booster.fixedStreams) { persistBooster() }
-                .onChange(of: booster.slowModeMbps) { persistBooster() }
-                .onChange(of: booster.allowCellular) { persistBooster() }
-            }
-
+    private var securityForm: some View {
+        Form {
             Section("Peer Protection") {
                 peerProtectionSection
-            }
-
-            if !screenshotMode {
-            Section("Updates") {
-                updatesSection
             }
 
             Section("Tunnel") {
                 tunnelSection
             }
-            }
+            .id("tunnel-section")
+        }
+        .formStyle(.grouped)
+        .defaultScrollAnchor(.top)
+    }
 
-            if !screenshotMode {
-            Section("Appearance") {
-                Picker("Theme", selection: $app.appearance) {
-                    ForEach(Appearance.allCases) { theme in
-                        Text(theme.label).tag(theme)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
-            Section("Power") {
-                Toggle("Prevent idle sleep while transfers are active", isOn: $app.preventIdleSleep)
-                Text("While enabled and transfers are actively moving data, this Mac will not enter idle sleep automatically. Display sleep, Apple-menu Sleep, and closing your MacBook lid are not affected. This protection exists only while this app is running.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
+    private var aboutForm: some View {
+        Form {
             Section("About") {
                 aboutSection
             }
 
+            Section("Engine & Core Dependencies") {
+                engineAndLicensesSection
+            }
+
+            Section("Updates") {
+                updatesSection
+            }
+
             Section {
-                HStack {
-                    Spacer()
+                Link(destination: Self.authorURL) {
                     Text("a **Harsh Sanket** production")
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    Spacer()
+                        .foregroundStyle(creditHovered ? Color.blue : Color.secondary)
                 }
-            }
-            }
+                .onHover { creditHovered = $0 }
+                .frame(maxWidth: .infinity)
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $updatePromptVisible) {
-            UpdatePromptSheet()
-        }
         .defaultScrollAnchor(.top)
-        .frame(width: 520, height: 540)
-        .preferredColorScheme(app.appearance.colorScheme)
-        .onAppear {
-            leecherText = leech.config.leecherClients.joined(separator: "\n")
-            playerText = leech.config.playerClients.joined(separator: "\n")
-            whitelistClientText = leech.config.whitelistClients.joined(separator: "\n")
-            whitelistIPText = leech.config.whitelistIPs.joined(separator: "\n")
-            tunnelProfileText = Keychain.password(account: "tunnel.wireguard") ?? ""
-            if qbImportSavePath.isEmpty { qbImportSavePath = app.defaultSavePath }
-            externalSearchURL = externalSearch.baseURL
-            externalSearchKey = externalSearch.apiKey
-            externalSearchStatus = externalSearch.isConfigured
-                ? "Configured — \(externalSearch.configuration.providerHint) at \(externalSearch.baseURL)"
-                : nil
-            writeProbeLog("[settings] shown")
-            WindowOpener.openSettings = { openWindow(id: "settings") }
-            openWindow(id: "main")
-            NotificationCenter.default.post(name: .driftSpeedSettingsRequested, object: self)
-            Task { engineBans = await leech.engineBans?() ?? [] }
+    }
+
+    private func loadSavedSettings() {
+        leecherText = leech.config.leecherClients.joined(separator: "\n")
+        playerText = leech.config.playerClients.joined(separator: "\n")
+        whitelistClientText = leech.config.whitelistClients.joined(separator: "\n")
+        whitelistIPText = leech.config.whitelistIPs.joined(separator: "\n")
+        if qbImportSavePath.isEmpty { qbImportSavePath = app.defaultSavePath }
+        externalSearchURL = externalSearch.baseURL
+        externalSearchKey = ""
+        externalSearchStatus = externalSearch.isConfigured ? "Search connection saved." : nil
+        externalSearchSaveFailed = false
+        writeProbeLog("[settings] shown")
+        WindowOpener.openSettings = { openWindow(id: "settings") }
+        Task { engineBans = await leech.engineBans?() ?? [] }
+    }
+
+    // MARK: - Tools & Plugins
+
+    private var toolsAndPluginsSummary: String {
+        var active: [String] = []
+        if app.statsEnabled { active.append("Statistics") }
+        if app.rssEnabled { active.append("RSS Feeds") }
+        let tools = active.isEmpty ? "Tools off" : active.joined(separator: ", ") + " active"
+        let pluginsCount = PluginsManager.shared.enabledCount
+        return "\(tools) · \(pluginsCount) plugin\(pluginsCount == 1 ? "" : "s") enabled"
+    }
+
+    private var toolsAndPluginsSheet: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Tools & Plugins")
+                        .font(.title3.weight(.semibold))
+                    Text("Manage built-in tools and third-party plugins.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 10)
+
+            Form {
+                Section("Tools") {
+                    Toggle(isOn: $app.statsEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Statistics")
+                            Text("Show live transfer graphs, speed test, and lifetime totals in Drift’s sidebar.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .help("Show Statistics in Drift’s sidebar.")
+
+                    Toggle(isOn: $app.rssEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("RSS Feeds & Auto-Downloader")
+                            Text("Subscribe to RSS/Atom feeds and automate torrent downloads in Drift’s sidebar.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .help("Show RSS Feeds in Drift’s sidebar.")
+                }
+
+                Section("Installed Plugins") {
+                    let manager = PluginsManager.shared
+                    ForEach(manager.plugins) { plugin in
+                        HStack(alignment: .center, spacing: 10) {
+                            Toggle("", isOn: Binding(
+                                get: { plugin.enabled },
+                                set: { model.setPluginEnabled($0, id: plugin.id) }
+                            ))
+                            .labelsHidden()
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(plugin.name)
+                                        .fontWeight(.medium)
+                                    Text("v\(plugin.version)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(.quaternary))
+                                }
+                                Text(plugin.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(plugin.statusText)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                            if plugin.id == "external-search" {
+                                Button("Configure") {
+                                    showingTools = false
+                                    model.searchSettingsRequest += 1
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                let busy = manager.busyPluginIDs.contains(plugin.id)
+                                Button(busy ? "Syncing…" : "Sync Now") {
+                                    Task { await model.runPluginAction(id: plugin.id) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(busy)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .formStyle(.grouped)
         }
-        .task {
-            TunnelService.shared.refresh()
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Spacer()
+                Button("Done") { showingTools = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding()
+            .background(.regularMaterial)
         }
+        .frame(minWidth: 500, idealWidth: 540, minHeight: 380, idealHeight: 440)
+    }
+
+    private var boosterEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { booster.enabled },
+            set: { booster.enabled = $0; booster.save() }
+        )
+    }
+
+    @ViewBuilder
+    private var searchProviderSection: some View {
+        TextField("Jackett or Prowlarr URL", text: $externalSearchURL)
+            .textFieldStyle(.roundedBorder)
+        SecureField(externalSearch.isConfigured ? "API key saved · enter to replace" : "API key",
+                    text: $externalSearchKey)
+            .textFieldStyle(.roundedBorder)
+        HStack(alignment: .top) {
+            Text("Add indexers in Jackett or Prowlarr, then paste its URL and API key here and save the connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Save Connection") {
+                do {
+                    try externalSearch.save(baseURL: externalSearchURL, apiKey: externalSearchKey)
+                    externalSearchURL = externalSearch.baseURL
+                    externalSearchKey = ""
+                    externalSearchStatus = "Search connection saved."
+                    externalSearchSaveFailed = false
+                } catch {
+                    externalSearchStatus = error.localizedDescription
+                    externalSearchSaveFailed = true
+                }
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        if let status = externalSearchStatus {
+            Label(status, systemImage: externalSearchSaveFailed ? "exclamationmark.circle" : "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(externalSearchSaveFailed ? Color.red : Color.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var connectionBoosterSection: some View {
+        Toggle("Enable Connection Booster", isOn: boosterEnabledBinding)
+        Picker("Streams", selection: $booster.mode) {
+            ForEach(
+                BoosterSettings.StreamMode.allCases
+            ) { mode in
+                Text(mode.label).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+
+        if booster.mode == .fixed {
+            Stepper(
+                "Fixed streams: \(booster.fixedStreams)",
+                value: $booster.fixedStreams,
+                in: 2...16
+            )
+        }
+        HStack {
+            Text("Slow mode cap (Mbps, 0 = off)")
+                .font(.callout)
+            Spacer()
+            TextField("", value: $booster.slowModeMbps, format: .number)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 90)
+                .multilineTextAlignment(.trailing)
+        }
+        Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
+        Text("Use Wi-Fi, Ethernet, or a phone tethered by USB. If using cellular, allow cellular-dependent interfaces. For torrents, supply a web seed or direct link to the same file.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .onChange(of: booster.mode) { persistBooster() }
+            .onChange(of: booster.fixedStreams) { persistBooster() }
+            .onChange(of: booster.slowModeMbps) { persistBooster() }
+            .onChange(of: booster.allowCellular) { persistBooster() }
     }
 
     @ViewBuilder
@@ -303,24 +606,18 @@ struct SettingsView: View {
         }
         Toggle("Ban BitTorrent media players", isOn: $leech.config.banMediaPlayers)
 
-        DisclosureGroup("Pattern lists & whitelist") {
-            patternEditor("Leecher clients (one per line)", text: $leecherText)
-            patternEditor("Media-player clients (one per line)", text: $playerText)
-            patternEditor("Whitelist clients (one per line)", text: $whitelistClientText)
-            patternEditor("Whitelist IPs or CIDR (e.g. 192.168.1.0/24)", text: $whitelistIPText)
-        }
-
-        HStack {
-            Text("Rules apply live; Apply also persists them.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Button("Apply") {
-                commitRuleEditors()
+        Button("Patterns & IP Whitelist…") { showingPeerRules = true }
+            .popover(isPresented: $showingPeerRules) {
+                Form {
+                    patternEditor("Leecher clients (one per line)", text: $leecherText)
+                    patternEditor("Media-player clients (one per line)", text: $playerText)
+                    patternEditor("Whitelist clients (one per line)", text: $whitelistClientText)
+                    patternEditor("Whitelist IPs or CIDR (e.g. 192.168.1.0/24)", text: $whitelistIPText)
+                    Button("Done") { showingPeerRules = false }
+                }
+                .formStyle(.grouped)
+                .frame(width: 410, height: 470)
             }
-            .buttonStyle(.borderedProminent)
-        }
-
         if !leech.log.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -354,32 +651,50 @@ struct SettingsView: View {
             }
         }
 
-        DisclosureGroup("Banned IPs (\(engineBans.count))") {
-            if engineBans.isEmpty {
-                Text("None. (Requires a running engine.)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(engineBans, id: \.self) { ip in
-                    HStack {
-                        Text(ip)
-                            .monospaced()
-                        Spacer()
-                        Button("Remove") {
-                            Task {
-                                await leech.performUnban?([ip])
-                                engineBans = await leech.engineBans?() ?? []
-                            }
+        Button("Banned IPs (\(engineBans.count))…") { showingBannedIPs = true }
+            .popover(isPresented: $showingBannedIPs) {
+                Form {
+                    bannedIPRows
+                    Button("Done") { showingBannedIPs = false }
+                }
+                .formStyle(.grouped)
+                .frame(width: 350, height: 290)
+                .task { engineBans = await leech.engineBans?() ?? [] }
+            }
+
+        HStack {
+            Spacer()
+            Button("Apply", action: commitRuleEditors)
+                .buttonStyle(.borderedProminent)
+        }
+    }
+
+    @ViewBuilder
+    private var bannedIPRows: some View {
+        if engineBans.isEmpty {
+            Text("None. (Requires a running engine.)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            ForEach(engineBans, id: \.self) { ip in
+                HStack {
+                    Text(ip)
+                        .monospaced()
+                    Spacer()
+                    Button("Remove") {
+                        Task {
+                            await leech.performUnban?([ip])
+                            engineBans = await leech.engineBans?() ?? []
                         }
-                        .controlSize(.small)
                     }
+                    .controlSize(.small)
                 }
             }
-            Button("Refresh") {
-                Task { engineBans = await leech.engineBans?() ?? [] }
-            }
-            .controlSize(.small)
         }
+        Button("Refresh") {
+            Task { engineBans = await leech.engineBans?() ?? [] }
+        }
+        .controlSize(.small)
     }
 
     private func explainer(for mode: LeechGuard.Mode) -> String {
@@ -413,45 +728,69 @@ struct SettingsView: View {
         .foregroundStyle(tunnelActionColor)
         .frame(maxWidth: .infinity, alignment: .leading)
 
-        VStack(alignment: .leading, spacing: 2) {
-            Text("WireGuard or OpenVPN profile (paste a .conf or .ovpn)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            TextEditor(text: $tunnelProfileText)
-                .font(.caption)
-                .monospaced()
-                .frame(height: 96)
-                .scrollContentBackground(.hidden)
-                .background(.quaternary.opacity(0.5))
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            HStack {
+                Button("Choose WireGuard Profile…", action: chooseWireGuardProfile)
+                Button("Enter Manually…") { showingManualProfile = true }
+                    .popover(isPresented: $showingManualProfile) {
+                        VStack(alignment: .leading) {
+                            Text("WireGuard profile").font(.headline)
+                            TextEditor(text: $tunnelProfileText)
+                                .font(.caption.monospaced())
+                                .frame(height: 190)
+                                .accessibilityLabel("WireGuard profile")
+                            Button("Done") { showingManualProfile = false }
+                        }
+                        .padding()
+                        .frame(width: 410)
+                    }
+                if let tunnelProfileFilename {
+                    Text(tunnelProfileFilename)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(tunnelProfileFilename)
+                }
+            }
         }
+        .disabled(loadingTunnelProfile || savingTunnelProfile || startingTunnel || tunnel.isStarting)
 
         HStack {
-            Button("Save Profile") {
-                tunnel.saveProfile(tunnelProfileText)
+            Button(savingTunnelProfile ? "Saving…" : "Save Profile") {
+                savingTunnelProfile = true
+                Task {
+                    defer { savingTunnelProfile = false }
+                    _ = await saveTunnelProfile()
+                }
             }
-            .disabled(tunnelProfileText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(loadingTunnelProfile || !hasProfileDraft || savingTunnelProfile || startingTunnel || tunnel.isStarting)
 
             Spacer()
 
             if tunnel.phase == .up {
-                Button("Stop Tunnel") {
-                    tunnel.stopTunnel()
-                }
+                Button("Stop Tunnel") { tunnel.stopTunnel() }
             } else {
-                Button(startingTunnel ? "Starting…" : "Start Tunnel…") {
+                Button((startingTunnel || tunnel.isStarting) ? "Starting…" : "Start Tunnel…") {
                     startingTunnel = true
                     Task {
-                        await tcpTunnelStart()
-                        startingTunnel = false
+                        defer { startingTunnel = false }
+                        guard await saveTunnelProfile(useStoredIfEmpty: true) else { return }
+                        await tunnel.startWithElevation()
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(startingTunnel || !hasUsableProfile)
+                .disabled(loadingTunnelProfile || !tunnel.enabled || tunnel.phase == .starting || startingTunnel || tunnel.isStarting
+                          || savingTunnelProfile || (!hasProfileDraft && storedTunnelProfile.isEmpty))
             }
         }
 
-        Text("The tunnel covers external search, HTTP torrent adds, Booster downloads, and GitHub release checks. New requests require a connected tunnel while it is enabled. Local destinations and torrent peers use the host network. Signed Sparkle updates are available when the tunnel is off. Starting the tunnel requires admin approval.")
+        if let tunnelProfileStatus {
+            Label(tunnelProfileStatus, systemImage: tunnelProfileFailed ? "exclamationmark.circle" : "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(tunnelProfileFailed ? Color.red : Color.secondary)
+        }
+
+        Text("Import or paste your WireGuard profile, then click Start Tunnel and approve the macOS prompt. Wait for Connected before using web search, adding HTTP torrent links, or running a speed test. Torrent peers still use your regular connection.")
             .font(.caption)
             .foregroundStyle(.secondary)
     }
@@ -473,16 +812,40 @@ struct SettingsView: View {
         }
     }
 
-    /// Start needs either a freshly pasted profile or a stored one.
-    private var hasUsableProfile: Bool {
-        let fresh = !tunnelProfileText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let stored = (Keychain.password(account: "tunnel.wireguard") ?? "").isEmpty == false
-        return fresh || stored
+    private var hasProfileDraft: Bool {
+        !tunnelProfileText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private func tcpTunnelStart() async {
-        tunnel.saveProfile(tunnelProfileText)
-        await tunnel.startWithElevation()
+    private func chooseWireGuardProfile() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "conf") ?? .plainText]
+        panel.prompt = "Choose Profile"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            tunnelProfileText = try TunnelService.readWireGuardProfile(at: url)
+            tunnelProfileFilename = url.lastPathComponent
+            tunnelProfileStatus = "Profile loaded. Save it or start the tunnel."
+            tunnelProfileFailed = false
+        } catch {
+            tunnelProfileStatus = (error as? TunnelError)?.localizedDescription ?? "Couldn’t read the selected profile."
+            tunnelProfileFailed = true
+        }
+    }
+
+    private func saveTunnelProfile(useStoredIfEmpty: Bool = false) async -> Bool {
+        let draft = useStoredIfEmpty && !hasProfileDraft ? storedTunnelProfile : tunnelProfileText
+        do {
+            try await tunnel.saveProfile(draft)
+            storedTunnelProfile = draft
+            tunnelProfileStatus = "Profile saved in Keychain."
+            tunnelProfileFailed = false
+            return true
+        } catch {
+            tunnelProfileStatus = error.localizedDescription
+            tunnelProfileFailed = true
+            return false
+        }
     }
 
     private static func format(_ bytes: UInt64) -> String {
@@ -523,68 +886,53 @@ struct SettingsView: View {
     }
 
     @State private var integrityResult: IntegrityChecker.Result?
-    @State private var integrityCheckRan = false
-    @State private var updatePromptVisible = false
+    @State private var checkingIntegrity = false
 
-    /// Sparkle-backed update configuration. Nothing here talks to network
-    /// until a feed URL exists and EdDSA verification is enabled by the
-    /// embedded key — updates stay passive otherwise.
-    private var updatesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                TextField("Appcast feed URL (appcast.xml)", text: $app.updateFeedURL)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { UpdateService.shared.start() }
-                Button("Check signed updates") {
-                    UpdateService.shared.check()
-                    updatePromptVisible = true
+    private func checkIntegrity() {
+        guard !checkingIntegrity else { return }
+        checkingIntegrity = true
+        integrityResult = nil
+        Task {
+            let contents = Bundle.main.resourceURL?.deletingLastPathComponent()
+            integrityResult = await Task.detached(priority: .userInitiated) {
+                guard let contents else {
+                    return IntegrityChecker.Result.unavailable(reason: "No bundle resources")
                 }
-                .disabled(app.updateFeedURL.isEmpty)
-                Button("Recheck integrity") {
-                    integrityResult = IntegrityChecker.verifyRunningBundle()
-                    integrityCheckRan = true
-                }
-                .help("Re-hash the running bundle against its release manifest")
-            }
-
-            Toggle("Check for signed updates automatically", isOn: $app.updateAuto)
-
-            Text("""
-                Sparkle verifies update packages against the release key. \
-                Signed checks pause while Drift’s HTTP tunnel is enabled. \
-                Clear the feed URL to disable signed checks.
-                """)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if integrityCheckRan, let integrityResult {
-                HStack(spacing: 6) {
-                    switch integrityResult {
-                    case .verified:
-                        Label("Bundle verified", systemImage: "checkmark.seal.fill")
-                            .foregroundStyle(.green)
-                    case .manifestMissing:
-                        Label("Unverified (dev build — no release manifest)", systemImage: "file.badge.questionmark")
-                            .foregroundStyle(.secondary)
-                    case .signatureMissing:
-                        Label("Manifest found, detached signature missing", systemImage: "questionmark.key.fill")
-                            .foregroundStyle(.orange)
-                    case .tampered(let detail):
-                        Label("Verification failed: \(detail)", systemImage: "exclamationmark.shield.fill")
-                            .foregroundStyle(.red)
-                    case .unavailable:
-                        Label("Verification unavailable", systemImage: "exclamationmark.shield.fill")
-                            .foregroundStyle(.orange)
-                    }
-                }
-                .font(.caption)
-            }
+                return IntegrityChecker.verify(contentsRoot: contents)
+            }.value
+            checkingIntegrity = false
         }
-        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var integrityStatusRow: some View {
+        if let integrityResult {
+            Group {
+                switch integrityResult {
+                case .verified:
+                    Label("Bundle verified", systemImage: "checkmark.seal")
+                        .foregroundStyle(.green)
+                case .manifestMissing:
+                    Label("No release manifest available", systemImage: "file.badge.questionmark")
+                        .foregroundStyle(.secondary)
+                case .signatureMissing:
+                    Label("Manifest signature missing", systemImage: "exclamationmark.shield")
+                        .foregroundStyle(.orange)
+                case .tampered(let detail):
+                    Label("Bundle verification failed. \(detail)", systemImage: "exclamationmark.shield")
+                        .foregroundStyle(.red)
+                case .unavailable(let reason):
+                    Label("Verification unavailable. \(reason)", systemImage: "exclamationmark.shield")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .font(.caption)
+            .textSelection(.enabled)
+        }
     }
 
     private var aboutSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
                 Group {
                     if let icon = Self.appIcon {
@@ -628,6 +976,7 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 10) {
+                aboutButton("Buy Me a Coffee", systemImage: "cup.and.saucer", url: Self.buyMeACoffeeURL)
                 aboutButton("Star on GitHub", systemImage: "star", url: Self.repositoryURL)
                 aboutButton("Report an Issue", systemImage: "ladybug", url: Self.issuesURL)
             }
@@ -635,28 +984,67 @@ struct SettingsView: View {
             Text("Proudly made in Mumbai by **Harsh Sanket** · © 2026")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
 
-            Text("Built on libtorrent and inspired by qBittorrent. Thanks to their contributors.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-
-            Text("Tunnel core: Partout (GPL-3.0). Update plumbing: Sparkle (MIT).")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-
-            Text("Drift is GPL-3.0 licensed; see the README.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-
-            HStack(spacing: 8) {
-                if updates.checking {
-                    ProgressView()
-                        .controlSize(.small)
+    private var engineAndLicensesSection: some View {
+        let info = model.engineVersionInfo()
+        let libtorrentDisplay = info.libtorrent == "unknown" ? "2.1.3.0" : info.libtorrent
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("BitTorrent Engine")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(info.engine) \(info.version) · libtorrent \(libtorrentDisplay)")
+                    .font(.callout.weight(.medium).monospacedDigit())
+            }
+            HStack {
+                Text("Tunnel Core")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Partout 0.170.0 (WireGuard & OpenVPN)")
+                    .font(.callout.weight(.medium))
+            }
+            HStack {
+                Text("Software Updater")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Sparkle 2.10.1")
+                    .font(.callout.weight(.medium))
+            }
+            Divider().opacity(0.4)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Open-Source License")
+                        .font(.callout.weight(.medium))
+                    Text("Drift is licensed under GNU GPL v3.0 · libtorrent under BSD 3-Clause")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                Button("Check for Updates") {
+                Spacer()
+                Button("View Licenses…") {
+                    showingLicenses = true
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("about.view-licenses")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var updatesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button(updates.checking ? "Checking for Updates…" : "Check for Updates") {
                     Task { await updates.check() }
                 }
                 .disabled(updates.checking)
+
+                Button(checkingIntegrity ? "Checking Integrity…" : "Check Integrity", action: checkIntegrity)
+                    .disabled(checkingIntegrity)
+                    .help("Verify the running app against its signed release manifest")
+
                 Spacer()
             }
 
@@ -664,6 +1052,7 @@ struct SettingsView: View {
                 .font(.caption)
 
             updateStatusRow
+            integrityStatusRow
         }
         .padding(.vertical, 4)
     }
@@ -715,9 +1104,26 @@ struct SettingsView: View {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "Choose BT_backup"
+        panel.prompt = "Choose backup folder"
         if panel.runModal() == .OK, let url = panel.url {
             qbBackupPath = url.path
+            qbImportStatus = nil
+        }
+    }
+
+    private func autoDetectQBFolder() {
+        qbDetecting = true
+        let previousPath = qbBackupPath
+        Task {
+            let found = await Task.detached(priority: .userInitiated) { QBitBackup.locate() }.value
+            qbDetecting = false
+            guard qbBackupPath == previousPath else { return }
+            if let found {
+                qbBackupPath = found.path
+                qbImportStatus = "Backup folder found."
+            } else {
+                qbImportStatus = "No qBittorrent backup found. Use Choose to select the folder."
+            }
         }
     }
 
@@ -739,7 +1145,8 @@ struct SettingsView: View {
         qbImporting = true
         defer { qbImporting = false }
         let result = await EmbeddedEngine.shared.importQbittorrent(
-            backupPath: qbBackupPath,
+            backupPath: NSString(string: qbBackupPath.trimmingCharacters(in: .whitespacesAndNewlines))
+                .expandingTildeInPath,
             savePath: qbImportSavePath.isEmpty ? nil : qbImportSavePath,
             start: qbImportStart
         )

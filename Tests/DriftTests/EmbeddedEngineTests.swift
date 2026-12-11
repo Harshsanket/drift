@@ -41,6 +41,11 @@ final class EmbeddedEngineTests: XCTestCase {
         XCTAssertTrue(embedded.isConnected)
         XCTAssertEqual(embedded.loadTorrents().count, 0)
 
+        let limits = SpeedSettings.Limits(downloadKiB: 1024, uploadKiB: 128)
+        try await embedded.setGlobalLimits(limits)
+        let appliedLimits = try await embedded.globalLimits()
+        XCTAssertEqual(appliedLimits, limits)
+
         let connection = try XCTUnwrap(embedded.currentConnection())
         do {
             _ = try await connection.request(EngineMessage(raw: ["op": "add", "magnet": "invalid"]))
@@ -202,11 +207,12 @@ final class EmbeddedEngineTests: XCTestCase {
         engine = embedded
         _ = try await embedded.start()
         let restored = try await waitUntil(timeout: 10) {
+            // Torrent events may arrive before the initial list populates the organizer cache.
             guard let summary = embedded.loadTorrents().first(where: { $0.id == hash }) else { return false }
             return summary.category == "Persisted" && summary.tags.contains("keep-me")
+                && embedded.categories().contains { $0.name == "Persisted" }
         }
         XCTAssertTrue(restored, "engine-owned category/tags did not survive restart")
-        XCTAssertTrue(embedded.categories().contains { $0.name == "Persisted" })
         let bans = await embedded.bannedIPs()
         XCTAssertTrue(bans.contains("198.51.100.7"), "ban list did not survive restart")
 
@@ -468,14 +474,17 @@ final class EmbeddedEngineTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("drift-embedded-import-\(UUID().uuidString)", isDirectory: true)
         let downloadDir = dir.appendingPathComponent("downloads", isDirectory: true)
-        let backup = dir.appendingPathComponent("BT_backup", isDirectory: true)
+        let backup = dir.appending(path: "qBittorrent/BT_backup", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
         stateDir = dir
 
+        XCTAssertNil(QBitBackup.locate(in: [dir]))
         let plainHash = try writeImportTorrent(named: "plain.bin", in: backup, withResume: false)
         let resumeHash = try writeImportTorrent(named: "resume.bin", in: backup, withResume: true)
         let expected = Set([plainHash, resumeHash])
+        let detectedBackup = try XCTUnwrap(QBitBackup.locate(in: [dir]))
+        XCTAssertEqual(detectedBackup.path, backup.path)
 
         let socket = "/tmp/drift-embedded-\(UUID().uuidString.prefix(8)).sock"
         let embedded = EmbeddedEngine(stateDir: dir, socketPath: socket, binaryURL: binary)
@@ -483,7 +492,7 @@ final class EmbeddedEngineTests: XCTestCase {
         _ = try await embedded.start()
 
         let result = await embedded.importQbittorrent(
-            backupPath: backup.path,
+            backupPath: detectedBackup.path,
             savePath: downloadDir.path,
             start: false
         )

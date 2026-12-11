@@ -22,8 +22,7 @@ final class ExternalSearchTests: XCTestCase {
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/api/v2.0/indexers/all/results")
             let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
-            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Api-Key"), "SENTINEL")
-            XCTAssertFalse(items.contains { $0.name == "apikey" })
+            XCTAssertTrue(items.contains { $0.name == "apikey" && $0.value == "SENTINEL" })
             XCTAssertTrue(items.contains { $0.name == "Query" && $0.value == "ubuntu" })
             let body = """
             {"Results":[
@@ -82,6 +81,87 @@ final class ExternalSearchTests: XCTestCase {
         XCTAssertEqual(results.first?.seeders, 9)
         XCTAssertEqual(results.first?.engineName, "ExampleIndexer · Linux")
         XCTAssertTrue(results.first?.fileURL.contains("apikey=SENTINEL") == true)
+    }
+
+    func testProwlarrInventoryIncludesDisabledIndexersAndIgnoresProviderSettings() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/api/v1/indexer")
+            XCTAssertNil(request.url?.query)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Api-Key"), "fixture")
+            let body = """
+            [{"id":22,"name":"Offline tracker","enable":false,"fields":[{"name":"apiKey","value":"private"}]},
+             {"id":3,"name":"Active tracker","enable":true}]
+            """
+            return (200, Data(body.utf8))
+        }
+        let indexers = try await ExternalSearchClient(session: session).installedIndexers(
+            configuration: ExternalSearchConfiguration(baseURL: "http://localhost:9696", apiKey: "fixture"))
+        XCTAssertEqual(indexers, [
+            InstalledIndexer(id: 3, name: "Active tracker", enable: true),
+            InstalledIndexer(id: 22, name: "Offline tracker", enable: false),
+        ])
+    }
+
+    func testJackettInventoryRequestsConfiguredIndexersWithoutSearching() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/api/v2.0/indexers/all/results/torznab/api")
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            XCTAssertEqual(query?.first(where: { $0.name == "configured" })?.value, "true")
+            XCTAssertEqual(query?.first(where: { $0.name == "t" })?.value, "indexers")
+            XCTAssertEqual(query?.first(where: { $0.name == "apikey" })?.value, "fixture")
+            let body = """
+            <indexers><indexer id="one" configured="true"><title>Tracker &amp; Feed</title></indexer></indexers>
+            """
+            return (200, Data(body.utf8))
+        }
+        let indexers = try await ExternalSearchClient(session: session).installedIndexers(
+            configuration: ExternalSearchConfiguration(baseURL: "http://localhost:9117", apiKey: "fixture"))
+        XCTAssertEqual(indexers.map(\.name), ["Tracker & Feed"])
+    }
+
+    func testSameMagnetFromMultipleJackettIndexersHasDistinctRows() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/api/v2.0/indexers/all/results")
+            let body = """
+            {"Results":[
+              {"Title":"Image","MagnetUri":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567","Tracker":"First"},
+              {"Title":"Image","MagnetUri":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567","Tracker":"Second"}
+            ]}
+            """
+            return (200, Data(body.utf8))
+        }
+        let results = try await ExternalSearchClient(session: session).search(
+            configuration: ExternalSearchConfiguration(baseURL: "http://localhost:9117", apiKey: "fixture"),
+            query: "image",
+            category: "all"
+        )
+        XCTAssertEqual(Set(results.map(\.engineName)), ["First", "Second"])
+        XCTAssertEqual(Set(results.map(\.id)).count, 2)
+    }
+
+    @MainActor
+    func testCredentialFailureKeepsSavedConnectionAndSuccessfulSaveSurvivesReload() throws {
+        let suiteName = "DriftTests.search.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let existingURL = "http://localhost:9117"
+        defaults.set(existingURL, forKey: "externalSearch.baseURL")
+
+        var storedKey = "original"
+        var canWrite = false
+        let settings = ExternalSearchSettings(defaults: defaults, apiKey: storedKey) { key in
+            guard canWrite else { return false }
+            storedKey = key
+            return true
+        }
+        XCTAssertThrowsError(try settings.save(baseURL: "http://localhost:9696", apiKey: "updated"))
+        XCTAssertEqual(settings.configuration, ExternalSearchConfiguration(baseURL: existingURL, apiKey: "original"))
+        XCTAssertEqual(defaults.string(forKey: "externalSearch.baseURL"), existingURL)
+
+        canWrite = true
+        try settings.save(baseURL: " http://localhost:9696/ ", apiKey: "updated")
+        let restored = ExternalSearchSettings(defaults: defaults, apiKey: storedKey) { _ in false }
+        XCTAssertEqual(restored.configuration, ExternalSearchConfiguration(baseURL: "http://localhost:9696", apiKey: "updated"))
     }
 
     func testHTTPErrorSurfaces() async throws {

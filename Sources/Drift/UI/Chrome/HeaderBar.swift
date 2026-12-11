@@ -72,23 +72,6 @@ struct CapsuleIconButton: View {
     }
 }
 
-// MARK: - Titlebar leading: traffic lights
-
-/// Occupies the leading edge of the titlebar strip, directly after the native
-/// traffic lights. The sidebar is permanent, so there is no toggle here, and
-/// the app title lives above the torrent table's first columns instead.
-struct HeaderLeadingControls: View {
-    var body: some View {
-        HStack(spacing: 0) {
-            // Reserve the traffic-light cluster without swallowing its clicks.
-            Color.clear
-                .frame(width: DesignSystem.Metrics.trafficLightInset)
-                .allowsHitTesting(false)
-        }
-        .frame(height: DesignSystem.Metrics.headerHeight)
-    }
-}
-
 // MARK: - Titlebar trailing: separated action controls
 
 /// The ChatGPT-style action cluster: each control owns its own translucent
@@ -109,15 +92,14 @@ struct HeaderTrailingControls: View {
                 title: "Add Torrent",
                 help: model.isConnected
                     ? "Add torrent"
-                    : "Start the engine first",
+                    : "Available when Drift finishes starting",
                 action: { model.showAddSheet = true }
             )
-            .keyboardShortcut("o", modifiers: .command)
             .disabled(!model.isConnected)
 
             TransportControls(model: model)
 
-            PrivacyChip(widthBudget: fit.privacyBudget)
+            PrivacyShield(model: model)
 
             FilterField(
                 text: $model.searchText,
@@ -150,30 +132,24 @@ struct HeaderTrailingControls: View {
 struct HeaderFit {
     let filterWidth: CGFloat
     let showsInfoButton: Bool
-    let privacyBudget: CGFloat
 
     init(width: CGFloat) {
         switch width {
         case ..<440:
             filterWidth = 80
             showsInfoButton = false
-            privacyBudget = 96
         case ..<520:
             filterWidth = 100
             showsInfoButton = false
-            privacyBudget = 112
         case ..<680:
             filterWidth = 130
             showsInfoButton = true
-            privacyBudget = 132
         case ..<840:
             filterWidth = 160
             showsInfoButton = true
-            privacyBudget = 152
         default:
             filterWidth = 180
             showsInfoButton = true
-            privacyBudget = 172
         }
     }
 }
@@ -264,48 +240,198 @@ private struct TransportSegment: View {
     }
 }
 
-// MARK: - Privacy chip
+// MARK: - Privacy shield
 
-/// Tunnel privacy surface: a small shield capsule showing the current leak
-/// state. Clicking it runs a fresh privacy check. The chip only appears once
-/// privacy has a story to tell (tunnel up / down / detection trouble), and
-/// stays out of the way at very narrow widths.
-struct PrivacyChip: View {
-    let widthBudget: CGFloat
-    @State private var isRunning = false
+/// Shows the current tunnel privacy state, lets the user start/stop the tunnel,
+/// and runs a live leak check when connected.
+private struct PrivacyShield: View {
+    let model: ListViewModel
+    @Bindable private var tunnel = TunnelService.shared
+    @Environment(\.openWindow) private var openWindow
+    @State private var isChecking = false
+    @State private var showsStatus = false
+    @State private var hasProfile = true
+    @State private var actionError: String?
 
     var body: some View {
-        let narrow = widthBudget < 110
-        HStack(spacing: 5) {
-            Image(systemName: IPLeakProbe.shared.state.systemImage)
-                .font(.system(size: 11, weight: .semibold))
-            if !narrow {
-                Text(IPLeakProbe.shared.state.shortLabel)
-                    .font(.system(size: 11, weight: .medium))
-            }
-            if isRunning {
+        let state = IPLeakProbe.shared.state
+        let busy = isChecking || tunnel.isStarting || tunnel.phase == .starting
+        Button {
+            showsStatus.toggle()
+        } label: {
+            ZStack {
+                Image(systemName: shieldIcon(for: state))
+                    .foregroundStyle(shieldColor(for: state))
+                    .opacity(busy ? 0.35 : 1)
                 ProgressView()
                     .controlSize(.mini)
+                    .opacity(busy ? 1 : 0)
             }
         }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, narrow ? 9 : 10)
-        .frame(height: DesignSystem.Metrics.controlHeight)
-        .capsuleSurface()
-        .contentShape(Capsule(style: .continuous))
-        .onTapGesture { runCheck() }
-        .help(IPLeakProbe.shared.state.detail)
-        .accessibilityLabel("Privacy check: \(IPLeakProbe.shared.state.shortLabel)")
+        .buttonStyle(CapsuleIconButtonStyle())
+        .help("\(tunnel.phase.label) — \(state.detail)")
+        .accessibilityLabel("Tunnel status")
+        .accessibilityValue(busy ? "Working" : state.shortLabel)
+        .accessibilityIdentifier("header.tunnel-privacy")
+        .popover(isPresented: $showsStatus) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: shieldIcon(for: state))
+                        .foregroundStyle(shieldColor(for: state))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isChecking ? "Checking tunnel…" : tunnel.phase.label)
+                            .font(.headline)
+                        Text(state.shortLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text(state.detail)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if tunnel.phase == .up {
+                    HStack(spacing: 6) {
+                        Text(tunnel.deviceName ?? "utun")
+                        Text("·")
+                        Text("↓\(Self.formatBytes(tunnel.receivedBytes)) ↑\(Self.formatBytes(tunnel.sentBytes))")
+                    }
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                Toggle("Route Drift traffic through tunnel", isOn: $tunnel.enabled)
+                    .font(.callout)
+
+                if let actionError {
+                    Label(actionError, systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                if !hasProfile && tunnel.phase != .up {
+                    Text("No WireGuard profile saved yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    if tunnel.phase == .up {
+                        Button("Stop Tunnel") {
+                            actionError = nil
+                            tunnel.stopTunnel()
+                        }
+                        .buttonStyle(.bordered)
+                        Spacer()
+                        Button("Check Again", action: runCheck)
+                            .disabled(isChecking)
+                    } else if tunnel.isStarting || tunnel.phase == .starting {
+                        ProgressView("Starting…")
+                            .controlSize(.small)
+                        Spacer()
+                        Button("Stop") {
+                            tunnel.stopTunnel()
+                        }
+                    } else if !hasProfile {
+                        Button("Open Tunnel Settings…") {
+                            showsStatus = false
+                            model.tunnelSettingsRequest += 1
+                            openWindow(id: "settings")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Start Tunnel…") {
+                            startTunnel()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Spacer()
+                        Button("Settings…") {
+                            showsStatus = false
+                            model.tunnelSettingsRequest += 1
+                            openWindow(id: "settings")
+                        }
+                    }
+                }
+            }
+            .padding()
+            .frame(width: 295, alignment: .leading)
+            .task(id: showsStatus) {
+                guard showsStatus else { return }
+                actionError = nil
+                hasProfile = await tunnel.hasStoredProfile()
+                if tunnel.phase == .up {
+                    runCheck()
+                }
+            }
+        }
+    }
+
+    private func shieldIcon(for state: IPLeakProbe.PrivacyState) -> String {
+        switch tunnel.phase {
+        case .up:
+            switch state {
+            case .unusualRoute, .refusingAllTraffic: return "exclamationmark.shield.fill"
+            default: return "shield.fill"
+            }
+        case .down:
+            return "exclamationmark.shield.fill"
+        case .disabled, .needsElevation, .starting:
+            return tunnel.enabled ? "shield" : "shield.slash"
+        }
+    }
+
+    private func shieldColor(for state: IPLeakProbe.PrivacyState) -> Color {
+        switch tunnel.phase {
+        case .up:
+            switch state {
+            case .verifiedProtected: return .green
+            case .unusualRoute, .refusingAllTraffic: return .orange
+            default: return .blue
+            }
+        case .down:
+            return .orange
+        case .starting:
+            return .blue
+        case .needsElevation:
+            return .blue
+        case .disabled:
+            return .gray
+        }
+    }
+
+    private func startTunnel() {
+        actionError = nil
+        Task {
+            let outcome = await tunnel.startFromSavedProfile()
+            switch outcome {
+            case .started:
+                hasProfile = true
+                if tunnel.phase == .up { runCheck() }
+            case .missingProfile:
+                hasProfile = false
+                actionError = "Add a WireGuard profile in Settings first."
+            case .failed(let reason):
+                actionError = reason
+            }
+        }
     }
 
     private func runCheck() {
-        guard !isRunning else { return }
-        isRunning = true
-        let phase = TunnelService.shared.phase
+        guard !isChecking else { return }
+        isChecking = true
+        let phase = tunnel.phase
         Task { @MainActor in
             await IPLeakProbe.shared.runLiveCheck(phase: phase)
-            isRunning = false
+            isChecking = false
         }
+    }
+
+    private static func formatBytes(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
 }
 

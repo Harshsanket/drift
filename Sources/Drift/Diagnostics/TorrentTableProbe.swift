@@ -6,16 +6,21 @@ import QuartzCore
 /// Installs `TorrentTableProbe` behind the SwiftUI table.
 struct TorrentTableProbeView: NSViewRepresentable {
     let model: ListViewModel
+    let dockClearance: CGFloat
 
     func makeNSView(context: Context) -> TorrentTableProbe {
         let probe = TorrentTableProbe()
         probe.model = model
+        probe.dockClearance = dockClearance
+        probe.isDarkAppearance = context.environment.colorScheme == .dark
         probe.log("makeNSView")
         return probe
     }
 
     func updateNSView(_ nsView: TorrentTableProbe, context: Context) {
         nsView.model = model
+        nsView.dockClearance = dockClearance
+        nsView.isDarkAppearance = context.environment.colorScheme == .dark
         nsView.configureTable()
     }
 }
@@ -26,9 +31,10 @@ final class TorrentTableProbe: NSView {
     /// Re-runs the table configuration immediately (footer height changes).
     static func configureNow() { active?.configureTable() }
     weak var model: ListViewModel?
+    var isDarkAppearance = false
+    var dockClearance: CGFloat = 0
     var monitor: Any?
     weak var observedTable: NSTableView?
-    var lastLoggedBottomInset = ""
     var loggedScrollerConfig = false
     var startedTestScroll = false
     var testScrollTimer: Timer?
@@ -39,6 +45,7 @@ final class TorrentTableProbe: NSView {
     var loggedRowHeightFix = false
     var startedClickTest = false
     weak var zebraView: TableZebraView?
+    weak var viewportBackdrop: TableViewportBackdrop?
     var rowHeightObservation: NSKeyValueObservation?
     var autoHeightsObservation: NSKeyValueObservation?
     var styleObservation: NSKeyValueObservation?
@@ -71,8 +78,12 @@ final class TorrentTableProbe: NSView {
         }
         Self.active = self
         if monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseUp]) { [weak self] event in
-                self?.handle(event) ?? event
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseUp, .keyDown]) { [weak self] event in
+                guard let self else { return event }
+                if event.type == .keyDown {
+                    return self.handleTableShortcut(event) ? nil : event
+                }
+                return self.handle(event) ?? event
             }
         }
         observeOcclusion(of: window)

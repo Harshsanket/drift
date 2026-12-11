@@ -198,7 +198,11 @@ final class RelayServer: @unchecked Sendable {
         guard fd >= 0 else { return -1 }
         if let device {
             var index = device.interfaceIndex
-            setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size))
+            guard index != 0,
+                  setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+                close(fd)
+                return -1
+            }
         }
         return fd
     }

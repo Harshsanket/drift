@@ -22,19 +22,16 @@ enum DesignSystem {
         /// Breathing room above and below the header controls, so the capsules
         /// never sit flush against the window's top edge.
         static let headerPadding: CGFloat = 10
-        /// The compact titlebar strip the header row lives in: the controls plus
-        /// their padding, so the traffic lights, the sidebar toggle and the
-        /// title read as one row.
+        /// The compact titlebar strip, including its controls and padding.
         static let headerHeight: CGFloat = controlHeight + 2 * headerPadding
         /// What the system reserves for the hidden titlebar. The header draws
         /// over this band; only the remainder is pushed down onto the content.
         static let titlebarBand: CGFloat = 32
-        /// Clears the standard traffic-light cluster (x 9…69) plus breathing room.
-        static let trafficLightInset: CGFloat = 86
+        static let trafficLightLeading: CGFloat = 20
+        static let trafficLightGap: CGFloat = 8
+        static let trafficLightCenterFromTop: CGFloat = headerHeight / 2
         static let statusBarHeight: CGFloat = 32
-        /// Natural height of the details panel above the status bar. The panel
-        /// is revealed by scaling this height with the model's animation
-        /// progress, so the table viewport and its stripes retreat per frame.
+        /// Natural height of the details panel above the status bar.
         static let detailsPanelHeight: CGFloat = 265
         /// Torrent table geometry: SwiftUI's table cell hosting adds 8pt of
         /// style padding to cell content, so 4 + 18 + 4 (+ 8) = 34pt rows.
@@ -44,20 +41,21 @@ enum DesignSystem {
         static let tableCellHPad: CGFloat = 10
         static let iconSize: CGFloat = 14
         static let searchIconSize: CGFloat = 11
-        static let titleSize: CGFloat = 15
         /// Gap between neighbouring standalone controls.
         static let controlGap: CGFloat = 10
-        static let titleLeading: CGFloat = 12
         static let headerTrailing: CGFloat = 16
         static let hairline: CGFloat = 0.5
-        /// Sidebar width assumed when working out how much header room is left.
-        static let sidebarReserve: CGFloat = 220
+        static let sidebarWidth: CGFloat = 210
+        /// Sidebar width plus the minimum space before the header controls.
+        static let sidebarReserve = sidebarWidth + controlGap
         /// Floating status bar: margins measured from the main content edges.
         static let statusBarSideMargin: CGFloat = 14
         static let statusBarBottomMargin: CGFloat = 16
+        static let dockGap: CGFloat = 10
     }
 
     enum Palette {
+        static let windowSurface = Color(nsColor: .windowBackgroundColor)
         static let accent = Color.blue
         static let downloading = Color.blue
         static let seeding = Color.green

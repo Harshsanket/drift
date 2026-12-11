@@ -1,6 +1,6 @@
 # drift-engine
 
-Out-of-process torrent engine for Drift (Stage B). C++17 + libtorrent 2.1.2,
+Out-of-process torrent engine for Drift (Stage B). C++17 + libtorrent 2.1.3,
 ARM64-only, talks versioned JSON-lines over a Unix domain socket. See
 `docs-internal/EMBEDDED-ENGINE.md` (§4–§6) for the architecture and protocol.
 
@@ -24,7 +24,7 @@ is linked into the shipped binary beyond macOS system libraries.
 
 ```
 src/                 engine sources (E1+)
-third_party/libtorrent/  pinned submodule, tag v2.1.2
+third_party/libtorrent/  pinned submodule, tag v2.1.3
 licenses/            attribution shipped with the DMG
 check-upstreams.sh   compare pinned libtorrent with upstream latest
 ```

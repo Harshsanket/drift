@@ -11,10 +11,17 @@ enum ExternalSearchError: LocalizedError {
         switch self {
         case .invalidConfiguration: "Jackett/Prowlarr is not configured."
         case .invalidURL: "The external search URL is invalid."
+        case .badStatus(401), .badStatus(403): "The search provider refused the request. Check the API key in Search Settings."
         case .badStatus(let code): "External search returned HTTP \(code)."
         case .invalidResponse: "External search returned an unexpected response."
         }
     }
+}
+
+struct InstalledIndexer: Decodable, Identifiable, Equatable, Sendable {
+    let id: Int
+    let name: String
+    let enable: Bool
 }
 
 /// Native Jackett/Prowlarr search (EMBEDDED-ENGINE.md §7). No GPL Python
@@ -41,16 +48,59 @@ final class ExternalSearchClient {
         return components.url?.absoluteString ?? url
     }
 
+    static func installedIndexers(configuration: ExternalSearchConfiguration) async throws -> [InstalledIndexer] {
+        let session = try TunnelProxy.makeSession()
+        defer { session.finishTasksAndInvalidate() }
+        return try await ExternalSearchClient(session: session).installedIndexers(configuration: configuration)
+    }
+
+    func installedIndexers(configuration: ExternalSearchConfiguration) async throws -> [InstalledIndexer] {
+        guard !configuration.apiKey.isEmpty else { throw ExternalSearchError.invalidConfiguration }
+        guard let base = configuration.validatedBaseURL else { throw ExternalSearchError.invalidURL }
+        let prefersProwlarr = configuration.providerHint == "Prowlarr"
+        let indexers: [InstalledIndexer]
+        do {
+            indexers = try await loadIndexers(base: base, apiKey: configuration.apiKey, prowlarr: prefersProwlarr)
+        } catch ExternalSearchError.badStatus(404) {
+            indexers = try await loadIndexers(base: base, apiKey: configuration.apiKey, prowlarr: !prefersProwlarr)
+        }
+        return indexers.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func loadIndexers(base: URL, apiKey: String, prowlarr: Bool) async throws -> [InstalledIndexer] {
+        if prowlarr {
+            let data = try await fetch(base.appendingPathComponent("api/v1/indexer"), apiKey: apiKey)
+            return try JSONDecoder().decode([InstalledIndexer].self, from: data)
+        }
+
+        var components = URLComponents(url: base.appendingPathComponent("api/v2.0/indexers/all/results/torznab/api"),
+                                       resolvingAgainstBaseURL: false)
+        // Jackett's Torznab endpoint requires the key in the query.
+        components?.queryItems = [
+            URLQueryItem(name: "apikey", value: apiKey),
+            URLQueryItem(name: "t", value: "indexers"),
+            URLQueryItem(name: "configured", value: "true"),
+        ]
+        guard let url = components?.url else { throw ExternalSearchError.invalidURL }
+        let document = try XMLDocument(data: await fetch(url), options: [.nodeLoadExternalEntitiesNever])
+        guard let root = document.rootElement(), root.name == "indexers" else {
+            throw ExternalSearchError.invalidResponse
+        }
+        return root.elements(forName: "indexer").enumerated().map { offset, element in
+            let name = element.elements(forName: "title").first?.stringValue
+                ?? element.attribute(forName: "id")?.stringValue
+                ?? "Unknown indexer"
+            return InstalledIndexer(id: offset, name: name, enable: true)
+        }
+    }
+
     func search(
         configuration: ExternalSearchConfiguration,
         query: String,
         category: String
     ) async throws -> [SearchResult] {
-        guard configuration.isConfigured else { throw ExternalSearchError.invalidConfiguration }
-        guard let base = URL(string: configuration.normalizedBaseURL),
-              let scheme = base.scheme?.lowercased(),
-              scheme == "http" || scheme == "https"
-        else { throw ExternalSearchError.invalidURL }
+        guard !configuration.apiKey.isEmpty else { throw ExternalSearchError.invalidConfiguration }
+        guard let base = configuration.validatedBaseURL else { throw ExternalSearchError.invalidURL }
 
         let preferred = configuration.providerHint
         do {
@@ -89,13 +139,13 @@ final class ExternalSearchClient {
         // Jackett's documented "all indexers" route. The shorter route is
         // accepted by some versions and used as a fallback.
         let paths = ["api/v2.0/indexers/all/results", "api/v2.0/all/results"]
-        var lastError: Error = ExternalSearchError.invalidResponse
         for path in paths {
             var components = URLComponents(
                 url: base.appendingPathComponent(path),
                 resolvingAgainstBaseURL: false
             )
             var items = [
+                URLQueryItem(name: "apikey", value: configuration.apiKey),
                 URLQueryItem(name: "Query", value: query),
             ]
             if category != "all", !category.isEmpty {
@@ -104,21 +154,20 @@ final class ExternalSearchClient {
             components?.queryItems = items
             guard let url = components?.url else { throw ExternalSearchError.invalidURL }
             do {
-                let data = try await fetch(url, apiKey: configuration.apiKey)
+                let data = try await fetch(url)
                 return try parseJackett(data, configuration: configuration)
-            } catch {
-                lastError = error
+            } catch ExternalSearchError.badStatus(404) {
+                continue
             }
         }
-        throw lastError
+        throw ExternalSearchError.badStatus(404)
     }
 
-    private func fetch(_ url: URL, apiKey: String) async throws -> Data {
+    private func fetch(_ url: URL, apiKey: String? = nil) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        // Both Jackett and Prowlarr accept the key as a header, keeping it
-        // out of URLs (and therefore out of proxy/access logs).
+        // Prowlarr accepts the key as a header.
         request.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -159,7 +208,7 @@ final class ExternalSearchClient {
                 .first { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
                 ?? configuration.normalizedBaseURL
             return SearchResult(
-                fileName: title.isEmpty ? fileURL : title,
+                fileName: title.isEmpty ? "Untitled result" : title,
                 fileURL: fileURL,
                 fileSize: int64(row["Size"]) ?? int64(row["size"]) ?? 0,
                 seeders: int64(row["Seeders"]) ?? int64(row["seeders"]) ?? 0,
@@ -199,7 +248,7 @@ final class ExternalSearchClient {
                 .compactMap { string($0["name"]) }
                 .first
             return SearchResult(
-                fileName: title.isEmpty ? fileURL : title,
+                fileName: title.isEmpty ? "Untitled result" : title,
                 fileURL: fileURL,
                 fileSize: int64(row["size"]) ?? 0,
                 seeders: int64(row["seeders"]) ?? 0,

@@ -4,10 +4,23 @@ import SwiftUI
 /// Full-pane embedded indexer search (Jackett/Prowlarr).
 struct SearchPaneView: View {
     @Bindable var model: ListViewModel
+    let dockClearance: CGFloat
     @Environment(\.openWindow) private var openWindow
 
-    @State private var pattern = ""
-    @FocusState private var patternFocused: Bool
+
+    @State private var indexers: [InstalledIndexer]?
+    @State private var indexerError: String?
+    @State private var showingIndexers = false
+    @State private var indexerRefresh = 0
+
+    private var indexerRequest: IndexerRequest {
+        IndexerRequest(configuration: ExternalSearchSettings.shared.configuration, refresh: indexerRefresh)
+    }
+
+    private struct IndexerRequest: Equatable {
+        let configuration: ExternalSearchConfiguration
+        let refresh: Int
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -16,15 +29,10 @@ struct SearchPaneView: View {
             searchBar
             Divider()
             content
-            Divider()
-            footer
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear {
-            pattern = model.searchQuery
-            if pattern.isEmpty {
-                patternFocused = true
-            }
+        .padding(.bottom, dockClearance)
+        .task(id: indexerRequest) {
+            await loadIndexers(configuration: indexerRequest.configuration)
         }
     }
 
@@ -47,7 +55,15 @@ struct SearchPaneView: View {
                     .controlSize(.small)
             }
 
+            if ExternalSearchSettings.shared.isConfigured {
+                Button(indexers.map { "\($0.count) indexers" } ?? "Indexers") {
+                    showingIndexers.toggle()
+                }
+                .popover(isPresented: $showingIndexers) { indexerPopover }
+            }
+
             Button("Search Settings…") {
+                model.searchSettingsRequest += 1
                 openWindow(id: "settings")
             }
             .buttonStyle(.bordered)
@@ -58,12 +74,65 @@ struct SearchPaneView: View {
     }
 
     private var headerSubtitle: String {
-        if model.searchRunning { return "Searching Jackett/Prowlarr…" }
+        if model.searchRunning { return "Searching configured indexers…" }
         let configuration = ExternalSearchSettings.shared.configuration
         guard configuration.isConfigured else {
-            return "Configure Jackett or Prowlarr in Settings → Search Provider. qBittorrent plugins are not used in embedded mode."
+            return "Connect Jackett or Prowlarr to search its indexers."
         }
-        return "\(configuration.providerHint) · external indexer search"
+        return "Searches the indexers in your configured provider."
+    }
+
+    private func loadIndexers(configuration: ExternalSearchConfiguration) async {
+        indexers = nil
+        indexerError = nil
+        guard configuration.isConfigured else { return }
+        do {
+            let loaded = try await ExternalSearchClient.installedIndexers(configuration: configuration)
+            guard !Task.isCancelled else { return }
+            indexers = loaded
+        } catch {
+            guard !Task.isCancelled else { return }
+            indexerError = (error as? ExternalSearchError)?.localizedDescription
+                ?? (error as? TunnelProxy.RouteError)?.localizedDescription
+                ?? "Couldn’t load indexers from the search provider."
+        }
+    }
+
+    private var indexerPopover: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            HStack {
+                Text("Installed Indexers").font(.headline)
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") { indexerRefresh += 1 }
+                    .labelStyle(.iconOnly)
+                    .help("Reload indexers from the provider")
+            }
+            if let indexerError {
+                Text(indexerError).foregroundStyle(.secondary)
+            } else if let indexers {
+                if indexers.isEmpty {
+                    Text("No indexers are configured in the provider.").foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+                            ForEach(indexers) { indexer in
+                                HStack {
+                                    Text(indexer.name)
+                                    Spacer()
+                                    Text(indexer.enable ? "Enabled" : "Disabled")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: min(CGFloat(indexers.count) * 25, 280))
+                }
+            } else {
+                ProgressView("Loading installed indexers…").controlSize(.small)
+            }
+        }
+        .padding(DesignSystem.Spacing.lg)
+        .frame(width: 320)
     }
 
     // MARK: - Query bar
@@ -73,9 +142,8 @@ struct SearchPaneView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
 
-            TextField("Search query", text: $pattern)
+            TextField("Search query", text: $model.searchDraft)
                 .textFieldStyle(.roundedBorder)
-                .focused($patternFocused)
                 .onSubmit(submit)
 
             if model.searchRunning {
@@ -86,35 +154,44 @@ struct SearchPaneView: View {
             } else {
                 Button("Search", action: submit)
                     .buttonStyle(.borderedProminent)
-                    .disabled(
-                        pattern.trimmingCharacters(in: .whitespaces).isEmpty
-                            || !model.isConnected
-                    )
+                    .disabled(!canSubmit)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
+    private var canSubmit: Bool {
+        !model.searchDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && model.isConnected && ExternalSearchSettings.shared.isConfigured && !model.searchRunning
+    }
+
     private func submit() {
-        let trimmed = pattern.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
-        model.startSearch(pattern: trimmed)
+        guard canSubmit else { return }
+        model.startSearch(pattern: model.searchDraft)
     }
 
     // MARK: - Results
 
     @ViewBuilder
     private var content: some View {
-        if model.searchRunning || !model.searchResults.isEmpty {
+        if !model.searchResults.isEmpty {
             resultTable
+        } else if model.searchRunning {
+            VStack(spacing: DesignSystem.Spacing.md) {
+                ProgressView()
+                Text("Searching indexers…")
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let notice = model.searchNotice {
             emptyState(icon: "magnifyingglass", text: notice)
+        } else if !ExternalSearchSettings.shared.isConfigured {
+            emptyState(icon: "gearshape", text: "Open Search Settings to connect a provider.")
+        } else if !model.isConnected {
+            emptyState(icon: "bolt.horizontal.circle", text: "Search is available when the torrent engine is connected.")
         } else {
-            emptyState(
-                icon: "globe",
-                text: "Search Jackett or Prowlarr; results land here as they arrive."
-            )
+            emptyState(icon: "magnifyingglass", text: "Enter a query to search your indexers.")
         }
     }
 
@@ -123,7 +200,7 @@ struct SearchPaneView: View {
             TableColumn("Name") { result in
                 Text(result.fileName).lineLimit(1)
             }
-            TableColumn("Engine") { result in
+            TableColumn("Indexer") { result in
                 Text(result.engineName).lineLimit(1)
             }
             TableColumn("Size") { result in
@@ -156,18 +233,16 @@ struct SearchPaneView: View {
 
     @ViewBuilder
     private func searchResultMenu(_ selection: Set<SearchResult>) -> some View {
-        if let result = selection.first {
+        if selection.count == 1, let result = selection.first {
             Button("Download") { model.downloadSearchResult(result) }
             Button("Copy Title") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(result.fileName, forType: .string)
             }
-            Button("Open Page") {
-                if let url = URL(string: result.siteURL),
-                   let scheme = url.scheme?.lowercased(),
-                   scheme == "http" || scheme == "https" {
-                    NSWorkspace.shared.open(url)
-                }
+            if let url = URL(string: result.siteURL),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                Button("Open Page") { NSWorkspace.shared.open(url) }
             }
         }
     }
@@ -185,30 +260,5 @@ struct SearchPaneView: View {
         }
         .padding(.top, 48)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    // MARK: - Footer
-
-    private var footer: some View {
-        HStack(spacing: 10) {
-            Text(
-                "\(model.searchResults.count) result\(model.searchResults.count == 1 ? "" : "s")"
-                    + (model.searchRunning ? " · still running" : "")
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
-
-            Spacer()
-
-            Button("Clear") {
-                model.clearSearchResults()
-            }
-            .buttonStyle(.bordered)
-            .disabled(model.searchResults.isEmpty && !model.searchRunning)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 }

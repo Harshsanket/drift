@@ -41,7 +41,7 @@ final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDe
         return url.absoluteString
     }
 
-    /// Read the same preference and default used by the Settings editor.
+    /// Resolve the release feed or an existing saved override.
     nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
         Self.feedURL()
     }
@@ -56,7 +56,7 @@ final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDe
         var errorDescription: String? {
             switch self {
             case .tunnelEnabled: "Turn off Drift’s HTTP tunnel to check for signed updates."
-            case .invalidFeed: "Enter a valid HTTP or HTTPS appcast feed URL in Settings."
+            case .invalidFeed: "The signed update feed is unavailable."
             }
         }
     }

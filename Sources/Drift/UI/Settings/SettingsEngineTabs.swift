@@ -1,0 +1,899 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Shared Apply Bar for Engine-Backed Settings Tabs
+
+struct EngineSettingsApplyBar: View {
+    var model: ListViewModel
+    @Bindable var store: EngineSettingsStore
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if let error = store.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let status = store.statusMessage {
+                Label(status, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack {
+                Text(store.hasPendingChanges
+                     ? "You have unsaved engine changes."
+                     : "Changes apply to the embedded libtorrent session.")
+                    .font(.caption)
+                    .foregroundStyle(store.hasPendingChanges ? .primary : .secondary)
+                Spacer()
+                Button(store.saving ? "Applying…" : "Apply Engine Settings") {
+                    Task { await model.applyEngineSettings() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(store.saving)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(DesignSystem.Palette.windowSurface)
+        .overlay(alignment: .top) { Divider().opacity(0.45) }
+    }
+}
+
+// MARK: - Downloads Tab
+
+struct DownloadsSettingsTab: View {
+    var model: ListViewModel
+    @Bindable private var app = AppSettings.shared
+    @Bindable private var store = EngineSettingsStore.shared
+    @Bindable private var watched = WatchedFolderMonitor.shared
+
+    @State private var showingAddWatch = false
+
+    var body: some View {
+        Form {
+            Section("Files & Incomplete Transfers") {
+                Toggle("Pre-allocate disk space for all files", isOn: $store.draft.preallocateDisk)
+                Toggle("Append .!drift extension to incomplete files", isOn: $store.draft.appendIncompleteExtension)
+                Toggle("Automatic torrent management (move on category change)", isOn: $store.draft.autoTorrentManagement)
+
+                Toggle("Keep incomplete torrents in a temporary folder", isOn: $store.draft.incompleteTempDirEnabled)
+                if store.draft.incompleteTempDirEnabled {
+                    HStack {
+                        TextField("Incomplete folder", text: $store.draft.incompleteTempDir)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Choose…") {
+                            if let path = chooseDirectory(initial: store.draft.incompleteTempDir) {
+                                store.draft.incompleteTempDir = path
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("Watched Folders (Monitored Directories)") {
+                if watched.rules.isEmpty {
+                    Text("No watched folders configured. Drop .torrent files into a watched folder to add them automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(watched.rules) { rule in
+                        HStack(spacing: 10) {
+                            Toggle("", isOn: Binding(
+                                get: { rule.enabled },
+                                set: { enabled in
+                                    var copy = rule
+                                    copy.enabled = enabled
+                                    watched.updateRule(copy)
+                                }
+                            ))
+                            .labelsHidden()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.folderPath)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(watchRuleSubtitle(rule))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                watched.removeRule(id: rule.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                HStack {
+                    Button("Scan Now") { watched.scanNow() }
+                        .disabled(watched.rules.isEmpty)
+                    Spacer()
+                    Button("Add Watched Folder…") { showingAddWatch = true }
+                }
+            }
+
+            Section("Run External Program on Completion") {
+                Toggle("Run external program when a torrent finishes", isOn: $app.runExternalProgramEnabled)
+                if app.runExternalProgramEnabled {
+                    TextField(
+                        "Command",
+                        text: $app.externalProgramCommand,
+                        prompt: Text("/path/to/script.sh %N %F")
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    Text("Placeholders: %N (name), %F (content path), %R (root path), %L (category), %G (tags), %I (hash), %Z (size bytes).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(isPresented: $showingAddWatch) {
+            AddWatchedFolderSheet(categories: model.categories) { rule in
+                watched.addRule(rule)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            EngineSettingsApplyBar(model: model, store: store)
+        }
+    }
+
+    private func watchRuleSubtitle(_ rule: WatchedFolderRule) -> String {
+        var parts: [String] = []
+        parts.append(rule.savePath.isEmpty ? "Default save path" : rule.savePath)
+        if !rule.category.isEmpty { parts.append("Category: \(rule.category)") }
+        parts.append(rule.startAutomatically ? "Auto-start" : "Paused")
+        if rule.deleteAfterAdd { parts.append("Delete .torrent") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct AddWatchedFolderSheet: View {
+    let categories: [TorrentCategory]
+    let onAdd: (WatchedFolderRule) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var folderPath = ""
+    @State private var savePath = ""
+    @State private var category = ""
+    @State private var tagsText = ""
+    @State private var startAutomatically = true
+    @State private var deleteAfterAdd = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Watched Folder")
+                .font(.headline)
+            Form {
+                HStack {
+                    TextField("Folder to monitor", text: $folderPath)
+                    Button("Choose…") {
+                        if let path = chooseDirectory(initial: folderPath) { folderPath = path }
+                    }
+                }
+                HStack {
+                    TextField("Save path override (optional)", text: $savePath)
+                    Button("Choose…") {
+                        if let path = chooseDirectory(initial: savePath) { savePath = path }
+                    }
+                }
+                Picker("Category", selection: $category) {
+                    Text("None").tag("")
+                    ForEach(categories) { cat in
+                        Text(cat.name).tag(cat.name)
+                    }
+                }
+                TextField("Tags (comma-separated)", text: $tagsText)
+                Toggle("Start torrent automatically", isOn: $startAutomatically)
+                Toggle("Delete .torrent file after adding", isOn: $deleteAfterAdd)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Add Folder") {
+                    let tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    onAdd(WatchedFolderRule(
+                        folderPath: folderPath,
+                        savePath: savePath,
+                        category: category,
+                        tags: tags,
+                        startAutomatically: startAutomatically,
+                        deleteAfterAdd: deleteAfterAdd
+                    ))
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(folderPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+    }
+}
+
+// MARK: - Connection Tab
+
+struct NetworkConnectionTab: View {
+    var model: ListViewModel
+    @Bindable private var store = EngineSettingsStore.shared
+    @Bindable private var tunnel = TunnelService.shared
+    @State private var interfaces: [String] = []
+
+    var body: some View {
+        Form {
+            Section("Listening Port & Protocols") {
+                Picker("Enabled protocols", selection: $store.draft.protocolMode) {
+                    Text("TCP and μTP").tag("both")
+                    Text("TCP only").tag("tcp")
+                    Text("μTP only").tag("utp")
+                }
+
+                Toggle("Use random port on each launch", isOn: $store.draft.randomPort)
+                if !store.draft.randomPort {
+                    HStack {
+                        Text("Listening port")
+                        Spacer()
+                        TextField("Port", value: $store.draft.listenPort, format: .number.grouping(.never))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 100)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+
+                Toggle("Use UPnP / NAT-PMP port forwarding", isOn: Binding(
+                    get: { store.draft.enableUPnP || store.draft.enableNATPMP },
+                    set: { enabled in
+                        store.draft.enableUPnP = enabled
+                        store.draft.enableNATPMP = enabled
+                    }
+                ))
+                .disabled(tunnel.enabled)
+
+                if tunnel.enabled {
+                    Label("UPnP / NAT-PMP is disabled while the WireGuard tunnel is active to prevent IP leaks.", systemImage: "lock.shield")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Network Interface Binding") {
+                Picker("Listen interface", selection: $store.draft.listenInterface) {
+                    Text("Any (0.0.0.0)").tag("")
+                    ForEach(interfaces, id: \.self) { iface in
+                        Text(iface).tag(iface)
+                    }
+                }
+                Picker("Outgoing interface", selection: $store.draft.outgoingInterface) {
+                    Text("Any (OS routing)").tag("")
+                    ForEach(interfaces, id: \.self) { iface in
+                        Text(iface).tag(iface)
+                    }
+                }
+                Text("Bind to a specific interface (e.g. utun* for VPN or en0 for Wi-Fi) to restrict traffic.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Connection Limits") {
+                intField("Global maximum connections", value: $store.draft.connectionsLimit)
+                intField("Maximum connections per torrent", value: $store.draft.maxConnectionsPerTorrent)
+                intField("Global maximum upload slots", value: $store.draft.uploadSlotsLimit)
+                intField("Maximum upload slots per torrent", value: $store.draft.maxUploadsPerTorrent)
+            }
+
+            Section("Proxy Server") {
+                Picker("Proxy type", selection: $store.draft.proxyType) {
+                    Text("None").tag("none")
+                    Text("SOCKS4").tag("socks4")
+                    Text("SOCKS5").tag("socks5")
+                    Text("HTTP").tag("http")
+                }
+                if store.draft.proxyType != "none" {
+                    TextField("Host", text: $store.draft.proxyHost, prompt: Text("127.0.0.1"))
+                    portField("Port", value: $store.draft.proxyPort)
+                    TextField("Username (optional)", text: $store.draft.proxyUsername)
+                    SecureField("Password (optional)", text: $store.draft.proxyPassword)
+                    Toggle("Use proxy for peer connections", isOn: $store.draft.proxyPeerConnections)
+                    Toggle("Use proxy for tracker connections", isOn: $store.draft.proxyTrackerConnections)
+                    Toggle("Use proxy for hostname lookups", isOn: $store.draft.proxyHostnames)
+                }
+            }
+
+            Section("IP Filtering (Blocklists)") {
+                Toggle("Enable IP filter (.dat / .p2p blocklist)", isOn: $store.draft.ipFilterEnabled)
+                if store.draft.ipFilterEnabled {
+                    HStack {
+                        TextField("Blocklist file", text: $store.draft.ipFilterPath)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Choose…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = true
+                            panel.canChooseDirectories = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                store.draft.ipFilterPath = url.path
+                            }
+                        }
+                    }
+                }
+                Toggle("Apply IP filter to trackers", isOn: $store.draft.applyIPFilterToTrackers)
+            }
+        }
+        .formStyle(.grouped)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            EngineSettingsApplyBar(model: model, store: store)
+        }
+        .onAppear { interfaces = NetworkInterfaces.localNames() }
+    }
+}
+
+// MARK: - BitTorrent Tab
+
+struct BitTorrentSettingsTab: View {
+    var model: ListViewModel
+    @Bindable private var store = EngineSettingsStore.shared
+
+    private var trackersBinding: Binding<String> {
+        Binding(
+            get: { store.draft.defaultTrackers.joined(separator: "\n") },
+            set: { text in
+                store.draft.defaultTrackers = text
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section("Privacy & Peer Discovery") {
+                Toggle("Enable DHT (decentralized network)", isOn: $store.draft.enableDHT)
+                Toggle("Enable PeX (Peer Exchange)", isOn: $store.draft.enablePeX)
+                Toggle("Enable Local Peer Discovery (LSD)", isOn: $store.draft.enableLSD)
+
+                Picker("Encryption mode", selection: $store.draft.encryptionMode) {
+                    Text("Prefer encryption").tag("prefer")
+                    Text("Require encryption").tag("require")
+                    Text("Disable encryption").tag("disable")
+                }
+
+                Toggle("Enable Anonymous Mode", isOn: $store.draft.anonymousMode)
+                Text("Anonymous Mode hides Drift's client fingerprint and disables LSD, UPnP, and NAT-PMP.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Torrent Queueing") {
+                intField("Maximum active downloads", value: $store.draft.activeDownloads)
+                intField("Maximum active uploads (seeds)", value: $store.draft.activeSeeds)
+                intField("Maximum active torrents", value: $store.draft.activeLimit)
+                Toggle("Do not count slow torrents in these limits", isOn: $store.draft.dontCountSlowTorrents)
+                if store.draft.dontCountSlowTorrents {
+                    intField("Download rate threshold (B/s)", value: $store.draft.inactiveDownRate)
+                    intField("Upload rate threshold (B/s)", value: $store.draft.inactiveUpRate)
+                    intField("Torrent inactivity timer (seconds)", value: $store.draft.autoManageStartup)
+                }
+            }
+
+            Section("Seeding Limits") {
+                Toggle("Seed until share ratio reaches", isOn: Binding(
+                    get: { store.draft.seedingRatioLimit >= 0 },
+                    set: { store.draft.seedingRatioLimit = $0 ? 2.0 : -1 }
+                ))
+                if store.draft.seedingRatioLimit >= 0 {
+                    HStack {
+                        Text("Target ratio")
+                        Spacer()
+                        TextField("Ratio", value: $store.draft.seedingRatioLimit, format: .number.precision(.fractionLength(2)))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+
+                Toggle("Seed until total seeding time reaches", isOn: Binding(
+                    get: { store.draft.seedingTimeLimit >= 0 },
+                    set: { store.draft.seedingTimeLimit = $0 ? 1440 : -1 }
+                ))
+                if store.draft.seedingTimeLimit >= 0 {
+                    intField("Max seeding time (minutes)", value: $store.draft.seedingTimeLimit)
+                }
+
+                Toggle("Stop seeding when inactive for", isOn: Binding(
+                    get: { store.draft.inactiveSeedingTimeLimit >= 0 },
+                    set: { store.draft.inactiveSeedingTimeLimit = $0 ? 60 : -1 }
+                ))
+                if store.draft.inactiveSeedingTimeLimit >= 0 {
+                    intField("Inactive seeding limit (minutes)", value: $store.draft.inactiveSeedingTimeLimit)
+                }
+
+                Picker("When seeding limit is reached", selection: $store.draft.seedingLimitAction) {
+                    Text("Pause / Stop torrent").tag("stop")
+                    Text("Remove torrent").tag("remove")
+                    Text("Remove torrent and delete files").tag("removeWithFiles")
+                }
+            }
+
+            Section("Automatically Append Trackers") {
+                TextField("", text: trackersBinding, prompt: Text("One tracker URL per line"), axis: .vertical)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .lineLimit(3...6)
+                    .font(.caption.monospaced())
+            }
+        }
+        .formStyle(.grouped)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            EngineSettingsApplyBar(model: model, store: store)
+        }
+    }
+}
+
+// MARK: - Shared Connection Booster Section
+
+struct ConnectionBoosterSectionView: View {
+    @Bindable private var booster = BoosterSettings.shared
+
+    private var boosterEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { booster.enabled },
+            set: { booster.enabled = $0; booster.save() }
+        )
+    }
+
+    var body: some View {
+        Toggle("Enable Connection Booster", isOn: boosterEnabledBinding)
+        Picker("Streams", selection: $booster.mode) {
+            ForEach(BoosterSettings.StreamMode.allCases) { mode in
+                Text(mode.label).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+
+        if booster.mode == .fixed {
+            Stepper(
+                "Fixed streams: \(booster.fixedStreams)",
+                value: $booster.fixedStreams,
+                in: 2...16
+            )
+        }
+        HStack {
+            Text("Slow mode cap (Mbps, 0 = off)")
+                .font(.callout)
+            Spacer()
+            TextField("", value: $booster.slowModeMbps, format: .number)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 90)
+                .multilineTextAlignment(.trailing)
+        }
+        Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
+        Toggle("Auto-boost torrents with web seeds", isOn: $booster.autoBoostWebSeeds)
+        Text("Use Wi-Fi, Ethernet, or a phone tethered by USB. If using cellular, allow cellular-dependent interfaces. Torrents with embedded web seeds boost automatically when enabled.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .onChange(of: booster.mode) { booster.save() }
+            .onChange(of: booster.fixedStreams) { booster.save() }
+            .onChange(of: booster.slowModeMbps) { booster.save() }
+            .onChange(of: booster.allowCellular) { booster.save() }
+            .onChange(of: booster.autoBoostWebSeeds) { booster.save() }
+    }
+}
+
+// MARK: - Speed & Scheduler Tab
+
+struct SpeedSettingsTab: View {
+    var model: ListViewModel
+    @Bindable private var speed = SpeedSettings.shared
+    @Bindable private var store = EngineSettingsStore.shared
+
+    @State private var scheduleDraft = SpeedSettings.ScheduleConfig()
+
+    private static let weekdays: [(id: Int, short: String)] = [
+        (1, "Sun"), (2, "Mon"), (3, "Tue"), (4, "Wed"), (5, "Thu"), (6, "Fri"), (7, "Sat")
+    ]
+
+    var body: some View {
+        Form {
+            Section("Connection Booster") {
+                ConnectionBoosterSectionView()
+            }
+
+            Section("Global Transfer Limits") {
+                Group {
+                    speedRow("Download limit (KiB/s)", value: $speed.downloadLimit)
+                    speedRow("Upload limit (KiB/s)", value: $speed.uploadLimit)
+                    speedRow("Alternative download limit (KiB/s)", value: $speed.alternativeDownloadLimit)
+                    speedRow("Alternative upload limit (KiB/s)", value: $speed.alternativeUploadLimit)
+                    Toggle("Use alternative speed limits", isOn: Binding(
+                        get: { speed.alternativeEnabled },
+                        set: { if $0 != speed.alternativeEnabled { model.toggleAlternativeSpeed() } }
+                    ))
+                    HStack {
+                        Text("Enter 0 for unlimited.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Apply Speed Limits", action: model.saveSpeedLimits)
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+                .disabled(!speed.loaded)
+            }
+
+            Section("Alternative Speed Limits Scheduler") {
+                Toggle("Schedule alternative speed limits", isOn: $scheduleDraft.enabled)
+                if scheduleDraft.enabled {
+                    DatePicker("From", selection: timeBinding(\.startMinutes), displayedComponents: .hourAndMinute)
+                    DatePicker("To", selection: timeBinding(\.endMinutes), displayedComponents: .hourAndMinute)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Active days")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            ForEach(Self.weekdays, id: \.id) { day in
+                                let active = scheduleDraft.weekdays.contains(day.id)
+                                Button(day.short) {
+                                    if active { scheduleDraft.weekdays.remove(day.id) }
+                                    else { scheduleDraft.weekdays.insert(day.id) }
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(active ? DesignSystem.Palette.accent : .secondary)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Save Schedule") {
+                        speed.saveSchedule(scheduleDraft)
+                        if speed.evaluateSchedule() {
+                            model.synchronizeSpeedLimits()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Section("Rate Limiting Behavior") {
+                Toggle("Apply rate limit to transport overhead", isOn: $store.draft.rateLimitIPOverhead)
+                Picker("μTP-TCP mixed mode algorithm", selection: $store.draft.mixedModeAlgorithm) {
+                    Text("Peer proportional (default)").tag("peer_proportional")
+                    Text("Prefer TCP").tag("prefer_tcp")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            EngineSettingsApplyBar(model: model, store: store)
+        }
+        .onAppear { scheduleDraft = speed.schedule }
+    }
+
+    private func speedRow(_ label: String, value: Binding<Int64>) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            TextField("", value: value, format: .number)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 110)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func timeBinding(_ keyPath: WritableKeyPath<SpeedSettings.ScheduleConfig, Int>) -> Binding<Date> {
+        Binding(
+            get: {
+                let mins = scheduleDraft[keyPath: keyPath]
+                var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+                comps.hour = mins / 60
+                comps.minute = mins % 60
+                return Calendar.current.date(from: comps) ?? Date()
+            },
+            set: { date in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+                scheduleDraft[keyPath: keyPath] = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+            }
+        )
+    }
+}
+
+// MARK: - RSS Settings Tab
+
+struct RSSSettingsTab: View {
+    var model: ListViewModel
+    @Bindable private var app = AppSettings.shared
+    @Bindable private var rss = RSSManager.shared
+
+    @State private var newCookieDomain = ""
+    @State private var newCookieHeader = ""
+
+    var body: some View {
+        Form {
+            Section("RSS Reader") {
+                Toggle("Show RSS Feeds in sidebar", isOn: $app.rssEnabled)
+                Toggle("Enable fetching RSS feeds periodically", isOn: $rss.fetchingEnabled)
+                Stepper("Refresh interval: \(rss.refreshIntervalMinutes) min", value: $rss.refreshIntervalMinutes, in: 1...1440)
+                Stepper("Max articles per feed: \(rss.maxArticlesPerFeed)", value: $rss.maxArticlesPerFeed, in: 10...500, step: 10)
+            }
+
+            Section("RSS Torrent Auto-Downloader") {
+                Toggle("Enable automated downloading of RSS torrents", isOn: $rss.autoDownloadingEnabled)
+                HStack {
+                    Text("\(rss.feeds.count) feed(s) · \(rss.rules.count) rule(s)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Open RSS Feeds") {
+                        model.toggleRSSPane(true)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Section("Per-Domain Feed Cookies") {
+                if rss.cookies.isEmpty {
+                    Text("Optional cookies sent when fetching private tracker RSS feeds.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(rss.cookies) { cookie in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(cookie.domain)
+                                    .font(.callout.weight(.medium))
+                                Text(cookie.cookieHeader)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                rss.removeCookie(id: cookie.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("", text: $newCookieDomain, prompt: Text("Domain (e.g. tracker.org)"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                    TextField("", text: $newCookieHeader, prompt: Text("Cookie header (uid=123; pass=abc)"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                    Button("Add") {
+                        rss.addCookie(domain: newCookieDomain, header: newCookieHeader)
+                        newCookieDomain = ""
+                        newCookieHeader = ""
+                    }
+                    .disabled(newCookieDomain.isEmpty || newCookieHeader.isEmpty)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - Advanced Tab
+
+struct AdvancedSettingsTab: View {
+    var model: ListViewModel
+    @Bindable private var store = EngineSettingsStore.shared
+    @State private var searchQuery = ""
+
+    private func matches(_ title: String) -> Bool {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty || title.localizedCaseInsensitiveContains(q)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("", text: $searchQuery, prompt: Text("Filter advanced libtorrent settings…"))
+                        .textFieldStyle(.plain)
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            let showNetwork = matches("allow multiple connections per ip")
+                || matches("validate https tracker certificates")
+                || matches("ssrf mitigation")
+                || matches("always announce to all trackers")
+                || matches("always announce to all tiers")
+                || matches("outgoing port")
+                || matches("peer tos dscp")
+                || matches("peer turnover")
+                || matches("connection speed announces timeout")
+                || matches("dht bootstrap nodes")
+
+            if showNetwork {
+                Section("Network & Trackers") {
+                    if matches("allow multiple connections per ip") {
+                        Toggle("Allow multiple connections from the same IP", isOn: $store.draft.allowMultipleConnectionsPerIP)
+                    }
+                    if matches("validate https tracker certificates") {
+                        Toggle("Validate HTTPS tracker certificates", isOn: $store.draft.validateHTTPSTrackers)
+                    }
+                    if matches("ssrf mitigation") {
+                        Toggle("Enable SSRF mitigation", isOn: $store.draft.ssrfMitigation)
+                    }
+                    if matches("always announce to all trackers") {
+                        Toggle("Always announce to all trackers in a tier", isOn: $store.draft.announceToAllTrackers)
+                    }
+                    if matches("always announce to all tiers") {
+                        Toggle("Always announce to all tiers", isOn: $store.draft.announceToAllTiers)
+                    }
+                    if matches("outgoing port") {
+                        portField("Outgoing port (min, 0 = OS default)", value: $store.draft.outgoingPort)
+                        intField("Number of outgoing ports", value: $store.draft.numOutgoingPorts)
+                    }
+                    if matches("peer tos dscp") {
+                        intField("Peer ToS / DSCP byte (0-255)", value: $store.draft.peerTOS)
+                    }
+                    if matches("peer turnover") {
+                        intField("Peer turnover percentage", value: $store.draft.peerTurnover)
+                        intField("Peer turnover cutoff percentage", value: $store.draft.peerTurnoverCutoff)
+                        intField("Peer turnover interval (seconds)", value: $store.draft.peerTurnoverInterval)
+                    }
+                    if matches("connection speed announces timeout") {
+                        intField("Connection speed (attempts/sec)", value: $store.draft.connectionSpeed)
+                        intField("Max concurrent HTTP announces", value: $store.draft.maxConcurrentHTTPAnnounces)
+                        intField("Tracker completion timeout (s)", value: $store.draft.trackerCompletionTimeout)
+                        intField("Peer connect timeout (s)", value: $store.draft.peerConnectTimeout)
+                        intField("Piece request timeout (s)", value: $store.draft.requestTimeout)
+                    }
+                    if matches("dht bootstrap nodes") {
+                        TextField("DHT bootstrap nodes", text: $store.draft.dhtBootstrapNodes)
+                            .font(.caption.monospaced())
+                    }
+                }
+            }
+
+            let showDisk = matches("aio threads hashing file pool")
+                || matches("disk io read write mode cache")
+                || matches("checking memory outstanding queued send buffer")
+
+            if showDisk {
+                Section("Disk I/O & Buffers") {
+                    if matches("aio threads hashing file pool") {
+                        intField("Asynchronous I/O threads", value: $store.draft.aioThreads)
+                        intField("Hashing threads", value: $store.draft.hashingThreads)
+                        intField("File pool size", value: $store.draft.filePoolSize)
+                    }
+                    if matches("disk io read write mode cache") {
+                        Picker("Disk IO read mode", selection: $store.draft.diskIOReadMode) {
+                            Text("Enable OS cache").tag("enable_os_cache")
+                            Text("Disable OS cache").tag("disable_os_cache")
+                        }
+                        Picker("Disk IO write mode", selection: $store.draft.diskIOWriteMode) {
+                            Text("Enable OS cache").tag("enable_os_cache")
+                            Text("Disable OS cache").tag("disable_os_cache")
+                            Text("Write-through").tag("write_through")
+                        }
+                    }
+                    if matches("checking memory outstanding queued send buffer") {
+                        intField("Checking memory usage (MiB blocks)", value: $store.draft.checkingMemUsage)
+                        intField("Max queued disk write bytes", value: $store.draft.maxQueuedDiskBytes)
+                        intField("Send buffer watermark (bytes)", value: $store.draft.sendBufferWatermark)
+                        intField("Send buffer low watermark (bytes)", value: $store.draft.sendBufferLowWatermark)
+                        intField("Send buffer watermark factor (%)", value: $store.draft.sendBufferWatermarkFactor)
+                        intField("Max outgoing request queue", value: $store.draft.maxOutRequestQueue)
+                        intField("Max allowed incoming request queue", value: $store.draft.maxAllowedInRequestQueue)
+                    }
+                }
+            }
+
+            let showChoking = matches("upload choking algorithm")
+                || matches("seed choking algorithm")
+                || matches("suggest mode piece")
+                || matches("recheck completion resume interval")
+
+            if showChoking {
+                Section("Choking & Session Behavior") {
+                    if matches("upload choking algorithm") {
+                        Picker("Upload slots behavior", selection: $store.draft.chokingAlgorithm) {
+                            Text("Fixed slots").tag("fixed_slots")
+                            Text("Upload rate based").tag("rate_based")
+                        }
+                    }
+                    if matches("seed choking algorithm") {
+                        Picker("Upload choking algorithm (seeding)", selection: $store.draft.seedChokingAlgorithm) {
+                            Text("Round-robin").tag("round_robin")
+                            Text("Fastest upload").tag("fastest_upload")
+                            Text("Anti-leech").tag("anti_leech")
+                        }
+                    }
+                    if matches("suggest mode piece") {
+                        Picker("Send upload piece suggestions", selection: $store.draft.suggestMode) {
+                            Text("Off").tag("no_piece_suggestions")
+                            Text("Suggest read cache").tag("suggest_read_cache")
+                        }
+                    }
+                    if matches("recheck completion resume interval") {
+                        Toggle("Recheck torrents on completion", isOn: $store.draft.autoRecheckOnCompletion)
+                        intField("Save resume data interval (seconds)", value: $store.draft.resumeSaveInterval)
+                    }
+                }
+            }
+
+            Section {
+                HStack {
+                    Button("Reset Advanced Defaults") {
+                        store.resetAdvancedToDefaults()
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            EngineSettingsApplyBar(model: model, store: store)
+        }
+    }
+}
+
+// MARK: - Helpers
+
+private func intField(_ label: String, value: Binding<Int>) -> some View {
+    HStack {
+        Text(label)
+        Spacer()
+        TextField("", value: value, format: .number)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 110)
+            .multilineTextAlignment(.trailing)
+    }
+}
+
+private func portField(_ label: String, value: Binding<Int>) -> some View {
+    HStack {
+        Text(label)
+        Spacer()
+        TextField("", value: value, format: .number.grouping(.never))
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 110)
+            .multilineTextAlignment(.trailing)
+    }
+}
+
+@MainActor
+private func chooseDirectory(initial: String) -> String? {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    let expanded = NSString(string: initial).expandingTildeInPath
+    if !expanded.isEmpty {
+        panel.directoryURL = URL(fileURLWithPath: expanded)
+    }
+    guard panel.runModal() == .OK, let url = panel.url else { return nil }
+    return url.path
+}

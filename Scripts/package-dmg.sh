@@ -226,21 +226,17 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-This patch improves torrent transfers, imports, and updates.
+Drift 3.0.0 is a major release bringing full qBittorrent/libtorrent engine settings, RSS feeds & auto-downloader rules, torrent creator, watched folders, speed scheduler & live speed test, and an updated libtorrent 2.1.3 engine.
 
-- **Engine** fixes socket polling, reports rejected commands, and preserves
-  torrent identity across metadata arrival, qBittorrent import, and restart.
-- **Connection Booster** sends verified HTTP ranges to libtorrent for supported
-  v1 and hybrid torrents. The engine writes the pieces and preserves the
-  torrent's run state.
-- **HTTP routing** requires the relay for covered remote requests while the
-  tunnel is enabled. Local destinations, torrent peers, and DNS use the host
-  network.
-- **Signed updates** resolve the default appcast on clean installs. They are
-  available with the tunnel off. If 2.2.0 reports a missing feed, use this
-  release's DMG or ZIP.
-- **Torrent management** adds supported content layouts, bounds metadata reads
-  to 20 MiB, and reviews connected peers independently of the details pane.
+- **Engine & libtorrent 2.1.3** — upgrades the embedded arm64 engine to libtorrent 2.1.3 with full session settings (connections, proxy, UPnP/NAT-PMP, IP filter, DHT/LSD/PeX, encryption, anonymous mode, queueing, seeding limits, disk I/O & buffer tuning).
+- **RSS Reader & Auto-Downloader** — subscribe to RSS/Atom feeds, browse articles, filter by regex rules, and automatically queue matching torrents.
+- **Torrent Creator** — create \`.torrent\` files from local files or folders
+  with custom piece sizes, trackers, web seeds, and private flag.
+- **Watched Folders & Plugins** — monitor local folders for \`.torrent\` files to
+  auto-add, and manage tracker sync / blocklist / indexer plugins.
+- **Speed Control & Scheduler** — global and alternative transfer profiles, scheduled speed windows, network interface binding, and built-in speed test.
+- **Connection Booster & Mirror Discovery** — automatic web seed / HTTP mirror discovery and parallel ranged piece verification through libtorrent.
+- **UI & Diagnostics** — refreshed Statistics pane, redesigned tabbed Settings, Privacy Shield tunnel indicator, and improved table/window polish.
 
 ## Install
 
@@ -268,7 +264,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Engine and import reliability, verified Connection Booster writes, and signed update fixes.]]></description>
+      <description><![CDATA[Drift 3.0.0: libtorrent 2.1.3, full engine session settings, RSS feeds & rules, torrent creator, watched folders, speed scheduler, and UI polish.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

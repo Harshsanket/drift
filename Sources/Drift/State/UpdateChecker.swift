@@ -21,7 +21,7 @@ final class UpdateChecker {
     /// presents its update prompt from this.
     var promptVisible = false
 
-    /// Opt-outable launch check. Defaults on: the About card exposes the
+    /// Opt-outable launch check. Defaults on: the Updates card exposes the
     /// toggle, and turning it off stops all launch-time calls to GitHub.
     var checkOnLaunchEnabled: Bool {
         didSet {

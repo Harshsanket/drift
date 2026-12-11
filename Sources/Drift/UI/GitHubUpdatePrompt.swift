@@ -15,54 +15,61 @@ struct GitHubUpdatePrompt: View {
                         .controlSize(.small)
                     Text("Checking for updates…")
                 }
-            }
-            switch updates.status {
-            case .available(let version, let url):
-                Text("Drift \(version) is available")
-                    .font(.headline)
-                Text("You are running v\(updates.appVersion). Download and install the new version now, or keep using this one.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Button("Download and Update") {
-                        NSWorkspace.shared.open(url)
-                        dismiss()
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    Button("Later", role: .cancel) {
-                        dismiss()
-                    }
-                }
-                .padding(.top, 4)
-            case .idle, .upToDate:
-                Text("You are up to date.")
-                    .font(.headline)
-                Text("No newer release was found on GitHub.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("Close", role: .cancel) { dismiss() }
-            case .noReleases:
-                Text("No releases yet")
-                    .font(.headline)
-                Text("The GitHub repository has no published releases.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("Close", role: .cancel) { dismiss() }
-            case .failed(let message):
-                Text("Update check failed")
-                    .font(.headline)
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Button("Try again") {
-                        Task { await updates.check() }
-                    }
-                    Button("Close", role: .cancel) { dismiss() }
-                }
+            } else {
+                updateContent
             }
         }
         .padding(18)
         .frame(width: 400)
+    }
+
+    @ViewBuilder
+    private var updateContent: some View {
+        switch updates.status {
+        case .available(let version, let url):
+            Text("Drift \(version) is available")
+                .font(.headline)
+            Text("You’re running v\(updates.appVersion). Get the new version from the GitHub release page.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Later", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Open Release") {
+                    NSWorkspace.shared.open(url)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 4)
+        case .idle, .upToDate:
+            Text("You are up to date.")
+                .font(.headline)
+            Text("No newer release was found on GitHub.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Button("Close", role: .cancel) { dismiss() }
+        case .noReleases:
+            Text("No releases yet")
+                .font(.headline)
+            Text("The GitHub repository has no published releases.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Button("Close", role: .cancel) { dismiss() }
+        case .failed(let message):
+            Text("Update check failed")
+                .font(.headline)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Try again") {
+                    Task { await updates.check() }
+                }
+                Button("Close", role: .cancel) { dismiss() }
+            }
+        }
     }
 }

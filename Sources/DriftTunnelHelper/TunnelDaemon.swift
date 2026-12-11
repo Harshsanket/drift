@@ -132,7 +132,9 @@ enum TunnelDaemon {
         cacheRoot.withCString { cachePtr in
             profileJSON.withCString { profilePtr in
                 let options = partout_daemon_options(
-                    is_daemon: true,
+                    // The helper owns the process. Partout's standalone daemon
+                    // mode blocks this call until stop, holding the control socket.
+                    is_daemon: false,
                     starts_immediately: true,
                     cancels_unrecoverable: true,
                     cache_dir: cachePtr,
@@ -174,8 +176,9 @@ enum TunnelDaemon {
                 ?? RootKit.placeholderSetup
             let device = try await RootKit.discoverNewUTun(known: previousInterfaces, timeout: 15)
             try RootKit.assignIPv4(device: device, setup: setup)
+            try RootKit.installScopedRoute(device: device)
             snapshot.device = device
-            logger.write("tunnel device \(device.name) is ready at \(setup.address)/\(setup.prefix)")
+            logger.write("tunnel device \(device.name) is ready")
         } catch {
             snapshot.lastError = "\(error)"
             snapshot.state = .dropped("\(error)")

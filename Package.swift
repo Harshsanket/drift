@@ -13,7 +13,7 @@ let package = Package(
         // Update plumbing: EdDSA-signed appcast + installer. Our SwiftUI
         // surfaces drive the "Update now / Later" decision; Sparkle
         // verifies EdDSA and performs the swap.
-        .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.0")
+        .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.1")
     ],
     targets: [
         .executableTarget(

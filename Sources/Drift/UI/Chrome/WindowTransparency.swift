@@ -10,23 +10,68 @@ import AppKit
 struct TransparentWindowAttachment: NSViewRepresentable {
     final class Probe: NSView {
         private static var didApplyTestSize = false
+        private weak var configuredWindow: NSWindow?
+        private var trafficLightUpdatePending = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             apply()
         }
 
+        override func layout() {
+            super.layout()
+            updateTrafficLightsAfterLayout()
+        }
+
         func apply() {
             guard let window else { return }
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = true
-            window.titlebarAppearsTransparent = true
-            window.titleVisibility = .hidden
-            if !window.styleMask.contains(.fullSizeContentView) {
-                window.styleMask.insert(.fullSizeContentView)
+            if configuredWindow !== window {
+                configuredWindow = window
+                window.isOpaque = false
+                window.backgroundColor = .clear
+                // The window shadow would also wrap the floating dock.
+                window.hasShadow = false
+                window.minSize = NSSize(width: 760, height: 500)
+                window.titlebarAppearsTransparent = true
+                window.titleVisibility = .hidden
+                if !window.styleMask.contains(.fullSizeContentView) {
+                    window.styleMask.insert(.fullSizeContentView)
+                }
+                Self.applyTestSize(window)
             }
-            Self.applyTestSize(window)
+            updateTrafficLightsAfterLayout()
+        }
+
+        private func updateTrafficLightsAfterLayout() {
+            guard !trafficLightUpdatePending else { return }
+            trafficLightUpdatePending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.trafficLightUpdatePending = false
+                if let window = self.window {
+                    // SwiftUI can restore its window background after rebuilding chrome.
+                    if window.isOpaque { window.isOpaque = false }
+                    if window.backgroundColor != .clear { window.backgroundColor = .clear }
+                    if window.hasShadow { window.hasShadow = false }
+                }
+                self.positionTrafficLights()
+            }
+        }
+
+        private func positionTrafficLights() {
+            guard let window, !window.styleMask.contains(.fullScreen) else { return }
+            let centerY = window.frame.height - DesignSystem.Metrics.trafficLightCenterFromTop
+            var leading = DesignSystem.Metrics.trafficLightLeading
+            for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+                guard let button = window.standardWindowButton(type), let parent = button.superview else { continue }
+                let centerInParent = parent.convert(NSPoint(x: leading, y: centerY), from: nil)
+                let available = parent.bounds.insetBy(dx: 0, dy: button.frame.height / 2)
+                let newY = min(max(centerInParent.y, available.minY), available.maxY) - button.frame.height / 2
+                if abs(button.frame.minX - centerInParent.x) > 0.5 || abs(button.frame.minY - newY) > 0.5 {
+                    button.setFrameOrigin(NSPoint(x: centerInParent.x, y: newY))
+                }
+                leading += button.frame.width + DesignSystem.Metrics.trafficLightGap
+            }
         }
 
         /// Verification-only: --test-size=1200x800 or --test-size=fullscreen
@@ -70,19 +115,37 @@ struct TransparentWindowAttachment: NSViewRepresentable {
     }
 }
 
-// MARK: - Behind-window sidebar material
+// MARK: - Frosted backgrounds
 
-/// Finder-style sidebar frost: blurs whatever is *behind the window*
-/// (desktop / other windows), unlike a SwiftUI `Material` which only samples
-/// opaque in-window content.
-struct BehindWindowBlur: NSViewRepresentable {
+struct FrostedBackground: NSViewRepresentable {
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var material: NSVisualEffectView.Material = .sidebar
+    var onMake: ((NSVisualEffectView) -> Void)? = nil
+
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.blendingMode = .behindWindow
-        view.material = .sidebar
+        view.blendingMode = blendingMode
+        view.material = material
         view.state = .active
+        onMake?(view)
         return view
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// Invisible AppKit probe placed behind the floating Liquid Glass dock so
+/// table-row interaction monitors know the exact dock bounds.
+struct DockBoundsProbe: NSViewRepresentable {
+    var onMake: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        onMake(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        onMake(nsView)
+    }
 }

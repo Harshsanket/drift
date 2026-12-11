@@ -36,12 +36,8 @@ extension TorrentTableProbe {
             table.usesAlternatingRowBackgroundColors = false
             log("alternating -> false")
         }
-        // AppKit's alternating painter fills the table at the
-        // SwiftUI-pinned 24pt `rowHeight`, which never matches the 34pt
-        // rows, so its bands look broken wherever they leak. Paint the
-        // zebra ourselves instead: one opaque view covering the whole
-        // table, beneath the row views, so the rows and the empty area
-        // below them come from a single drawing pass and match exactly.
+        // SwiftUI and AppKit use different row heights for their alternating
+        // backgrounds. Paint the stripes against the measured row frames.
         let zebra: TableZebraView
         if let existing = zebraView, existing.superview === table {
             zebra = existing
@@ -52,6 +48,8 @@ extension TorrentTableProbe {
             zebraView = fresh
             zebra = fresh
         }
+        zebra.isDarkAppearance = isDarkAppearance
+        zebra.rowCount = table.numberOfRows
         if table.subviews.first !== zebra {
             table.addSubview(zebra, positioned: .below, relativeTo: nil)
         }
@@ -79,43 +77,35 @@ extension TorrentTableProbe {
                 self?.simulateRowClick(row: 0, xFraction: 0.9)
             }
         }
-        // Keep the scrollable rows clear of the floating footer by
-        // tracking its height as a bottom inset on the clip view. The
-        // cover must NOT live on the scroll view: overlay scrollers
-        // ride the scroll view's bottom content inset, which would
-        // strand the horizontal scrollbar above the floating footer.
-        let cover = model?.footerHeight ?? 0
+        // Add room at the end of the scroll range while the actual
+        // viewport stays fixed underneath the floating dock.
         let clip = scrollView.contentView
-        let current = scrollView.contentInsets
-        if abs(current.bottom) > 0.5 {
-            scrollView.contentInsets = NSEdgeInsets(
-                top: current.top,
-                left: current.left,
-                bottom: 0,
-                right: current.right
-            )
-            log("sv.contentInsets.bottom -> 0")
+        let clearance = table.numberOfRows == 0 ? 0 : dockClearance
+        var insets = clip.contentInsets
+        if abs(insets.bottom - clearance) > 0.5 {
+            insets.bottom = clearance
+            clip.contentInsets = insets
+            log("clip bottom clearance=\(clearance)")
         }
-        let clipCurrent = clip.contentInsets
-        if abs(clipCurrent.bottom - cover) > 0.5 {
-            clip.contentInsets = NSEdgeInsets(
-                top: clipCurrent.top,
-                left: clipCurrent.left,
-                bottom: cover,
-                right: clipCurrent.right
-            )
-            log("clip.contentInsets.bottom -> \(cover)")
+        clip.drawsBackground = false
+        let backdrop: TableViewportBackdrop
+        if let existing = viewportBackdrop, existing.superview === scrollView {
+            backdrop = existing
+        } else {
+            backdrop = TableViewportBackdrop()
+            scrollView.addSubview(backdrop, positioned: .below, relativeTo: clip)
+            viewportBackdrop = backdrop
         }
-        let insetKey = "\(scrollView.contentInsets.bottom)/\(clip.contentInsets.bottom)"
-        if insetKey != lastLoggedBottomInset {
-            lastLoggedBottomInset = insetKey
-            if let h = scrollView.horizontalScroller {
-                let f = h.convert(h.bounds, to: nil)
-                log("hScroller winY=\(f.minY)...\(f.maxY)"
-                    + " svInset=\(scrollView.contentInsets.bottom)"
-                    + " clipInset=\(clip.contentInsets.bottom)")
-            }
+        let document = scrollView.convert(table.bounds, from: table)
+        var uncovered = clip.frame
+        if scrollView.isFlipped {
+            let start = min(max(document.maxY, uncovered.minY), uncovered.maxY)
+            uncovered.size.height = uncovered.maxY - start
+            uncovered.origin.y = start
+        } else {
+            uncovered.size.height = max(0, min(document.minY, uncovered.maxY) - uncovered.minY)
         }
+        backdrop.update(table: table, frame: uncovered, dark: isDarkAppearance)
         if !loggedScrollerConfig {
             loggedScrollerConfig = true
             log("table rows=\(table.numberOfRows)"
@@ -166,7 +156,6 @@ extension TorrentTableProbe {
                 let winBounds = self.window?.contentView?.bounds ?? .zero
                 let zebraFrame = self.zebraView.map { $0.convert($0.bounds, to: nil) }
                 self.log("state@3s winBounds=\(winBounds)"
-                    + " footer=\(self.model?.footerHeight ?? 0)"
                     + " zebra=\(String(describing: zebraFrame))")
             }
         }

@@ -55,11 +55,10 @@ final class IPLeakProbe {
 
         var systemImage: String {
             switch self {
-            case .verifiedProtected: "checkmark.shield.fill"
-            case .tunnelActiveExitUnconfirmed: "questionmark.shield"
-            case .detectionUnavailable: "exclamationmark.shield.fill"
-            case .refusingAllTraffic: "stop.shield.fill"
-            case .unusualRoute: "exclamationmark.triangle.fill"
+            case .verifiedProtected, .tunnelActiveExitUnconfirmed, .refusingAllTraffic, .unusualRoute:
+                "shield.fill"
+            case .detectionUnavailable:
+                "shield"
             }
         }
     }
@@ -115,6 +114,7 @@ final class IPLeakProbe {
     /// any proxy.
     func runLiveCheck(phase: TunnelService.Phase) async {
         let outcome = await Self.measure(phase: phase)
+        guard TunnelService.shared.phase == phase else { return }
         apply(outcome: outcome, phase: phase)
     }
 

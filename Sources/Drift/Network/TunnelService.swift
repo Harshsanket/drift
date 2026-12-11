@@ -51,6 +51,7 @@ final class TunnelService {
     private(set) var port = 0
     private(set) var receivedBytes: UInt64 = 0
     private(set) var sentBytes: UInt64 = 0
+    private(set) var isStarting = false
 
     private var pollTask: Task<Void, Never>?
 
@@ -60,7 +61,7 @@ final class TunnelService {
         TunnelProxy.isRequired
     }
 
-    private static let profileAccount = "tunnel.wireguard"
+    private nonisolated static let profileAccount = "tunnel.wireguard"
 
     /// Bindable switch. Toggling off also tears everything down.
     var enabled: Bool = TunnelService.loadEnabled() {
@@ -78,17 +79,71 @@ final class TunnelService {
         }
     }
 
-    func saveProfile(_ text: String) {
+    nonisolated static func readWireGuardProfile(at url: URL) throws -> String {
+        let limit = 1_048_576
+        guard url.pathExtension.lowercased() == "conf" else { throw TunnelError.invalidProfileFile }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        guard let data = try file.read(upToCount: limit + 1), data.count <= limit,
+              let text = String(data: data, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !text.utf8.contains(0)
+        else { throw TunnelError.invalidProfileFile }
+        return text
+    }
+
+    func saveProfile(_ text: String) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        Keychain.setPassword(trimmed, account: Self.profileAccount)
-        writeProbeLog("[tunnel] profile saved (\(trimmed.count) chars)")
+        guard !trimmed.isEmpty else { throw TunnelError.noProfile }
+        _ = try await Task.detached(priority: .userInitiated) {
+            try CProfileImport.wireguardPayload(text: trimmed)
+        }.value
+        guard trimmed != storedProfileText() else { return }
+        guard Keychain.setPassword(trimmed, account: Self.profileAccount) == 0 else {
+            throw TunnelError.profileSaveFailed
+        }
+        writeProbeLog("[tunnel] profile saved")
     }
 
     // MARK: - Lifecycle (UI actions)
 
+    enum StartOutcome: Equatable {
+        case started
+        case missingProfile
+        case failed(String)
+    }
+
+    func hasStoredProfile() async -> Bool {
+        let saved = await Task.detached(priority: .userInitiated) { [self] in
+            self.storedProfileText()
+        }.value
+        return !(saved?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    /// Enables tunnel routing if needed and starts from the saved Keychain profile.
+    func startFromSavedProfile() async -> StartOutcome {
+        guard await hasStoredProfile() else {
+            return .missingProfile
+        }
+        if !enabled {
+            enabled = true
+        }
+        await startWithElevation()
+        switch phase {
+        case .up, .starting:
+            return .started
+        case .down(let reason):
+            return .failed(reason)
+        case .disabled, .needsElevation:
+            return .failed("Tunnel did not start.")
+        }
+    }
+
     /// User gesture path: elevate once, wait for ctl, start the tunnel.
     func startWithElevation() async {
-        guard enabled else { return }
+        guard enabled, !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
         setPhase(.starting)
         do {
             if CtlClient.ping() == nil {
@@ -163,12 +218,12 @@ final class TunnelService {
             let active = parsed == "connected" && response.deviceName != nil
             TunnelProxy.publish(port: response.socksPort, active: active)
             let uiPhase = TunnelPhaseParser.uiPhase(raw, device: response.deviceName)
-            phase = uiPhase
-            IPLeakProbe.shared.observePhase(uiPhase)
+            setPhase(uiPhase)
         }
     }
 
     private func setPhase(_ phase: Phase) {
+        guard self.phase != phase else { return }
         self.phase = phase
         IPLeakProbe.shared.observePhase(phase)
     }
@@ -208,18 +263,20 @@ final class TunnelService {
         startPolling()
     }
 
-    private func storedProfileText() -> String? {
+    nonisolated func storedProfileText() -> String? {
         Keychain.password(account: Self.profileAccount)
     }
 }
 
 enum TunnelError: LocalizedError, CustomStringConvertible {
-    case noProfile
+    case noProfile, profileSaveFailed, invalidProfileFile
     case helperRejected(String)
 
     var description: String {
         switch self {
-        case .noProfile: "no WireGuard profile stored"
+        case .noProfile: "Enter or choose a WireGuard profile."
+        case .profileSaveFailed: "Couldn’t save the profile to Keychain. Your saved profile was kept."
+        case .invalidProfileFile: "Choose a readable WireGuard .conf file up to 1 MB."
         case .helperRejected(let message): "helper rejected: \(message)"
         }
     }
@@ -232,6 +289,7 @@ enum TunnelPhaseParser {
     static func parse(_ raw: String) -> String {
         switch raw {
         case "connected", "active": "connected"
+        case "starting", "connecting", "connecting_wait", "connecting_wait_reply": "connecting"
         case "disconnected", "disconnecting", "idle": "idle"
         default: raw
         }
@@ -241,6 +299,8 @@ enum TunnelPhaseParser {
         switch parse(raw) {
         case "connected":
             device == nil ? .starting : .up
+        case "connecting":
+            .starting
         case "idle":
             .down("daemon reached idle")
         case let other:
@@ -274,6 +334,11 @@ enum CtlClient {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        // A stalled helper must not leave the app waiting indefinitely for its reply.
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        let timeoutSize = socklen_t(MemoryLayout<timeval>.size)
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeoutSize) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, timeoutSize) == 0 else { return nil }
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(tunnelHelperControlSocketPath.utf8.prefix(103))
@@ -354,8 +419,7 @@ enum CtlClient {
 // MARK: - Helper launcher
 
 enum HelperLauncher {
-    /// One-time elevation via osascript; the helper itself backgrounded
-    /// with nohup so the prompt returns immediately.
+    /// One-time elevation via osascript. The helper outlives the privileged shell.
     static func elevate() async throws -> Bool {
         guard let helper = helperPath() else { throw TunnelError.helperRejected("helper binary missing") }
         let script = elevationScript(helperPath: helper)
@@ -365,7 +429,7 @@ enum HelperLauncher {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try await Task.detached(priority: .userInitiated) {
-            try? process.run()
+            try process.run()
             process.waitUntilExit()
         }.value
         return process.terminationStatus == 0
@@ -386,8 +450,9 @@ enum HelperLauncher {
         "pkill -x drift-tunnel-helper 2>/dev/null; "
             + "rm -f /tmp/drift-tunnel-ctl.sock /tmp/drift-tunnel-helper.log; "
             + "rm -rf /tmp/drift-tunnel-cache; "
-            + "nohup \(shellSingleQuoted(helperPath)) --socket "
-            + "\(shellSingleQuoted(tunnelHelperControlSocketPath)) >/dev/null 2>&1 &"
+            // The privileged shell has no controlling terminal for nohup to detach from.
+            + "(trap '' HUP; exec \(shellSingleQuoted(helperPath)) --socket "
+            + "\(shellSingleQuoted(tunnelHelperControlSocketPath))) </dev/null >/dev/null 2>&1 &"
     }
 
     static func elevationScript(helperPath: String) -> String {
@@ -483,11 +548,19 @@ enum TunnelProxy {
     static func makeSession(
         _ configuration: URLSessionConfiguration = .ephemeral, tunnelOnly: Bool = false
     ) throws -> URLSession {
+        try prepareSession(configuration, tunnelOnly: tunnelOnly) { $0 }
+    }
+
+    /// Registers a session and prepares its tasks before a route change can invalidate it.
+    static func prepareSession<T>(
+        _ configuration: URLSessionConfiguration, tunnelOnly: Bool = false,
+        prepare: (URLSession) -> T
+    ) throws -> T {
         try lock.withLock {
             try configure(configuration, required: tunnelOnly || isRequired, port: relayPort)
             let session = URLSession(configuration: configuration)
             sessions.add(session)
-            return session
+            return prepare(session)
         }
     }
 

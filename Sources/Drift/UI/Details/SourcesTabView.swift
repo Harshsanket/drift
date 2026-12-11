@@ -25,6 +25,7 @@ struct SourcesTabView: View {
                 Table(rows) {
                     TableColumn("URL") { row in
                         Text(row.url)
+                            .help(row.url)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .contextMenu {
@@ -32,7 +33,7 @@ struct SourcesTabView: View {
                                     model.requestEditWebSeed(row.url)
                                 }
                                 .disabled(!model.isConnected)
-                                Button("Delete") {
+                                Button("Remove", role: .destructive) {
                                     model.removeWebSeeds([row.url])
                                 }
                                 .disabled(!model.isConnected)
@@ -40,7 +41,6 @@ struct SourcesTabView: View {
                     }
                 }
                 .scrollContentBackground(.hidden)
-                .frame(height: 178)
             }
         }
     }

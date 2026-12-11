@@ -509,7 +509,7 @@ struct HelperElevationTests {
     @Test func shellQuotingNeutralizesInjection() {
         let path = #"/tmp/Fake "Drift" ; rm -rf /path with spaces.app/Contents/MacOS/drift-tunnel-helper"#
         let command = HelperLauncher.elevationShellCommand(helperPath: path)
-        let expected = #"pkill -x drift-tunnel-helper 2>/dev/null; rm -f /tmp/drift-tunnel-ctl.sock /tmp/drift-tunnel-helper.log; rm -rf /tmp/drift-tunnel-cache; nohup '/tmp/Fake "Drift" ; rm -rf /path with spaces.app/Contents/MacOS/drift-tunnel-helper' --socket '/var/run/drift/tunnel-ctl.sock' >/dev/null 2>&1 &"#
+        let expected = #"pkill -x drift-tunnel-helper 2>/dev/null; rm -f /tmp/drift-tunnel-ctl.sock /tmp/drift-tunnel-helper.log; rm -rf /tmp/drift-tunnel-cache; (trap '' HUP; exec '/tmp/Fake "Drift" ; rm -rf /path with spaces.app/Contents/MacOS/drift-tunnel-helper' --socket '/var/run/drift/tunnel-ctl.sock') </dev/null >/dev/null 2>&1 &"#
         #expect(command == expected)
     }
 

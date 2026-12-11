@@ -2,13 +2,12 @@
 import Foundation
 
 /// Root operations for the private utun device. The daemon creates the
-/// device itself (its C fallback path succeeds in an elevated helper);
-/// this file discovers the interface, assigns the profile's IPv4 address,
-/// and lets the relay bind egress through it. Nothing else touches the
-/// system: no routes, no DNS override, no NetworkExtension.
+/// device itself (its C fallback path succeeds in an elevated helper).
+/// This file configures that device for interface-bound relay connections.
 
 enum HelperError: Error, CustomStringConvertible, LocalizedError {
     case ioctlFailed(Int32, String)
+    case scopedRouteFailed(Int32)
     case daemonStart(Int32)
     case noTunnel
     case profileBad(String)
@@ -17,6 +16,7 @@ enum HelperError: Error, CustomStringConvertible, LocalizedError {
     var description: String {
         switch self {
         case .ioctlFailed(let code, let call): "ioctl[\(call)] failed \(code)"
+        case .scopedRouteFailed(let code): "tunnel route failed (exit \(code))"
         case .daemonStart(let code): "daemon start failed \(code)"
         case .noTunnel: "tunnel device did not appear"
         case .profileBad(let detail): "profile parse failed: \(detail)"
@@ -128,73 +128,54 @@ enum RootKit {
     /// gives the kernel something to emit from.
     static let placeholderSetup = IPv4Setup(address: "10.222.58.2", prefix: 32)
 
-    /// `_IOWR('i', 12, struct ifaliasreq)`; Swift cannot import the macro,
-    /// and the prebuilt constant equals 0xC040690C (size 64, group 0x69).
-    private static let siocaifaddr: u_long = 0xc0_40_69_0c
+    /// Darwin's `_IOW('i', 26, struct ifaliasreq)` is unavailable in Swift.
+    private static let siocaifaddr: u_long = 0x8000_691a | (u_long(MemoryLayout<ifaliasreq>.size) << 16)
 
     static func assignIPv4(device: TunnelDevice, setup: IPv4Setup) throws {
         guard getuid() == 0 else { throw HelperError.notRoot }
-        guard let addressBytes = numericBytes(setup.address) else {
-            throw HelperError.profileBad("bad IPv4 address \(setup.address)")
+        var address = in_addr()
+        guard inet_pton(AF_INET, setup.address, &address) == 1, setup.prefix <= 32 else {
+            throw HelperError.profileBad("invalid tunnel IPv4 address or prefix")
         }
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { throw HelperError.ioctlFailed(errno, "open") }
         defer { close(fd) }
 
-        var maskBytes: [UInt8] = []
-        var remaining = setup.prefix
-        for _ in 0..<4 {
-            if remaining >= 8 {
-                maskBytes.append(0xff)
-                remaining -= 8
-            } else if remaining > 0 {
-                maskBytes.append(UInt8(0xff << (8 - remaining)))
-                remaining = 0
-            } else {
-                maskBytes.append(0)
-            }
-        }
-
-        var nameBytes = [CChar](repeating: 0, count: Int(IFNAMSIZ))
-        let utf8 = Array(device.name.utf8.prefix(Int(IFNAMSIZ) - 1))
-        for (index, byte) in utf8.enumerated() { nameBytes[index] = CChar(bitPattern: byte) }
-
         var request = ifaliasreq()
-        withUnsafeMutableBytes(of: &request) { requestBuffer in
-            withUnsafeMutableBytes(of: &nameBytes) { nameBuffer in
-                memcpy(requestBuffer.baseAddress, nameBuffer.baseAddress, Int(IFNAMSIZ))
-            }
-            var sa = sockaddr_in()
-            sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            sa.sin_family = UInt8(AF_INET)
-            sa.sin_port = 0
-            withUnsafeMutableBytes(of: &sa.sin_addr) { buffer in
-                buffer.copyBytes(from: addressBytes)
-            }
-            withUnsafeMutableBytes(of: &sa) { saBuffer in
-                memcpy(requestBuffer.baseAddress!.advanced(by: Int(IFNAMSIZ)), saBuffer.baseAddress, MemoryLayout<sockaddr_in>.size)
-            }
-            var zero = sockaddr_in()
-            zero.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            zero.sin_family = UInt8(AF_INET)
-            zero.sin_port = 0
-            withUnsafeMutableBytes(of: &zero.sin_addr) { buffer in
-                buffer.copyBytes(from: maskBytes)
-            }
-            withUnsafeMutableBytes(of: &zero) { maskBuffer in
-                memcpy(requestBuffer.baseAddress!.advanced(by: Int(IFNAMSIZ) + MemoryLayout<sockaddr_in>.size * 2), maskBuffer.baseAddress, MemoryLayout<sockaddr_in>.size)
-            }
+        withUnsafeMutableBytes(of: &request.ifra_name) { name in
+            name.copyBytes(from: device.name.utf8.prefix(name.count - 1))
         }
+        request.ifra_addr = ipv4SocketAddress(address)
+        // utun is point-to-point. Use the local address as its peer address.
+        request.ifra_broadaddr = request.ifra_addr
+        let mask = UInt32.max << (32 - Int(setup.prefix))
+        request.ifra_mask = ipv4SocketAddress(in_addr(s_addr: mask.bigEndian))
 
-        let result = withUnsafeMutablePointer(to: &request) { pointer in
-            ioctl(
-                fd,
-                siocaifaddr,
-                pointer
-            )
-        }
+        let result = ioctl(fd, siocaifaddr, &request)
         guard result == 0 else {
             throw HelperError.ioctlFailed(errno, "SIOCAIFADDR")
+        }
+    }
+
+    private static func ipv4SocketAddress(_ address: in_addr) -> sockaddr {
+        var socketAddress = sockaddr_in()
+        socketAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        socketAddress.sin_family = UInt8(AF_INET)
+        socketAddress.sin_addr = address
+        return withUnsafeBytes(of: socketAddress) { $0.load(as: sockaddr.self) }
+    }
+
+    /// The kernel removes this interface-scoped route when the utun closes.
+    static func installScopedRoute(device: TunnelDevice) throws {
+        let route = Process()
+        route.executableURL = URL(fileURLWithPath: "/sbin/route")
+        route.arguments = ["-n", "add", "-inet", "-ifscope", device.name, "default", "-interface", device.name]
+        route.standardOutput = FileHandle.nullDevice
+        route.standardError = FileHandle.nullDevice
+        try route.run()
+        route.waitUntilExit()
+        guard route.terminationStatus == 0 else {
+            throw HelperError.scopedRouteFailed(route.terminationStatus)
         }
     }
 }

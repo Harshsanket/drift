@@ -172,6 +172,12 @@ extension TorrentTableProbe {
     }
 
     func handle(_ event: NSEvent) -> NSEvent? {
+        if let dock = model?.dockInteractionView,
+           let window = dock.window, window === event.window,
+           dock.bounds.contains(dock.convert(event.locationInWindow, from: nil)) {
+            cancelRowMenuPop()
+            return event
+        }
         switch event.type {
         case .leftMouseDown:
             // Any other press cancels a pending pop (second click of a
@@ -219,13 +225,8 @@ extension TorrentTableProbe {
                 // original outside-click collapse behavior, relocated
                 // from the table's TapGesture so row clicks can carry
                 // their own menu without collapsing the details glass.
-                // The floating footer overlays the table's bottom edge, so
-                // presses on its tabs/buttons must not count as blank-area
-                // clicks — ignore the strip it covers.
-                let footerTop = sv.convert(sv.bounds, to: nil).minY
-                    + (self.model?.footerHeight ?? 0)
-                let inFooter = location.y < footerTop
-                if row < 0, !inFooter {
+                let inTable = sv.convert(sv.bounds, to: nil).contains(location)
+                if row < 0, inTable {
                     self.model?.collapseDetailsFromOutsideClick()
                 }
                 self.log("mouseDown row=\(row) clipBefore=\(clip.bounds.origin)"
@@ -272,6 +273,24 @@ extension TorrentTableProbe {
         clip.scroll(to: origin)
         target.reflectScrolledClipView(clip)
         return nil
+    }
+
+    func handleTableShortcut(_ event: NSEvent) -> Bool {
+        guard let window, window === event.window, window.attachedSheet == nil,
+              let table = observedTable, window.firstResponder === table,
+              let model, model.isConnected, !model.selectedIDs.isEmpty,
+              event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty
+        else { return false }
+
+        switch event.charactersIgnoringModifiers {
+        case " ":
+            if !event.isARepeat { model.toggleSelectedPlayback() }
+        case "\u{8}", "\u{7F}", "\u{F728}":
+            if !event.isARepeat { model.requestRemoval(Array(model.selectedIDs)) }
+        default:
+            return false
+        }
+        return true
     }
 
     func enclosingScrollView(of view: NSView) -> NSScrollView? {

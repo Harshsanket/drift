@@ -5,7 +5,7 @@ import Security
 enum Keychain {
     private static let service = "com.drift.connection"
 
-    static func setPassword(_ password: String, account: String) {
+    static func setPassword(_ password: String, account: String) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             // Pin the classic file keychain explicitly; the password has to
@@ -18,21 +18,13 @@ enum Keychain {
         let data = Data(password.utf8)
         let update: [String: Any] = [kSecValueData as String: data]
         let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if status == errSecSuccess {
-            writeProbeLog("[keychain] update ok")
-            return
+        guard status == errSecItemNotFound else {
+            writeProbeLog("[keychain] update status=\(status)")
+            return status
         }
-        if status == errSecItemNotFound {
-            let addStatus = add(query: query, data: data)
-            writeProbeLog("[keychain] add status=\(addStatus)")
-            return
-        }
-        // Ad-hoc builds change identity every compile, so the item's ACL can
-        // reject updates (-67030). Rebuild the item with permissive access.
-        writeProbeLog("[keychain] update status=\(status) — rebuilding")
-        let deleteStatus = SecItemDelete(query as CFDictionary)
         let addStatus = add(query: query, data: data)
-        writeProbeLog("[keychain] delete status=\(deleteStatus) add status=\(addStatus)")
+        writeProbeLog("[keychain] add status=\(addStatus)")
+        return addStatus
     }
 
     private static func add(query: [String: Any], data: Data) -> OSStatus {

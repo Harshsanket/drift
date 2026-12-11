@@ -17,10 +17,15 @@ if [[ ! -f "$BIN" ]]; then
 fi
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/Drift"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp LICENSE "$APP/Contents/Resources/Licenses/LICENSE"
+cp engine/licenses/* "$APP/Contents/Resources/Licenses/" 2>/dev/null || true
+if [[ -f "ThirdParty/partout/LICENSE" ]]; then
+    cp "ThirdParty/partout/LICENSE" "$APP/Contents/Resources/Licenses/partout-LICENSE"
+fi
 
 # Tunnel helper: bundled alongside the app so HelperLauncher finds it
 # (Bundle.main executable dir lookup) without a .build path dependency.

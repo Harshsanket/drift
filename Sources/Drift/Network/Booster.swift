@@ -22,6 +22,7 @@ final class DownloadCenter {
     /// Eligibility of known downloading torrents, keyed by hash:
     /// count of HTTP web seeds the server reports.
     var boostable: [String: BoostEligibility] = [:]
+    private var autoBoostedHashes: Set<String> = []
 
     private init() {
         for record in DownloadSidecar.storedRecords() {
@@ -75,12 +76,22 @@ final class DownloadCenter {
         guard let real = EngineHolder.shared.current else { return }
         for torrent in torrents {
             let current = boostable[torrent.hash]
-            if let current, Date().timeIntervalSince(current.fresh) < 3600 { continue }
-            let seeds = await real.webSeedURLs(id: torrent.hash)
-            let usable = seeds.filter { TorrentBoostSource.url($0) != nil }
-            boostable[torrent.hash] = BoostEligibility(
-                webSeedCount: usable.count, seeds: Array(usable.prefix(6)), fresh: Date()
-            )
+            let usable: [String]
+            if let current, Date().timeIntervalSince(current.fresh) < 3600 {
+                usable = current.seeds
+            } else {
+                let seeds = await real.webSeedURLs(id: torrent.hash)
+                usable = seeds.filter { TorrentBoostSource.url($0) != nil }
+                boostable[torrent.hash] = BoostEligibility(
+                    webSeedCount: usable.count, seeds: Array(usable.prefix(6)), fresh: Date()
+                )
+            }
+            if BoosterSettings.shared.autoBoostWebSeeds,
+               !usable.isEmpty,
+               !autoBoostedHashes.contains(torrent.hash) {
+                autoBoostedHashes.insert(torrent.hash)
+                startBoost(id: torrent.hash, name: torrent.name)
+            }
         }
     }
 
@@ -149,6 +160,7 @@ final class BoosterSettings {
     /// Master switch for the Connection Booster (piece boosting + direct
     /// downloads); disabled inbound torrents are never touched.
     var enabled: Bool
+    var autoBoostWebSeeds: Bool
 
     var streamCount: Int {
         mode == .auto ? 6 : max(2, min(16, fixedStreams))
@@ -162,12 +174,14 @@ final class BoosterSettings {
             slowModeMbps = decoded.slowModeMbps
             allowCellular = decoded.allowCellular
             enabled = decoded.enabled
+            autoBoostWebSeeds = decoded.autoBoostWebSeeds ?? true
         } else {
             mode = .auto
             fixedStreams = 6
             slowModeMbps = 0
             allowCellular = false
             enabled = true
+            autoBoostWebSeeds = true
         }
     }
 
@@ -177,7 +191,8 @@ final class BoosterSettings {
             fixedStreams: fixedStreams,
             slowModeMbps: slowModeMbps,
             allowCellular: allowCellular,
-            enabled: enabled
+            enabled: enabled,
+            autoBoostWebSeeds: autoBoostWebSeeds
         )
         if let data = try? JSONEncoder().encode(backup) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
@@ -194,6 +209,7 @@ final class BoosterSettings {
         var slowModeMbps: Double
         var allowCellular: Bool
         var enabled: Bool
+        var autoBoostWebSeeds: Bool?
     }
 }
 

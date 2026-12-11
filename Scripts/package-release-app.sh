@@ -35,7 +35,16 @@ grep -q "Build complete" /tmp/drift-release-build.log || {
 
 echo "== assembling $APP =="
 rm -rf "$APP" "$DMG"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
+cp "$BIN" "$APP/Contents/MacOS/Drift"
+cp LICENSE "$APP/Contents/Resources/Licenses/LICENSE"
+cp engine/licenses/* "$APP/Contents/Resources/Licenses/" 2>/dev/null || true
+if [[ -f "ThirdParty/partout/LICENSE" ]]; then
+    cp "ThirdParty/partout/LICENSE" "$APP/Contents/Resources/Licenses/partout-LICENSE"
+fi
+if [[ -f "Resources/AppIcon.icns" ]]; then
+    cp "Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
 cp "$BIN" "$APP/Contents/MacOS/Drift"
 ENGINE="engine/build/drift-engine"
 if [[ -f "$ENGINE" ]]; then

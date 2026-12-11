@@ -75,11 +75,6 @@ enum ConnectionState: Equatable {
         return false
     }
 
-    var version: String? {
-        if case .connected(let version) = self { return version }
-        return nil
-    }
-
     var errorMessage: String? {
         if case .failed(let message) = self { return message }
         return nil
@@ -87,11 +82,9 @@ enum ConnectionState: Equatable {
 
     var label: String {
         switch self {
-        case .disconnected: "Not connected"
-        case .connecting: "Connecting…"
-        case .connected:
-            "Connected — Embedded engine"
-        case .failed: "Not connected"
+        case .disconnected, .connecting: "Starting Drift…"
+        case .connected: "Ready"
+        case .failed: "Torrent service unavailable"
         }
     }
 }
@@ -113,11 +106,10 @@ final class ListViewModel {
     private var lastOrganizersFetch = Date.distantPast
     var searchText = ""
     var detailsCollapsed = true
-    /// 0 = details panel fully hidden, 1 = fully revealed. Driven frame by
-    /// frame by `setDetailsExpanded` so the footer grows smoothly and the
-    /// table viewport (and its stripes) retreat in lockstep with the glass.
+    /// The reveal progress for the floating details surface, between 0 and 1.
     var detailsProgress: CGFloat = 0
-    var footerHeight: CGFloat = 0
+    var reduceDetailsMotion = false
+    @ObservationIgnored weak var dockInteractionView: NSView?
     private var detailsAnimation: Task<Void, Never>?
     var sortOrder: [KeyPathComparator<TorrentSummary>] = []
     var columnCustomization = TableColumnCustomization<TorrentSummary>()
@@ -125,6 +117,7 @@ final class ListViewModel {
     var showCategories = false
     var showTags = false
     var showAddSheet = false
+    var showTorrentCreatorSheet = false
     var commandError: String?
     private var pendingAddSelection: String?
     var showBoostSheet = false
@@ -146,8 +139,7 @@ final class ListViewModel {
     init(
         engine: (any TorrentEngine)? = nil,
         connectionState: ConnectionState = .disconnected,
-        completionMonitor: CompletionMonitor? = .shared,
-        autoConnect: Bool = true
+        completionMonitor: CompletionMonitor? = .shared
     ) {
         self.engine = engine
         self.connectionState = connectionState
@@ -161,39 +153,14 @@ final class ListViewModel {
         LeechGuard.shared.performUnban = { [weak self] ips in
             await self?.removeBannedIPs(ips)
         }
-        NotificationCenter.default.addObserver(
-            forName: .driftSpeedSettingsRequested, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.loadSpeedSettings() }
-        }
-        NotificationCenter.default.addObserver(
-            forName: .driftSpeedSettingsSaved, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.applySpeedSettings() }
-        }
         refresh()
-        if autoConnect, engine == nil, !connectionState.isConnected {
-            Task { await startConnection() }
-        }
     }
 
-    /// Launch flow: the embedded engine is the only backend. The supervisor
-    /// owns reconnects; this wires callbacks and surfaces the first failure.
-    private func startConnection() async {
-        guard !ProcessInfo.processInfo.arguments.contains("--no-auto-connect") else {
-            writeProbeLog("[sync] auto-connect suppressed")
-            return
-        }
-        await connectEngine()
-        if !isConnected {
-            writeProbeLog("[sync] embedded engine unavailable")
-        }
-    }
-
+    /// The supervisor owns reconnects. This wires callbacks and surfaces the first failure.
     func connectEngine() async {
-        let previousVersion = connectionState.version
         connectionState = .connecting
         let embedded = EmbeddedEngine.shared
+        engine = embedded
         embedded.onUpdate = { [weak self] in self?.refresh() }
         embedded.onCommandError = { [weak self] message in
             self?.pendingAddSelection = nil
@@ -205,20 +172,22 @@ final class ListViewModel {
             self.refresh()
             self.selectedIDs = [id]
         }
-        embedded.onConnectionLost = { [weak self] message in
+        embedded.onConnectionLost = { [weak self, weak embedded] message in
+            guard embedded?.isConnected == false else { return }
             self?.handleConnectionLost(message)
         }
+        LeechGuard.shared.startReview(using: embedded)
         do {
             let version = try await embedded.start()
-            engine = embedded
-            LeechGuard.shared.startReview(using: embedded)
+            guard embedded.isConnected else { return }
             detailsCache.removeAll()
             connectionState = .connected(version: version)
             refresh()
             writeProbeLog("[sync] embedded connected")
         } catch {
-            connectionState = previousVersion.map { .connected(version: $0) }
-                ?? .failed(message: error.localizedDescription)
+            if !embedded.isConnected {
+                connectionState = .failed(message: error.localizedDescription)
+            }
             writeProbeLog("[sync] embedded connect failed: \(error.localizedDescription)")
         }
     }
@@ -252,18 +221,12 @@ final class ListViewModel {
         writeProbeLog("[model] collapsed from outside click")
     }
 
-    /// Tweens `detailsProgress` per frame instead of relying on a SwiftUI
-    /// animation: `onGeometryChange` only reports endpoints, so a view-level
-    /// animation would leave the scroll viewport (and the stripes under the
-    /// glass) lagging behind the growing footer. Driving the model value at
-    /// ~60fps makes every layout pass measure a new footer height, which the
-    /// probe turns into the clip inset on the same frame.
     private func setDetailsExpanded(_ expanded: Bool) {
         detailsCollapsed = !expanded
         detailsAnimation?.cancel()
         let target: CGFloat = expanded ? 1 : 0
         let start = detailsProgress
-        guard start != target else {
+        guard !reduceDetailsMotion, start != target else {
             detailsProgress = target
             return
         }
@@ -416,6 +379,22 @@ final class ListViewModel {
             if embedded.isConnected, !connectionState.isConnected {
                 connectionState = .connected(version: "embedded")
             }
+            if let connection = embedded.currentConnection(), speedLimitsConnection !== connection {
+                speedLimitsConnection = connection
+                synchronizeSpeedLimits()
+                Task {
+                    await EngineSettingsStore.shared.synchronize(with: embedded)
+                }
+                WatchedFolderMonitor.shared.start { [weak self] url, options in
+                    self?.confirmAdd(source: .torrentFile(url), options: options)
+                }
+                RSSManager.shared.start { [weak self] source, options in
+                    self?.confirmAdd(source: source, options: options)
+                }
+            }
+        }
+        if SpeedSettings.shared.evaluateSchedule() {
+            synchronizeSpeedLimits()
         }
         completionMonitor?.observe(torrents: torrents)
         reloadOrganizers()
@@ -473,11 +452,16 @@ final class ListViewModel {
         if let info = DownloadCenter.shared.eligibility(for: torrent.id), info.boostable {
             launchBoost(torrent, mirror: nil)
         } else {
-            boostTarget = torrent
-            boostMirrorText = ""
-            showBoostSheet = true
-            writeProbeLog("[booster] mirror requested id=\(torrent.id.prefix(12))")
+            requestBoostMirrorPrompt(for: torrent)
         }
+    }
+
+    func requestBoostMirrorPrompt(for torrent: TorrentSummary) {
+        guard isConnected, torrent.progress < 1 else { return }
+        boostTarget = torrent
+        boostMirrorText = ""
+        showBoostSheet = true
+        writeProbeLog("[booster] mirror requested id=\(torrent.id.prefix(12))")
     }
 
     func confirmBoostMirror() {
@@ -491,6 +475,7 @@ final class ListViewModel {
             writeProbeLog("[booster] mirror rejected: invalid URL")
             return
         }
+        engine?.addWebSeeds(id: torrent.id, urls: [mirror])
         showBoostSheet = false
         launchBoost(torrent, mirror: mirror)
         boostTarget = nil
@@ -696,6 +681,21 @@ final class ListViewModel {
         showAddSheet = false
         pendingAddHandoff = nil
         writeProbeLog("[sheet] submitted add \(summary.id)")
+
+        if case .magnetOrURL(let rawURL) = source {
+            let candidates = TorrentMirrorDiscovery.candidateWebSeeds(sourceURL: rawURL)
+            if !candidates.isEmpty {
+                let targetID = summary.id
+                Task {
+                    try? await Task.sleep(for: .seconds(1.5))
+                    await TorrentMirrorDiscovery.probeAndAttach(
+                        hash: targetID,
+                        candidates: candidates,
+                        engine: engine
+                    )
+                }
+            }
+        }
     }
 
     func handleOSHandoff(_ source: AddSource) {
@@ -734,6 +734,16 @@ final class ListViewModel {
 
     func requestRemoval(_ ids: [String], deleteFiles: Bool = false) {
         guard !ids.isEmpty, isConnected else { return }
+        if !deleteFiles, !AppSettings.shared.confirmDeleteTorrents {
+            pendingRemoval = Set(ids)
+            confirmRemoval(deleteFiles: false)
+            return
+        }
+        if deleteFiles, !AppSettings.shared.confirmDeleteFiles {
+            pendingRemoval = Set(ids)
+            confirmRemoval(deleteFiles: true)
+            return
+        }
         pendingRemoval = Set(ids)
         pendingRemovalDeletesFiles = deleteFiles
         writeProbeLog("[engine] removal requested ids=\(ids.sorted().joined(separator: ","))"
@@ -761,6 +771,7 @@ final class ListViewModel {
 
     private(set) var statistics: EngineStatistics?
     var showStatsPane = false
+    var showRSSPane = false
     var showUpdateSheet = false
 
     // MARK: - Search and statistics panes
@@ -768,13 +779,29 @@ final class ListViewModel {
     private(set) var searchResults: [SearchResult] = []
     private(set) var searchRunning = false
     private(set) var searchQuery = ""
+    var searchDraft = ""
+    var searchSettingsRequest = 0
+    var tunnelSettingsRequest = 0
     private(set) var searchNotice: String?
     private var activeSearchID: Int64?
     private var searchPollTask: Task<Void, Never>?
 
+    func clearTorrentFilters() {
+        searchText = ""
+        activeCategory = nil
+        activeTags.removeAll()
+        selectStatus(.all)
+    }
+
+    func selectStatus(_ filter: StatusFilter) {
+        statusFilter = filter
+        dismissSidebarPanes()
+    }
+
     func dismissSidebarPanes() {
         showStatsPane = false
         showSearchPane = false
+        showRSSPane = false
     }
 
     func toggleStatsPane(_ enabled: Bool) {
@@ -782,9 +809,20 @@ final class ListViewModel {
         selectedIDs.removeAll()
         if enabled {
             showSearchPane = false
+            showRSSPane = false
             refreshStatistics()
         }
         writeProbeLog("[engine] stats pane \(enabled)")
+    }
+
+    func toggleRSSPane(_ enabled: Bool) {
+        showRSSPane = enabled
+        selectedIDs.removeAll()
+        if enabled {
+            showSearchPane = false
+            showStatsPane = false
+        }
+        writeProbeLog("[rss] pane \(enabled)")
     }
 
     // MARK: - Search (A9)
@@ -794,7 +832,10 @@ final class ListViewModel {
     func toggleSearchPane(_ enabled: Bool) {
         showSearchPane = enabled
         selectedIDs.removeAll()
-        if enabled { showStatsPane = false }
+        if enabled {
+            showStatsPane = false
+            showRSSPane = false
+        }
         writeProbeLog("[search] pane \(enabled)")
     }
 
@@ -808,10 +849,11 @@ final class ListViewModel {
         searchNotice = nil
         searchRunning = true
         searchQuery = trimmed
+        searchDraft = trimmed
         searchPollTask = Task {
             guard ExternalSearchSettings.shared.isConfigured else {
                 searchRunning = false
-                searchNotice = "Configure Jackett or Prowlarr in Settings → External Search, then try again."
+                searchNotice = "Configure Jackett or Prowlarr in Settings → Search Provider, then try again."
                 writeProbeLog("[search] external search not configured")
                 return
             }
@@ -861,6 +903,7 @@ final class ListViewModel {
     }
 
     func clearSearchResults() {
+        searchDraft = ""
         searchPollTask?.cancel()
         if let id = activeSearchID { engine?.deleteSearch(id: id) }
         searchResults = []
@@ -878,59 +921,73 @@ final class ListViewModel {
 
     // MARK: - Statistics dialog (A6)
 
+    func applyEngineSettings() async {
+        await EngineSettingsStore.shared.apply(to: engine)
+    }
+
+    func setPluginEnabled(_ enabled: Bool, id: String) {
+        PluginsManager.shared.setEnabled(enabled, id: id, engine: engine)
+    }
+
+    func runPluginAction(id: String) async {
+        await PluginsManager.shared.runAction(id: id, engine: engine)
+    }
+
+    func engineVersionInfo() -> (engine: String, version: String, libtorrent: String, listenPort: Int) {
+        engine?.engineVersionInfo() ?? ("drift-engine", "0.1.0", "unknown", 0)
+    }
+
+    func createTorrent(_ request: CreateTorrentRequest) async throws -> CreateTorrentResult {
+        guard let engine, isConnected else {
+            throw EmbeddedEngineError.notRunning
+        }
+        return try await engine.createTorrent(request)
+    }
+
     func refreshStatistics() {
         statistics = engine?.engineStatistics()
         writeProbeLog("[engine] statistics refreshed")
     }
 
-    func globalDownloadLimit() async -> Int64? {
-        await engine?.globalDownloadLimit()
+    // MARK: - Speed profiles
+
+    private var applyingSpeedLimits = false
+    private var speedLimitsPending = false
+    private weak var speedLimitsConnection: EmbeddedConnection?
+
+    func saveSpeedLimits() {
+        SpeedSettings.shared.saveEdits()
+        synchronizeSpeedLimits()
     }
 
-    func globalUploadLimit() async -> Int64? {
-        await engine?.globalUploadLimit()
+    func toggleAlternativeSpeed() {
+        SpeedSettings.shared.toggleAlternative()
+        synchronizeSpeedLimits()
     }
 
-    func setGlobalDownloadLimit(_ bytesPerSecond: Int64) {
-        guard let engine, isConnected else { return }
-        engine.setGlobalDownloadLimit(bytesPerSecond)
-        writeProbeLog("[engine] setGlobalDownloadLimit \(bytesPerSecond)")
-    }
-
-    func setGlobalUploadLimit(_ bytesPerSecond: Int64) {
-        guard let engine, isConnected else { return }
-        engine.setGlobalUploadLimit(bytesPerSecond)
-        writeProbeLog("[engine] setGlobalUploadLimit \(bytesPerSecond)")
-    }
-
-    // MARK: - Speed preferences (A7)
-
-    private func loadSpeedSettings() {
-        guard let engine, isConnected else { return }
+    func synchronizeSpeedLimits() {
+        guard let embedded = engine as? EmbeddedEngine, embedded.isConnected else { return }
+        speedLimitsPending = true
+        guard !applyingSpeedLimits else { return }
+        applyingSpeedLimits = true
         Task {
-            let dl = await engine.globalDownloadLimit()
-            let up = await engine.globalUploadLimit()
+            defer { applyingSpeedLimits = false }
             let speed = SpeedSettings.shared
-            if let dl { speed.downloadLimit = max(0, dl / 1024) }
-            if let up { speed.uploadLimit = max(0, up / 1024) }
-            speed.loaded = true
-            writeProbeLog(
-                "[settings] speed prefs loaded dl=\(speed.downloadLimit) up=\(speed.uploadLimit)"
-            )
+            while speedLimitsPending, embedded.isConnected {
+                speedLimitsPending = false
+                do {
+                    if let limits = speed.activeLimits {
+                        try await embedded.setGlobalLimits(limits)
+                    } else {
+                        speed.migrate(standard: try await embedded.globalLimits())
+                    }
+                    speed.errorMessage = nil
+                } catch {
+                    speed.errorMessage = "Couldn’t sync transfer limits. Try again when Drift is ready."
+                    writeProbeLog("[settings] speed limits sync failed: \(error.localizedDescription)")
+                }
+            }
         }
-    }
-
-    private func applySpeedSettings() {
-        guard let engine, isConnected else {
-            writeProbeLog("[settings] speed prefs apply skipped (not connected)")
-            return
-        }
-        let speed = SpeedSettings.shared
-        engine.setGlobalDownloadLimit(max(0, speed.downloadLimit) * 1024)
-        engine.setGlobalUploadLimit(max(0, speed.uploadLimit) * 1024)
-        writeProbeLog(
-            "[settings] speed prefs applied dl=\(speed.downloadLimit) up=\(speed.uploadLimit)"
-        )
     }
 
     // MARK: - Lifecycle actions (A1)

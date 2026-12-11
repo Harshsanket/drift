@@ -4,13 +4,16 @@ import AppKit
 
 @main
 struct DriftApp: App {
+    @NSApplicationDelegateAdaptor(DriftAppDelegate.self) private var appDelegate
     @State private var model: ListViewModel
 
     init() {
         Self.cleanupLegacyServerMode()
         let model = ListViewModel()
         _model = State(initialValue: model)
+        appDelegate.model = model
         StatusItemController.shared.install(model: model)
+        Task { await model.connectEngine() }
         // The embedded engine is a child process; stop it explicitly on the
         // normal quit path (its own watchdog reaps it after a crash).
         NotificationCenter.default.addObserver(
@@ -38,7 +41,7 @@ struct DriftApp: App {
         }
         TunnelService.shared.refresh()
         UpdateService.shared.start()
-        // GitHub launch check, gated by the About-card toggle: prompts are
+        // GitHub launch check, gated by the Updates card toggle: prompts are
         // always user-decided (Download and Update / Later), never silent.
         Task { @MainActor in
             await UpdateChecker.shared.checkOnLaunch()
@@ -52,17 +55,19 @@ struct DriftApp: App {
         .defaultSize(width: 1100, height: 700)
         .windowStyle(.hiddenTitleBar)
         .defaultLaunchBehavior(.presented)
+        .commands { DriftCommands(model: model) }
 
         Window("Settings", id: "settings") {
             SettingsView(model: model)
         }
-        .defaultSize(width: 520, height: 460)
-        .windowResizability(.contentSize)
+        .defaultSize(width: 700, height: 700)
+        .windowResizability(.contentMinSize)
 
         Window("Downloads", id: "downloads") {
             DownloadCenterView()
         }
-        .windowResizability(.contentSize)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 470, height: 400)
     }
     /// One-time removal of the deleted qBittorrent-server mode's stored
     /// credentials and defaults. Embedded search and tunnel secrets stay.
@@ -85,4 +90,55 @@ struct DriftApp: App {
         }
     }
 
+}
+
+private struct DriftCommands: Commands {
+    let model: ListViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Button("Add Torrent…") {
+                openWindow(id: "main")
+                model.showAddSheet = true
+            }
+            .keyboardShortcut("o")
+            .disabled(!model.isConnected)
+
+            Button("Create Torrent…") {
+                openWindow(id: "main")
+                model.showTorrentCreatorSheet = true
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(!model.isConnected)
+        }
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") { openWindow(id: "settings") }
+                .keyboardShortcut(",")
+        }
+        CommandGroup(after: .windowArrangement) {
+            Button("Downloads…") { openWindow(id: "downloads") }
+                .keyboardShortcut("d")
+        }
+    }
+}
+
+@MainActor
+final class DriftAppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: ListViewModel?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard AppSettings.shared.confirmExitWhenActive,
+              let model,
+              model.torrents.contains(where: { $0.status == .downloading || $0.status == .seeding }) else {
+            return .terminateNow
+        }
+        let alert = NSAlert()
+        alert.messageText = "Quit Drift?"
+        alert.informativeText = "Torrents are currently transferring. Quitting will pause active downloads and uploads."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Quit")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
 }

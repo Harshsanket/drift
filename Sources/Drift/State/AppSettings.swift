@@ -12,7 +12,7 @@ enum Appearance: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .system: "System"
+        case .system: "Auto"
         case .light: "Light"
         case .dark: "Dark"
         }
@@ -23,6 +23,22 @@ enum Appearance: String, CaseIterable, Identifiable {
         case .system: nil
         case .light: .light
         case .dark: .dark
+        }
+    }
+}
+
+enum TorrentDoubleClickAction: String, CaseIterable, Identifiable {
+    case details
+    case toggleStartStop
+    case openInFinder
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .details: "Show Details Panel"
+        case .toggleStartStop: "Start / Stop Torrent"
+        case .openInFinder: "Open in Finder"
         }
     }
 }
@@ -78,13 +94,65 @@ final class AppSettings {
         }
     }
 
-    /// Sidebar Statistics page on/off (Settings → General). Disabling also
+    /// Sidebar Statistics page on/off (Settings → Tools). Disabling also
     /// closes the pane if it happens to be open.
     var statsEnabled: Bool =
         UserDefaults.standard.object(forKey: "stats.sidebarEnabled") as? Bool ?? true {
         didSet {
             guard oldValue != statsEnabled else { return }
             UserDefaults.standard.set(statsEnabled, forKey: "stats.sidebarEnabled")
+        }
+    }
+
+    var rssEnabled: Bool =
+        UserDefaults.standard.object(forKey: "drift.rss.sidebarEnabled") as? Bool ?? true {
+        didSet {
+            guard oldValue != rssEnabled else { return }
+            UserDefaults.standard.set(rssEnabled, forKey: "drift.rss.sidebarEnabled")
+        }
+    }
+
+    var confirmDeleteTorrents: Bool =
+        UserDefaults.standard.object(forKey: "confirmations.deleteTorrents") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(confirmDeleteTorrents, forKey: "confirmations.deleteTorrents")
+        }
+    }
+
+    var confirmDeleteFiles: Bool =
+        UserDefaults.standard.object(forKey: "confirmations.deleteFiles") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(confirmDeleteFiles, forKey: "confirmations.deleteFiles")
+        }
+    }
+
+    var confirmExitWhenActive: Bool =
+        UserDefaults.standard.object(forKey: "confirmations.exitWhenActive") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(confirmExitWhenActive, forKey: "confirmations.exitWhenActive")
+        }
+    }
+
+    var doubleClickAction: TorrentDoubleClickAction =
+        TorrentDoubleClickAction(
+            rawValue: UserDefaults.standard.string(forKey: "behavior.doubleClickAction") ?? "details"
+        ) ?? .details {
+        didSet {
+            UserDefaults.standard.set(doubleClickAction.rawValue, forKey: "behavior.doubleClickAction")
+        }
+    }
+
+    var runExternalProgramEnabled: Bool =
+        UserDefaults.standard.bool(forKey: "completion.externalProgramEnabled") {
+        didSet {
+            UserDefaults.standard.set(runExternalProgramEnabled, forKey: "completion.externalProgramEnabled")
+        }
+    }
+
+    var externalProgramCommand: String =
+        UserDefaults.standard.string(forKey: "completion.externalProgramCommand") ?? "" {
+        didSet {
+            UserDefaults.standard.set(externalProgramCommand, forKey: "completion.externalProgramCommand")
         }
     }
 

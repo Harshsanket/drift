@@ -4,6 +4,7 @@ import AppKit
 
 struct TorrentListView: View {
     @Bindable var model: ListViewModel
+    let dockClearance: CGFloat
 
     var body: some View {
         Table(
@@ -30,58 +31,12 @@ struct TorrentListView: View {
         // row at the wrong pitch. Disable it and let the probe own striping.
         .alternatingRowBackgrounds(.disabled)
         .background {
-            TorrentTableProbeView(model: model)
-        }
-        // Keyboard parity with qB: space toggles stop/resume for the
-        // selection, delete removes it. Hidden buttons keep the shortcuts
-        // available from the window's key state without visual noise.
-        .background {
-            VStack(spacing: 0) {
-                Button("Toggle Selected") { model.toggleSelectedPlayback() }
-                    .keyboardShortcut(.space, modifiers: [])
-                Button("Remove Selected") {
-                    model.requestRemoval(Array(model.selectedIDs))
-                }
-                .keyboardShortcut(.delete, modifiers: [])
-            }
-            .frame(width: 0, height: 0)
-            .opacity(0)
-        }
-        .onChange(of: model.footerHeight) { _, _ in
-            // Track the animated footer per frame so the scroll viewport
-            // (and the stripes) retreats with the growing glass panel
-            // instead of being caught underneath it.
-            TorrentTableProbe.configureNow()
+            TorrentTableProbeView(model: model, dockClearance: dockClearance)
         }
         .overlay {
             if model.filtered.isEmpty {
-                Group {
-                    if model.isConnected {
-                        ContentUnavailableView {
-                            Label("No Torrents", systemImage: "tray")
-                        } description: {
-                            Text(model.searchText.isEmpty
-                                 ? "Add a magnet link or .torrent file to get started"
-                                 : "No torrents match “\(model.searchText)”")
-                        }
-                    } else {
-                        ContentUnavailableView {
-                            Label("Not Connected", systemImage: "bolt.horizontal.circle")
-                        } description: {
-                            Text(model.connectionState.label)
-                        } actions: {
-                            Button("Open Settings…") {
-                                WindowOpener.openSettings?()
-                            }
-                        }
-                    }
-                }
-                // Keep the empty state clear of the floating footer. This pads
-                // only the overlay — padding the Table itself would shrink the
-                // backing scroll view and strand the horizontal scrollbar above
-                // the footer instead of letting it ride the window's bottom
-                // edge, below the info bar.
-                .padding(.bottom, model.footerHeight)
+                emptyState
+                    .padding(.bottom, dockClearance)
             }
         }
         .alert(
@@ -129,6 +84,39 @@ struct TorrentListView: View {
             }
             Button("Cancel", role: .cancel) {
                 model.cancelDialog()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if model.isConnected {
+            if model.torrents.isEmpty {
+                ContentUnavailableView {
+                    Label("No Torrents", systemImage: "tray")
+                } description: {
+                    Text("Add a magnet link or .torrent file to get started.")
+                } actions: {
+                    Button("Add Torrent…") { model.showAddSheet = true }
+                }
+            } else {
+                ContentUnavailableView {
+                    Label("No Matching Torrents", systemImage: "line.3.horizontal.decrease")
+                } description: {
+                    Text("Try a different search or clear the active filters.")
+                } actions: {
+                    Button("Clear Filters", action: model.clearTorrentFilters)
+                }
+            }
+        } else if model.connectionState == .connecting {
+            ProgressView("Starting the torrent engine…")
+        } else {
+            ContentUnavailableView {
+                Label("Engine Unavailable", systemImage: "bolt.horizontal.circle")
+            } description: {
+                Text(model.connectionState.label)
+            } actions: {
+                Button("Open Settings…") { WindowOpener.openSettings?() }
             }
         }
     }
@@ -189,6 +177,26 @@ private extension View {
             .padding(.vertical, DesignSystem.Metrics.tableCellVPad)
             .contextMenu {
                 TorrentRowMenu(model: model, torrent: torrent)
+            }
+            .onTapGesture(count: 2) {
+                switch AppSettings.shared.doubleClickAction {
+                case .details:
+                    model.selectedIDs = [torrent.id]
+                    model.openDetails()
+                case .toggleStartStop:
+                    if torrent.status == .stopped {
+                        model.startTorrents([torrent.id])
+                    } else {
+                        model.stopTorrents([torrent.id])
+                    }
+                case .openInFinder:
+                    let target = (torrent.savePath as NSString).appendingPathComponent(torrent.name)
+                    if FileManager.default.fileExists(atPath: target) {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
+                    } else if !torrent.savePath.isEmpty {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: torrent.savePath))
+                    }
+                }
             }
     }
 }
@@ -317,6 +325,26 @@ private struct TorrentCellView: View {
             .padding(.vertical, DesignSystem.Metrics.tableCellVPad)
             .contextMenu {
                 TorrentRowMenu(model: model, torrent: torrent)
+            }
+            .onTapGesture(count: 2) {
+                switch AppSettings.shared.doubleClickAction {
+                case .details:
+                    model.selectedIDs = [torrent.id]
+                    model.openDetails()
+                case .toggleStartStop:
+                    if torrent.status == .stopped {
+                        model.startTorrents([torrent.id])
+                    } else {
+                        model.stopTorrents([torrent.id])
+                    }
+                case .openInFinder:
+                    let target = (torrent.savePath as NSString).appendingPathComponent(torrent.name)
+                    if FileManager.default.fileExists(atPath: target) {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
+                    } else if !torrent.savePath.isEmpty {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: torrent.savePath))
+                    }
+                }
             }
     }
 }
@@ -527,6 +555,16 @@ private struct TorrentBoostMenu: View {
             model.requestBoost(for: torrent)
         } label: {
             Label(menuLabel, systemImage: "bolt.horizontal")
+        }
+        .disabled(
+            !model.isConnected
+                || !BoosterSettings.shared.enabled
+                || torrent.progress >= 1
+        )
+        Button {
+            model.requestBoostMirrorPrompt(for: torrent)
+        } label: {
+            Label("Add Web Seed / Mirror…", systemImage: "link.badge.plus")
         }
         .disabled(
             !model.isConnected

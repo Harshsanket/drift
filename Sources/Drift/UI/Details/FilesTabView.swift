@@ -12,6 +12,7 @@ struct FilesTabView: View {
             Table(rows) {
                 TableColumn("Name") { row in
                     Text(row.name)
+                        .help(row.name)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -50,13 +51,13 @@ struct FilesTabView: View {
                             .background(Capsule().fill(.quaternary))
                             .foregroundStyle(row.priority == .ignored ? .tertiary : .secondary)
                     }
-                    .menuIndicator(.hidden)
+                    .accessibilityLabel("Priority for \(row.name)")
+                    .accessibilityValue(row.priority.rawValue)
                     .fixedSize()
                 }
                 .width(90)
             }
             .scrollContentBackground(.hidden)
-            .frame(height: 190)
         }
     }
 }

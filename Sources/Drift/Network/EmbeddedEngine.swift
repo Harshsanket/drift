@@ -125,6 +125,13 @@ final class EmbeddedStore: @unchecked Sendable {
         return statsValue
     }
 
+    func updateStatistics(_ raw: [String: Any]) {
+        let next = Self.statistics(raw)
+        lock.lock()
+        statsValue = next
+        lock.unlock()
+    }
+
     func summaries() -> [TorrentSummary] {
         lock.lock()
         defer { lock.unlock() }
@@ -179,12 +186,54 @@ final class EmbeddedStore: @unchecked Sendable {
             received: int(json["received"]),
             sent: int(json["sent"]),
             wasted: int(json["wasted"]),
-            receivedAllTime: int(json["receivedAllTime"]),
-            sentAllTime: int(json["sentAllTime"]),
             globalRatio: double(json["globalRatio"]),
             freeSpaceOnDisk: int(json["freeSpaceOnDisk"]),
             downloadSpeed: int(json["downloadSpeed"]),
-            uploadSpeed: int(json["uploadSpeed"])
+            uploadSpeed: int(json["uploadSpeed"]),
+            allTimeDownload: int(json["allTimeDownload"]),
+            allTimeUpload: int(json["allTimeUpload"]),
+            totalFailedBytes: int(json["totalFailedBytes"]),
+            totalRedundantBytes: int(json["totalRedundantBytes"]),
+            totalSeeds: int(json["totalSeeds"]),
+            totalLeeches: int(json["totalLeeches"]),
+            totalSize: int(json["totalSize"]),
+            totalRemaining: int(json["totalRemaining"]),
+            uptimeSeconds: int(json["uptimeSeconds"]),
+            listenPort: Int(int(json["listenPort"])),
+            payloadDownload: int(json["payloadDownload"]),
+            payloadUpload: int(json["payloadUpload"]),
+            protocolOverheadDown: int(json["protocolOverheadDown"]),
+            protocolOverheadUp: int(json["protocolOverheadUp"]),
+            trackerDownload: int(json["trackerDownload"]),
+            trackerUpload: int(json["trackerUpload"]),
+            hasIncomingConnections: bool(json["hasIncomingConnections"]),
+            peersConnected: int(json["peersConnected"]),
+            peersHalfOpen: int(json["peersHalfOpen"]),
+            peersTCP: int(json["peersTCP"]),
+            peersUTP: int(json["peersUTP"]),
+            peersBanned: int(json["peersBanned"]),
+            peersBannedHash: int(json["peersBannedHash"]),
+            unchokeSlots: int(json["unchokeSlots"]),
+            dhtNodes: int(json["dhtNodes"]),
+            dhtTorrents: int(json["dhtTorrents"]),
+            dhtBytesIn: int(json["dhtBytesIn"]),
+            dhtBytesOut: int(json["dhtBytesOut"]),
+            diskQueuedBytes: int(json["diskQueuedBytes"]),
+            diskQueuedJobs: int(json["diskQueuedJobs"]),
+            diskReadOps: int(json["diskReadOps"]),
+            diskWriteOps: int(json["diskWriteOps"]),
+            diskBlocksRead: int(json["diskBlocksRead"]),
+            diskBlocksWritten: int(json["diskBlocksWritten"]),
+            diskFilePoolHits: int(json["diskFilePoolHits"]),
+            diskFilePoolMisses: int(json["diskFilePoolMisses"]),
+            dhtEnabled: json["dhtEnabled"] != nil ? bool(json["dhtEnabled"]) : true,
+            lsdEnabled: json["lsdEnabled"] != nil ? bool(json["lsdEnabled"]) : true,
+            pexEnabled: json["pexEnabled"] != nil ? bool(json["pexEnabled"]) : true,
+            upnpEnabled: bool(json["upnpEnabled"]),
+            natpmpEnabled: bool(json["natpmpEnabled"]),
+            anonymousMode: bool(json["anonymousMode"]),
+            encryptionMode: string(json["encryptionMode"]) ?? "prefer",
+            proxyType: string(json["proxyType"]) ?? "none"
         )
     }
 
@@ -581,6 +630,9 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     private var stopping = false
     private var connected = false
     private var version = "embedded"
+    private var reportedEngineVersion = "0.1.0"
+    private var reportedLibtorrentVersion = "unknown"
+    private var reportedListenPort = 0
     private var readyWaiters: [CheckedContinuation<String, Error>] = []
     private var startError: Error?
     private static let maxTorrentMetadataBytes = 20 * 1024 * 1024
@@ -719,8 +771,15 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
                     throw EmbeddedEngineError.protocolVersion(protocolVersion)
                 }
                 let libtorrent = hello.raw["libtorrent"] as? String ?? "unknown"
+                let engineVer = hello.raw["engineVersion"] as? String ?? "0.1.0"
+                let listenPort = (hello.raw["listenPort"] as? NSNumber)?.intValue ?? 0
                 backoff = 1
-                markConnected(connection, libtorrent: libtorrent)
+                markConnected(
+                    connection,
+                    engineVersion: engineVer,
+                    libtorrent: libtorrent,
+                    listenPort: listenPort
+                )
                 try await refresh(using: connection)
 
                 let heartbeat = Task { [weak self] in
@@ -749,17 +808,31 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    private func markConnected(_ connection: EmbeddedConnection, libtorrent: String) {
+    private func markConnected(
+        _ connection: EmbeddedConnection,
+        engineVersion: String,
+        libtorrent: String,
+        listenPort: Int
+    ) {
         stateLock.lock()
         self.connection = connection
         connected = true
+        reportedEngineVersion = engineVersion
+        reportedLibtorrentVersion = libtorrent
+        reportedListenPort = listenPort
         startError = nil
         let waiters = readyWaiters
         readyWaiters.removeAll()
         stateLock.unlock()
-        writeProbeLog("[embedded] connected libtorrent=\(libtorrent)")
+        writeProbeLog("[embedded] connected engine=\(engineVersion) libtorrent=\(libtorrent) port=\(listenPort)")
         for waiter in waiters { waiter.resume(returning: version) }
         notifyUpdate()
+    }
+
+    func engineVersionInfo() -> (engine: String, version: String, libtorrent: String, listenPort: Int) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return ("drift-engine", reportedEngineVersion, reportedLibtorrentVersion, reportedListenPort)
     }
 
     private func markDisconnected(_ error: Error?) {
@@ -777,9 +850,10 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             if let error {
                 for waiter in waiters { waiter.resume(throwing: error) }
             }
-        } else if let error {
-            writeProbeLog("[embedded] disconnected: \(error.localizedDescription)")
-            notifyConnectionLost(error.localizedDescription)
+        } else if !isStopping() {
+            let message = error?.localizedDescription ?? "The torrent service stopped responding."
+            writeProbeLog("[embedded] disconnected: \(message)")
+            notifyConnectionLost(message)
         }
     }
 
@@ -1389,45 +1463,77 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         _ = try? await request(["op": "unban_ips", "ips": ips])
     }
 
-    func setGlobalDownloadLimit(_ bytesPerSecond: Int64) {
-        Task { [weak self] in
-            _ = try? await self?.request([
-                "op": "set_limits",
-                "download": max(0, bytesPerSecond),
-            ])
+    func globalLimits() async throws -> SpeedSettings.Limits {
+        let response = try await request(["op": "limits"])
+        guard let download = (response["download"] as? NSNumber)?.int64Value,
+              let upload = (response["upload"] as? NSNumber)?.int64Value else {
+            throw EmbeddedEngineError.protocolError("Invalid transfer limits")
+        }
+        return SpeedSettings.Limits(download: download, upload: upload)
+    }
+
+    func setGlobalLimits(_ limits: SpeedSettings.Limits) async throws {
+        let response = try await request([
+            "op": "set_limits",
+            "download": limits.download,
+            "upload": limits.upload,
+        ])
+        guard response["ok"] as? Bool == true else {
+            throw EmbeddedEngineError.protocolError("Could not apply transfer limits")
         }
     }
 
-    func setGlobalUploadLimit(_ bytesPerSecond: Int64) {
-        Task { [weak self] in
-            _ = try? await self?.request([
-                "op": "set_limits",
-                "upload": max(0, bytesPerSecond),
-            ])
+    func sessionSettings() async throws -> SessionSettingsPayload {
+        let response = try await request(["op": "get_session_settings"])
+        guard let rawSettings = response["settings"] as? [String: Any] else {
+            throw EmbeddedEngineError.protocolError("Invalid session settings payload")
         }
+        let data = try JSONSerialization.data(withJSONObject: rawSettings)
+        return try JSONDecoder().decode(SessionSettingsPayload.self, from: data)
     }
 
-    func globalDownloadLimit() async -> Int64? {
-        guard let response = try? await request(["op": "limits"]) else { return nil }
-        return (response["download"] as? NSNumber)?.int64Value
-    }
-
-    func globalUploadLimit() async -> Int64? {
-        guard let response = try? await request(["op": "limits"]) else { return nil }
-        return (response["upload"] as? NSNumber)?.int64Value
-    }
-
-    /// Manual recovery surface for Settings; the supervisor also restarts on
-    /// crash/hang automatically.
-    func restart() async -> Bool {
-        await stop()
-        do {
-            _ = try await start()
-            return true
-        } catch {
-            writeProbeLog("[embedded] restart failed: \(error.localizedDescription)")
-            return false
+    func updateSessionSettings(_ settings: SessionSettingsPayload) async throws -> SessionSettingsPayload {
+        let data = try JSONEncoder().encode(settings)
+        let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        let response = try await request([
+            "op": "set_session_settings",
+            "settings": dict,
+        ])
+        guard let rawSettings = response["settings"] as? [String: Any] else {
+            throw EmbeddedEngineError.protocolError("Invalid session settings response")
         }
+        let responseData = try JSONSerialization.data(withJSONObject: rawSettings)
+        let updated = try JSONDecoder().decode(SessionSettingsPayload.self, from: responseData)
+        if let statsRaw = response["stats"] as? [String: Any] {
+            store.updateStatistics(statsRaw)
+        }
+        stateLock.withLock {
+            reportedListenPort = updated.listenPort
+        }
+        notifyUpdate()
+        return updated
+    }
+
+    func createTorrent(_ req: CreateTorrentRequest) async throws -> CreateTorrentResult {
+        let response = try await request([
+            "op": "create_torrent",
+            "sourcePath": req.sourcePath,
+            "outputPath": req.outputPath,
+            "pieceSize": req.pieceSize,
+            "isPrivate": req.isPrivate,
+            "startSeeding": req.startSeeding,
+            "comment": req.comment,
+            "trackers": req.trackers,
+            "webSeeds": req.webSeeds,
+        ])
+        guard response["ok"] as? Bool == true else {
+            throw EmbeddedEngineError.commandRejected(response["message"] as? String ?? "Could not create torrent")
+        }
+        refreshSoon()
+        return CreateTorrentResult(
+            outputPath: response["outputPath"] as? String ?? req.outputPath,
+            torrentID: response["id"] as? String
+        )
     }
 
     struct ImportResult: Sendable {

@@ -21,39 +21,25 @@ struct DetailsPanelView: View {
 
                 Spacer()
 
-                HStack(spacing: DesignSystem.Spacing.xs) {
-                    actionButton(
-                        "Boost",
-                        systemImage: "bolt.horizontal.fill",
-                        help: boostHelp,
-                        disabled: !canBoost
-                    ) {
-                        boost()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: DesignSystem.Spacing.xs) {
+                        actionButton("Boost", systemImage: "bolt.horizontal.fill", help: boostHelp,
+                                     disabled: !canBoost, action: boost)
+                        actionButton("Open in Finder", systemImage: "folder", help: "Open in Finder",
+                                     disabled: !canOpenInFinder, action: openInFinder)
+                        removalMenu
                     }
-                    actionButton(
-                        "Remove",
-                        systemImage: "trash",
-                        help: "Remove Torrent…",
-                        disabled: !canModify
-                    ) {
-                        requestRemoval(deleteFiles: false)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Menu {
+                        Button("Boost", action: boost).disabled(!canBoost)
+                        Button("Open in Finder", action: openInFinder).disabled(!canOpenInFinder)
+                        Divider()
+                        removalActions
+                    } label: {
+                        Label("Actions", systemImage: "ellipsis.circle")
                     }
-                    actionButton(
-                        "Delete Files",
-                        systemImage: "trash.slash",
-                        help: "Remove Torrent and Delete Files…",
-                        disabled: !canModify
-                    ) {
-                        requestRemoval(deleteFiles: true)
-                    }
-                    actionButton(
-                        "Finder",
-                        systemImage: "folder",
-                        help: "Open in Finder",
-                        disabled: model.selectedTorrent?.savePath.isEmpty ?? true
-                    ) {
-                        openInFinder()
-                    }
+                    .controlSize(.small)
                 }
             }
             .padding(.bottom, DesignSystem.Spacing.sm)
@@ -75,7 +61,7 @@ struct DetailsPanelView: View {
 
     private func pill(_ tab: DetailTab) -> some View {
         let active = model.selectedTab == tab
-        let enabled = model.selectedDetails != nil
+        let enabled = model.selectedTorrent != nil
 
         return Button {
             model.selectedTab = tab
@@ -96,14 +82,40 @@ struct DetailsPanelView: View {
                 .foregroundStyle(
                     active ? AnyShapeStyle(DesignSystem.Palette.accent) : AnyShapeStyle(.secondary)
                 )
-                .modifier(ActiveGlass(active: active))
                 .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .help(tab.label)
-        .accessibilityLabel(tab.label)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var removalMenu: some View {
+        Menu {
+            removalActions
+        } label: {
+            Label("Remove", systemImage: "trash")
+        }
+        .controlSize(.small)
+        .disabled(!canModify)
+    }
+
+    @ViewBuilder
+    private var removalActions: some View {
+        Button(model.selectedIDs.count > 1 ? "Remove Selected Torrents…" : "Remove Torrent…",
+               role: .destructive) {
+            requestRemoval(deleteFiles: false)
+        }
+        .disabled(!canModify)
+        Button("Remove and Delete Files…", role: .destructive) {
+            requestRemoval(deleteFiles: true)
+        }
+        .disabled(!canModify)
+    }
+
+    private var canOpenInFinder: Bool {
+        model.selectedIDs.count == 1 && model.selectedTorrent?.savePath.isEmpty == false
     }
 
     private var canModify: Bool {
@@ -118,7 +130,8 @@ struct DetailsPanelView: View {
     }
 
     private var canBoost: Bool {
-        guard let torrent = model.selectedTorrent,
+        guard model.selectedIDs.count == 1,
+              let torrent = model.selectedTorrent,
               BoosterSettings.shared.enabled,
               model.isConnected,
               boostTask == nil
@@ -133,6 +146,7 @@ struct DetailsPanelView: View {
         guard let torrent = model.selectedTorrent else {
             return "Select a torrent to boost"
         }
+        if model.selectedIDs.count > 1 { return "Select a single torrent to boost" }
         if !model.isConnected { return "Not connected" }
         if boostTask != nil { return "Boosting…" }
         guard let info = downloads.eligibility(for: torrent.id), info.boostable else {
@@ -189,11 +203,17 @@ struct DetailsPanelView: View {
         Group {
             if let details = model.selectedDetails {
                 tabContent(details)
+            } else if model.selectedTorrent == nil {
+                DetailsEmptyState(title: "Select a torrent to see its details", systemImage: "cursor.arrow")
+            } else if model.isConnected {
+                ProgressView("Loading torrent details…")
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                DetailsEmptyState(title: "No torrent selected", systemImage: "cursor.arrow")
+                DetailsEmptyState(title: "Torrent details are unavailable", systemImage: "bolt.horizontal.circle")
             }
         }
-        .frame(height: 190)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder
@@ -217,18 +237,6 @@ struct DetailsPanelView: View {
             FilesTabView(rows: details.files) { row, priority in
                 model.setFilePriority(file: row, priority: priority)
             }
-        }
-    }
-}
-
-private struct ActiveGlass: ViewModifier {
-    let active: Bool
-
-    func body(content: Content) -> some View {
-        if active {
-            content.glassEffect(.regular, in: Capsule(style: .continuous))
-        } else {
-            content
         }
     }
 }

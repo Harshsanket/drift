@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Drift
@@ -125,8 +126,55 @@ private func connectedModel() -> ListViewModel {
 @MainActor
 @Suite("ListViewModel")
 struct ListViewModelTests {
+    @Test func torrentShortcutsRequireTableFocus() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 300, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try #require(window.contentView)
+        let model = connectedModel()
+        let probe = TorrentTableProbe()
+        let table = NSTableView(frame: CGRect(x: 0, y: 30, width: 300, height: 170))
+        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name")))
+        let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 150, height: 25))
+        content.addSubview(probe)
+        content.addSubview(table)
+        content.addSubview(field)
+        probe.model = model
+        probe.observedTable = table
+        model.selectedIDs = ["a"]
+
+        func key(_ text: String, code: UInt16) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: text,
+                charactersIgnoringModifiers: text, isARepeat: false, keyCode: code
+            ))
+        }
+
+        let space = try key(" ", code: 49)
+        let delete = try key("\u{7F}", code: 51)
+        try #require(space.window === window)
+        try #require(window.makeFirstResponder(field))
+        #expect(!probe.handleTableShortcut(space))
+        #expect(!probe.handleTableShortcut(delete))
+        #expect(model.pendingRemoval == nil)
+
+        try #require(window.makeFirstResponder(table))
+        try #require(window.firstResponder === table)
+        #expect(probe.handleTableShortcut(space))
+        #expect(model.torrents.first(where: { $0.id == "a" })?.status == .stopped)
+        #expect(probe.handleTableShortcut(delete))
+        #expect(model.pendingRemoval == ["a"])
+    }
+
     @Test func disconnectedModelHasNoTorrentsAndNoActions() {
-        let model = ListViewModel(completionMonitor: nil, autoConnect: false)
+        let model = ListViewModel(completionMonitor: nil)
         #expect(model.torrents.isEmpty)
         #expect(!model.isConnected)
         #expect(!model.canPauseAll)
@@ -151,6 +199,18 @@ struct ListViewModelTests {
         #expect(model.filtered.count == 3)
         model.statusFilter = .all
         #expect(model.filtered.count == torrents.count)
+    }
+
+    @Test func selectingTheCurrentStatusDismissesSearchAndKeepsTheDraft() {
+        let model = connectedModel()
+        model.searchDraft = "unfinished query"
+        model.toggleSearchPane(true)
+
+        model.selectStatus(.all)
+
+        #expect(model.statusFilter == .all)
+        #expect(!model.showSearchPane)
+        #expect(model.searchDraft == "unfinished query")
     }
 
     @Test func pauseResumeEligibility() {

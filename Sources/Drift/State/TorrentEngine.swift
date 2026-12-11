@@ -51,11 +51,13 @@ protocol TorrentEngine: Sendable {
     func unbanIPs(_ ips: [String]) async
 
     // Global transfer controls (A6)
-    func globalDownloadLimit() async -> Int64?
-    func globalUploadLimit() async -> Int64?
-    func setGlobalDownloadLimit(_ bytesPerSecond: Int64)
-    func setGlobalUploadLimit(_ bytesPerSecond: Int64)
     func engineStatistics() -> EngineStatistics?
+
+    // Session settings & torrent creator
+    func engineVersionInfo() -> (engine: String, version: String, libtorrent: String, listenPort: Int)
+    func sessionSettings() async throws -> SessionSettingsPayload
+    func updateSessionSettings(_ settings: SessionSettingsPayload) async throws -> SessionSettingsPayload
+    func createTorrent(_ request: CreateTorrentRequest) async throws -> CreateTorrentResult
 
     // Booster support (embedded engine)
     func torrentExportData(id: String) async throws -> Data
@@ -116,11 +118,15 @@ extension TorrentEngine {
     func unbanIPs(_ ips: [String]) async {}
 
     // Global transfer controls (A6)
-    func globalDownloadLimit() async -> Int64? { nil }
-    func globalUploadLimit() async -> Int64? { nil }
-    func setGlobalDownloadLimit(_ bytesPerSecond: Int64) {}
-    func setGlobalUploadLimit(_ bytesPerSecond: Int64) {}
     func engineStatistics() -> EngineStatistics? { nil }
+    func engineVersionInfo() -> (engine: String, version: String, libtorrent: String, listenPort: Int) {
+        ("drift-engine", "0.1.0", "unknown", 0)
+    }
+    func sessionSettings() async throws -> SessionSettingsPayload { SessionSettingsPayload() }
+    func updateSessionSettings(_ settings: SessionSettingsPayload) async throws -> SessionSettingsPayload { settings }
+    func createTorrent(_ request: CreateTorrentRequest) async throws -> CreateTorrentResult {
+        throw BoostError.unsupported("Torrent creation is not supported by this engine")
+    }
     func torrentExportData(id: String) async throws -> Data {
         throw BoostError.metaBad("engine does not export torrent metadata")
     }

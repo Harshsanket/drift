@@ -20,14 +20,15 @@ struct UpdatePromptSheet: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 HStack {
-                    Button("Update now") {
+                    Spacer()
+                    Button("Later", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    Button("Update Now") {
                         UpdateService.shared.install()
                         dismiss()
                     }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    Button("Later", role: .cancel) {
-                        dismiss()
-                    }
                 }
                 .padding(.top, 4)
             case .checking:

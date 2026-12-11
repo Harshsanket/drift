@@ -25,6 +25,7 @@ struct PeersTabView: View {
 
                 TableColumn("Client") { row in
                     Text(row.client)
+                        .help(row.client)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -76,7 +77,6 @@ struct PeersTabView: View {
                 .width(70)
             }
             .scrollContentBackground(.hidden)
-            .frame(height: 190)
             .contextMenu {
                 Button("Ban Permanently", systemImage: "person.fill.xmark") {
                     ban(selectedRows)

@@ -39,24 +39,54 @@ final class CompletionMonitor {
     }
 
     private func notifyCompletions(_ torrents: [TorrentSummary]) {
-        guard AppSettings.shared.completionNotifications else {
-            lastStatuses = [String: TorrentStatus](
-                uniqueKeysWithValues: torrents.map { ($0.id, $0.status) }
-            )
-            return
-        }
+        let notifyEnabled = AppSettings.shared.completionNotifications
+        let scriptEnabled = AppSettings.shared.runExternalProgramEnabled
+        let scriptCommand = AppSettings.shared.externalProgramCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+
         for torrent in torrents {
             let previous = lastStatuses[torrent.id]
             lastStatuses[torrent.id] = torrent.status
             let wasIncomplete = previous.map { !$0.isDone } ?? false
             let nowComplete = torrent.status.isDone && torrent.progress >= 1
             guard wasIncomplete, nowComplete else { continue }
-            sendCompletion(torrent)
+            if notifyEnabled {
+                sendCompletion(torrent)
+            }
+            if scriptEnabled, !scriptCommand.isEmpty {
+                Self.runExternalProgram(command: scriptCommand, torrent: torrent)
+            }
         }
         // Drop entries for removed torrents.
         if lastStatuses.count > torrents.count + 32 {
             let ids = Set(torrents.map(\.id))
             lastStatuses = lastStatuses.filter { ids.contains($0.key) }
+        }
+    }
+
+    static func expandCommand(_ template: String, torrent: TorrentSummary) -> String {
+        let contentPath = (torrent.savePath as NSString).appendingPathComponent(torrent.name)
+        let shellEscape: (String) -> String = { raw in
+            "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        return template
+            .replacingOccurrences(of: "%N", with: shellEscape(torrent.name))
+            .replacingOccurrences(of: "%F", with: shellEscape(contentPath))
+            .replacingOccurrences(of: "%R", with: shellEscape(torrent.savePath))
+            .replacingOccurrences(of: "%D", with: shellEscape(torrent.savePath))
+            .replacingOccurrences(of: "%L", with: shellEscape(torrent.category ?? ""))
+            .replacingOccurrences(of: "%G", with: shellEscape(torrent.tags.joined(separator: ",")))
+            .replacingOccurrences(of: "%I", with: shellEscape(torrent.id))
+            .replacingOccurrences(of: "%Z", with: String(torrent.size))
+    }
+
+    private static func runExternalProgram(command: String, torrent: TorrentSummary) {
+        let expanded = expandCommand(command, torrent: torrent)
+        writeProbeLog("[polish] running completion program for \(torrent.name)")
+        Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-c", expanded]
+            try? proc.run()
         }
     }
 

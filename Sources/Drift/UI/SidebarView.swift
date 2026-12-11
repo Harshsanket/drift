@@ -1,59 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
 
-enum SidebarWidthPreference: PreferenceKey {
-    static let defaultValue: CGFloat = 210
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct SidebarView: View {
     @Bindable var model: ListViewModel
+    let onNavigate: () -> Void
 
     var body: some View {
-        List(selection: $model.statusFilter) {
+        List {
             searchSection
             statusSection
             if model.showCategories { categoriesSection }
             if model.showTags { tagsSection }
-            if AppSettings.shared.statsEnabled { toolsSection }
+            if AppSettings.shared.statsEnabled || AppSettings.shared.rssEnabled {
+                toolsSection
+            }
         }
         .listStyle(.sidebar)
-        .focusable(false)
         .onChange(of: AppSettings.shared.statsEnabled) { _, enabled in
             if !enabled, model.showStatsPane {
                 model.toggleStatsPane(false)
             }
         }
-        .onChange(of: model.statusFilter) { _, _ in
-            model.dismissSidebarPanes()
-        }
-        .simultaneousGesture(TapGesture().onEnded {
-            model.collapseDetailsFromOutsideClick()
-        })
-        // Real translucency: the window is non-opaque (TransparentWindowAttachment)
-        // and this blur samples what is behind it, so the wallpaper reads through.
-        // The blur also reaches up behind the traffic lights so the material is
-        // continuous through the titlebar strip.
-        .scrollContentBackground(.hidden)
-        .background {
-            BehindWindowBlur()
-                .ignoresSafeArea(edges: .top)
-        }
-        .background {
-            GeometryReader { geo in
-                Color.clear
-                    .preference(key: SidebarWidthPreference.self, value: geo.size.width)
+        .onChange(of: AppSettings.shared.rssEnabled) { _, enabled in
+            if !enabled, model.showRSSPane {
+                model.toggleRSSPane(false)
             }
         }
+        .scrollContentBackground(.hidden)
     }
 
     @ViewBuilder
     private var searchSection: some View {
         Section {
             searchRow(selected: model.showSearchPane) {
-                model.toggleSearchPane(!model.showSearchPane)
+                navigate { model.toggleSearchPane(!model.showSearchPane) }
             }
             .padding(.vertical, 3)
         }
@@ -63,22 +43,35 @@ struct SidebarView: View {
     private var statusSection: some View {
         Section("Status") {
             ForEach(StatusFilter.sidebarCases) { filter in
-                Label {
-                    HStack {
-                        Text(filter.label)
-                        Spacer()
-                        Text("\(model.count(for: filter))")
-                            .foregroundStyle(.tertiary)
-                            .monospacedDigit()
+                let selected = !model.showSearchPane && !model.showStatsPane && !model.showRSSPane && model.statusFilter == filter
+                Button {
+                    navigate { model.selectStatus(filter) }
+                } label: {
+                    Label {
+                        HStack {
+                            Text(filter.label)
+                            Spacer()
+                            Text("\(model.count(for: filter))")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    } icon: {
+                        Image(systemName: filter.systemImage)
+                            .foregroundStyle(filter.tint)
                     }
-                } icon: {
-                    Image(systemName: filter.systemImage)
-                        .foregroundStyle(filter.tint)
+                    .padding(.horizontal, DesignSystem.Spacing.sm)
+                    .padding(.vertical, DesignSystem.Spacing.xs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .tag(filter)
-                .simultaneousGesture(TapGesture().onEnded {
-                    model.dismissSidebarPanes()
-                })
+                .buttonStyle(.plain)
+                .listRowBackground(selected
+                    ? RoundedRectangle(cornerRadius: DesignSystem.Radius.md)
+                        .fill(Color.accentColor.opacity(0.2))
+                        .padding(.horizontal, DesignSystem.Spacing.sm)
+                    : nil)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("sidebar.status.\(filter.id)")
             }
         }
     }
@@ -95,7 +88,10 @@ struct SidebarView: View {
                     selected: model.activeCategory == .named(category.name),
                     label: category.name
                 ) {
-                    model.toggleCategoryFilter(.named(category.name))
+                    navigate {
+                        model.dismissSidebarPanes()
+                        model.toggleCategoryFilter(.named(category.name))
+                    }
                 } menu: {
                     Button {
                         model.pendingText2 = category.savePath
@@ -116,7 +112,10 @@ struct SidebarView: View {
                 selected: model.activeCategory == .uncategorized,
                 label: "Uncategorized"
             ) {
-                model.toggleCategoryFilter(.uncategorized)
+                navigate {
+                    model.dismissSidebarPanes()
+                    model.toggleCategoryFilter(.uncategorized)
+                }
             } menu: { EmptyView() }
         }
     }
@@ -133,7 +132,10 @@ struct SidebarView: View {
                     selected: model.activeTags.contains(tag),
                     label: tag
                 ) {
-                    model.toggleTagFilter(tag)
+                    navigate {
+                        model.dismissSidebarPanes()
+                        model.toggleTagFilter(tag)
+                    }
                 } menu: {
                     Button(role: .destructive) {
                         model.removeOrganizers(tagNames: [tag])
@@ -149,13 +151,26 @@ struct SidebarView: View {
     @ViewBuilder
     private var toolsSection: some View {
         Section("Tools") {
-            paneRow(
-                "Statistics",
-                systemImage: "chart.bar.doc.horizontal",
-                selected: model.showStatsPane,
-                help: "Transfer statistics"
-            ) {
-                model.toggleStatsPane(!model.showStatsPane)
+            if AppSettings.shared.statsEnabled {
+                paneRow(
+                    "Statistics",
+                    systemImage: "chart.bar.doc.horizontal",
+                    selected: model.showStatsPane,
+                    help: "Transfer statistics"
+                ) {
+                    navigate { model.toggleStatsPane(!model.showStatsPane) }
+                }
+            }
+            if AppSettings.shared.rssEnabled {
+                paneRow(
+                    "RSS Feeds",
+                    systemImage: "dot.radiowaves.up.forward",
+                    selected: model.showRSSPane,
+                    badge: RSSManager.shared.totalUnreadCount,
+                    help: "RSS feeds and automated downloader"
+                ) {
+                    navigate { model.toggleRSSPane(!model.showRSSPane) }
+                }
             }
         }
     }
@@ -164,32 +179,36 @@ struct SidebarView: View {
     /// a bare row: unselected sidebars still show a resting background, so it
     /// reads as a search entry instead of a stray section title.
     private func searchRow(selected: Bool, action: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-            Text("Search")
-                .foregroundStyle(selected ? Color.primary : Color.secondary)
-            Spacer()
-            if model.searchRunning {
-                ProgressView()
-                    .controlSize(.mini)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                Text("Search")
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                Spacer()
+                if model.searchRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(selected
+                          ? Color.accentColor.opacity(0.28)
+                          : Color.primary.opacity(0.07))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(selected ? 0 : 0.06), lineWidth: 1)
+            }
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(selected
-                      ? Color.accentColor.opacity(0.28)
-                      : Color.primary.opacity(0.07))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(Color.primary.opacity(selected ? 0 : 0.06), lineWidth: 1)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: action)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("sidebar.search")
         .help("Search Jackett or Prowlarr")
     }
 
@@ -197,28 +216,37 @@ struct SidebarView: View {
         _ title: String,
         systemImage: String,
         selected: Bool,
+        badge: Int = 0,
         help: String,
         action: @escaping () -> Void
     ) -> some View {
-        Label {
-            HStack {
-                Text(title)
-                Spacer()
+        Button(action: action) {
+            Label {
+                HStack {
+                    Text(title)
+                    Spacer()
+                    if badge > 0 {
+                        Text("\(badge)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } icon: {
+                Image(systemName: systemImage)
+                    .foregroundStyle(Color.accentColor)
             }
-        } icon: {
-            Image(systemName: systemImage)
-                .foregroundStyle(Color.accentColor)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background {
-            if selected {
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(Color.accentColor.opacity(0.28))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.accentColor.opacity(0.28))
+                }
             }
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: action)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(help)
     }
 
@@ -229,20 +257,29 @@ struct SidebarView: View {
         action: @escaping () -> Void,
         @ViewBuilder menu: () -> some View
     ) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background {
-            if selected {
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(Color.accentColor.opacity(0.28))
+        Button(action: action) {
+            HStack {
+                Text(label)
+                Spacer()
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.accentColor.opacity(0.28))
+                }
+            }
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: action)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu { menu() }
+    }
+
+    private func navigate(_ action: () -> Void) {
+        onNavigate()
+        model.collapseDetailsFromOutsideClick()
+        action()
     }
 }
