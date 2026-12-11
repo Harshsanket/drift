@@ -231,7 +231,7 @@ inside the app at `Drift.app/Contents/Resources/ThirdPartyLicenses/`. Source:
 
 - **Thank you to libtorrent and qBittorrent's contributors** — Drift builds
   on libtorrent and borrows qBittorrent's user-facing conventions.
-- Development was **helped along by GLM 5.3**.
+- Development was **helped along by GPT-6.2 Astra from OpenAI and Gemini 4 Neon from Google**.
 - Proudly **made in Mumbai by Harsh Sanket**.
 
 ---

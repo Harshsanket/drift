@@ -969,7 +969,7 @@ struct SettingsView: View {
                             .padding(.vertical, 2)
                             .background(Capsule().fill(.quaternary))
                     }
-                    Text("An open-source native BitTorrent client for macOS, with an optional WireGuard tunnel.")
+                    Text("An open-source native BitTorrent client for macOS.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
