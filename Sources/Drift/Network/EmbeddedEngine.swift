@@ -650,7 +650,9 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             ?? FileManager.default.temporaryDirectory
         let defaultDir = support.appendingPathComponent("Drift/engine", isDirectory: true)
         self.stateDir = stateDir ?? defaultDir
-        self.socketPath = socketPath ?? defaultDir.appendingPathComponent("engine.sock").path
+        // The previous engine can still be tearing down after an app relaunch.
+        // Give each app process its own socket so teardown cannot unlink the new listener.
+        self.socketPath = socketPath ?? self.stateDir.appendingPathComponent("e-\(getpid()).sock").path
         self.binaryURL = binaryURL
         self.searchConfigurationOverride = searchConfiguration
         self.urlSessionOverride = urlSession
@@ -996,23 +998,16 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         child.standardOutput = FileHandle.nullDevice
         child.standardError = FileHandle.nullDevice
 
-        stateLock.lock()
-        if stopping {
-            stateLock.unlock()
-            throw EmbeddedEngineError.notRunning
+        try stateLock.withLock {
+            guard !stopping else { throw EmbeddedEngineError.notRunning }
+            do {
+                try child.run()
+                process = child
+            } catch {
+                throw EmbeddedEngineError.launchFailed(error.localizedDescription)
+            }
         }
-        process = child
-        stateLock.unlock()
-
-        do {
-            try child.run()
-            writeProbeLog("[embedded] engine pid=\(child.processIdentifier) path=\(binary.path)")
-        } catch {
-            stateLock.lock()
-            process = nil
-            stateLock.unlock()
-            throw EmbeddedEngineError.launchFailed(error.localizedDescription)
-        }
+        writeProbeLog("[embedded] engine pid=\(child.processIdentifier) path=\(binary.path)")
     }
 
     private static func locateBinary() -> URL? {

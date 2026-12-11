@@ -53,7 +53,7 @@ struct SettingsView: View {
     @Bindable private var leech = LeechGuard.shared
     @Bindable private var booster = BoosterSettings.shared
     @Bindable private var tunnel = TunnelService.shared
-    @State private var updates = UpdateChecker.shared
+    @State private var updates = UpdateService.shared
     @Environment(\.openWindow) private var openWindow
 
     @State private var leecherText = ""
@@ -961,7 +961,7 @@ struct SettingsView: View {
                     HStack(spacing: 8) {
                         Text("Drift")
                             .font(.title2.weight(.bold))
-                        Text("v\(updates.appVersion)")
+                        Text("v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0")")
                             .font(.caption.weight(.medium))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -1036,10 +1036,7 @@ struct SettingsView: View {
     private var updatesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Button(updates.checking ? "Checking for Updates…" : "Check for Updates") {
-                    Task { await updates.check() }
-                }
-                .disabled(updates.checking)
+                Button("Check for Updates", action: updates.check)
 
                 Button(checkingIntegrity ? "Checking Integrity…" : "Check Integrity", action: checkIntegrity)
                     .disabled(checkingIntegrity)
@@ -1048,7 +1045,7 @@ struct SettingsView: View {
                 Spacer()
             }
 
-            Toggle("Check for updates on launch", isOn: $updates.checkOnLaunchEnabled)
+            Toggle("Automatically check for updates", isOn: $app.updateAuto)
                 .font(.caption)
 
             updateStatusRow
@@ -1069,25 +1066,14 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var updateStatusRow: some View {
-        switch updates.status {
-        case .idle:
+        switch updates.state {
+        case .idle, .checking, .available:
             EmptyView()
-        case .upToDate:
+        case .none:
             Label("You're running the latest version.", systemImage: "checkmark.circle.fill")
                 .font(.caption)
                 .foregroundStyle(.green)
-        case .available(let version, let url):
-            HStack(spacing: 6) {
-                Label("Version \(version) is available.", systemImage: "arrow.up.circle.fill")
-                    .foregroundStyle(.green)
-                Link("View Release", destination: url)
-            }
-            .font(.caption)
-        case .noReleases:
-            Label("No published releases yet.", systemImage: "info.circle")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .failed(let message):
+        case .error(let message):
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .font(.caption)
                 .foregroundStyle(.orange)

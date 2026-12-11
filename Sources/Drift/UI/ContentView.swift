@@ -8,7 +8,6 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @FocusState private var filterFocused: Bool
     @State private var detailTopInset: CGFloat = DesignSystem.Metrics.titlebarBand
-    @State private var updateChecker = UpdateChecker.shared
 
     private var footerRadius: CGFloat {
         let collapsedRadius = DesignSystem.Metrics.statusBarHeight / 2
@@ -96,12 +95,6 @@ struct ContentView: View {
         }
         .sheet(isPresented: $model.showBoostSheet) {
             BoostSourceSheet(model: model)
-        }
-        .sheet(isPresented: $model.showUpdateSheet) {
-            UpdatePromptSheet()
-        }
-        .sheet(isPresented: $updateChecker.promptVisible) {
-            GitHubUpdatePrompt()
         }
         .alert("Torrent operation failed", isPresented: Binding(
             get: { model.commandError != nil },

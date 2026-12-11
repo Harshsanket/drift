@@ -6,7 +6,7 @@
 </p>
 
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
-![Version 3.0.1](https://img.shields.io/badge/version-3.0.1-blue)
+![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-blue)
 
 ## Screenshots
 
@@ -24,7 +24,7 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-**Status: beta (v3.0.1).** It is in active development; expect rough edges
+**Status: beta (v3.0.2).** It is in active development; expect rough edges
 and please report anything odd via [Issues](https://github.com/Harshsanket/drift/issues).
 
 ## Features
@@ -100,9 +100,9 @@ and please report anything odd via [Issues](https://github.com/Harshsanket/drift
   active" toggle; the app is designed to stay out of the way when hidden.
 - **Appearances** — System, Light and Dark themes with refined window
   transparency.
-- **Automatic update check** on launch: GitHub release metadata plus a
-  Sparkle EdDSA appcast published as a release asset, with a manual
-  "Check for Updates" button.
+- **In-app updates** with Sparkle. Use **Settings → About → Check for Updates**
+  to download, verify, install, and relaunch from within Drift. You can also
+  enable automatic checks.
 
 ## How it works
 
@@ -144,8 +144,8 @@ release builds and refreshed with `swift package update`.
   WireGuard tunnel core and the prebuilt `PartoutNative` framework used by
   the app and its privileged helper.
 - **[Sparkle](https://github.com/sparkle-project/Sparkle)** (MIT, `2.10.1`) —
-  EdDSA update verification and installation. The SwiftUI update surfaces
-  drive the user decision; Sparkle performs the signed swap.
+  Shows the update prompt and verifies the download with EdDSA before
+  installing it and relaunching Drift.
 
 The embedded engine also uses **libtorrent 2.1.3** (BSD-3-Clause),
 **Boost** (BSL-1.0) and **OpenSSL 3** (Apache-2.0); attribution ships in
@@ -163,7 +163,7 @@ Foundation, SwiftUI, AppKit, URLSession and the two packages above.
 
 ### 1. Grab a release build (embedded mode)
 
-`Drift-3.0.1-arm64.dmg` or the matching `Drift-3.0.1-arm64.zip` is available from
+`Drift-3.0.2-arm64.dmg` or the matching `Drift-3.0.2-arm64.zip` is available from
 the [Releases](https://github.com/Harshsanket/drift/releases) page. Open
 the DMG and drag Drift to Applications (or unzip and move `Drift.app`).
 
@@ -174,6 +174,15 @@ for a DMG from Drift's official Releases page.
 
 That is the whole setup for embedded mode. Downloads live in
 `~/Downloads` or the destination you pick in the Add sheet.
+
+### Update an existing installation
+
+In Drift 3.0.2 or later, go to **Settings → About → Check for Updates**.
+When Sparkle offers an update, choose **Install Update**, then **Install and
+Relaunch**. If Drift's HTTP tunnel is enabled, turn it off before checking.
+
+For 3.0.1, use the **Update Now** option on the signed update prompt when it
+appears, or install the latest DMG from the Releases page.
 
 ### 2. Build from source
 
@@ -191,8 +200,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.0.1-arm64.dmg
-# → dist/Drift-3.0.1-arm64.zip
+# → dist/Drift-3.0.2-arm64.dmg
+# → dist/Drift-3.0.2-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 

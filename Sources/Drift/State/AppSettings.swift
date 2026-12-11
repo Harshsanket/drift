@@ -174,10 +174,12 @@ final class AppSettings {
 
     /// Whether Sparkle schedules signed update checks in the background.
     var updateAuto: Bool =
-        UserDefaults.standard.object(forKey: "update.auto") as? Bool ?? true {
+        (UserDefaults.standard.object(forKey: "updates.autoCheckOnLaunch") as? Bool)
+            ?? UserDefaults.standard.object(forKey: "update.auto") as? Bool ?? true {
         didSet {
             guard oldValue != updateAuto else { return }
             UserDefaults.standard.set(updateAuto, forKey: "update.auto")
+            UserDefaults.standard.removeObject(forKey: "updates.autoCheckOnLaunch")
             writeProbeLog("[settings] updateAuto=\(updateAuto ? "on" : "off")")
             UpdateService.shared.automaticChecksChanged()
         }

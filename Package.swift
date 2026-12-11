@@ -10,9 +10,7 @@ let package = Package(
         // GPL tunnel core: OpenVPN + WireGuard (in-process daemon).
         // Pinned exact tag: reproducible release builds.
         .package(url: "https://github.com/partout-io/partout.git", exact: "0.170.0"),
-        // Update plumbing: EdDSA-signed appcast + installer. Our SwiftUI
-        // surfaces drive the "Update now / Later" decision; Sparkle
-        // verifies EdDSA and performs the swap.
+        // Sparkle presents updates, verifies the signed archive, and relaunches Drift.
         .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.1")
     ],
     targets: [

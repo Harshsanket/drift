@@ -41,11 +41,6 @@ struct DriftApp: App {
         }
         TunnelService.shared.refresh()
         UpdateService.shared.start()
-        // GitHub launch check, gated by the Updates card toggle: prompts are
-        // always user-decided (Download and Update / Later), never silent.
-        Task { @MainActor in
-            await UpdateChecker.shared.checkOnLaunch()
-        }
     }
 
     var body: some Scene {
@@ -127,18 +122,28 @@ private struct DriftCommands: Commands {
 final class DriftAppDelegate: NSObject, NSApplicationDelegate {
     weak var model: ListViewModel?
 
+    private var shuttingDown = false
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard AppSettings.shared.confirmExitWhenActive,
-              let model,
-              model.torrents.contains(where: { $0.status == .downloading || $0.status == .seeding }) else {
-            return .terminateNow
+        guard !shuttingDown else { return .terminateLater }
+        if AppSettings.shared.confirmExitWhenActive,
+           let model,
+           model.torrents.contains(where: { $0.status == .downloading || $0.status == .seeding }) {
+            let alert = NSAlert()
+            alert.messageText = "Quit Drift?"
+            alert.informativeText = "Torrents are currently transferring. Quitting will pause active downloads and uploads."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         }
-        let alert = NSAlert()
-        alert.messageText = "Quit Drift?"
-        alert.informativeText = "Torrents are currently transferring. Quitting will pause active downloads and uploads."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Quit")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+        // Sparkle can launch the replacement as soon as this process exits.
+        // Finish saving engine state before allowing macOS to quit the app.
+        shuttingDown = true
+        Task { @MainActor in
+            await EmbeddedEngine.shared.stop()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

@@ -129,12 +129,6 @@ final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDe
         updater.checkForUpdates()
     }
 
-    /// "Update now" from the splash surface: re-running the check drives the
-    /// standard driver into its own verified install flow.
-    func install() {
-        check()
-    }
-
     // MARK: - SPUUpdaterDelegate observations
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {

@@ -226,9 +226,8 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Added guided iPhone USB setup for Connection Booster and selection of multiple outgoing peer networks.
-- Added local IP addresses to the Peers tab and clearer tracker failure details.
-- Fixed torrent row double-clicks, context menus, and the expanded dock background.
+- Fixed an engine shutdown race that could leave Drift showing **Engine Unavailable** after an update.
+- **Check for Updates** now opens Sparkle's signed in-app installer from **Settings → About**.
 
 ## Install
 
@@ -256,7 +255,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds guided iPhone USB setup, multiple outgoing peer networks, and fixes for torrent row interactions and the expanded dock.]]></description>
+      <description><![CDATA[Drift $VERSION fixes the torrent engine after an update and installs signed updates directly from Settings.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"
