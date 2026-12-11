@@ -75,6 +75,14 @@ struct PeersTabView: View {
                         .foregroundStyle(.secondary)
                 }
                 .width(70)
+
+                TableColumn("Local IP") { row in
+                    Text(row.localAddress ?? "—")
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .help(row.localAddress ?? "No local address reported")
+                }
+                .width(min: 120, ideal: 145)
             }
             .scrollContentBackground(.hidden)
             .contextMenu {

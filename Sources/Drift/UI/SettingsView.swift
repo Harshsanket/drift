@@ -208,7 +208,7 @@ struct SettingsView: View {
             case .bittorrent:
                 BitTorrentSettingsTab(model: model)
             case .speed:
-                SpeedSettingsTab(model: model)
+                SpeedSettingsTab(model: model) { selectedTab = .connection }
             case .rss:
                 RSSSettingsTab(model: model)
             case .security:
@@ -224,7 +224,7 @@ struct SettingsView: View {
     private var screenshotForm: some View {
         Form {
             Section("Connection Booster") {
-                ConnectionBoosterSectionView()
+                ConnectionBoosterSectionView { selectedTab = .connection }
             }
             Section("Peer Protection") {
                 peerProtectionSection

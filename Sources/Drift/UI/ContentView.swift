@@ -188,8 +188,10 @@ struct ContentView: View {
     }
 
     private var footer: some View {
-        VStack(spacing: 0) {
-            if model.detailsProgress > 0 {
+        let shape = RoundedRectangle(cornerRadius: footerRadius, style: .continuous)
+        let expanded = model.detailsProgress > 0
+        return VStack(spacing: 0) {
+            if expanded {
                 DetailsPanelView(model: model)
                     .frame(height: DesignSystem.Metrics.detailsPanelHeight)
                     .frame(height: DesignSystem.Metrics.detailsPanelHeight * model.detailsProgress, alignment: .top)
@@ -206,8 +208,14 @@ struct ContentView: View {
                 model.dockInteractionView = view
             }
         }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: footerRadius, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: footerRadius, style: .continuous))
+        .background {
+            if expanded {
+                shape.fill(DesignSystem.Palette.windowSurface)
+                    .overlay { shape.strokeBorder(.primary.opacity(0.12), lineWidth: 1) }
+            }
+        }
+        .glassEffect(expanded ? .identity : .regular, in: shape)
+        .contentShape(shape)
         .onTapGesture(count: 2) {
             writeProbeLog("[ui] footer double tap")
             model.toggleDetails()

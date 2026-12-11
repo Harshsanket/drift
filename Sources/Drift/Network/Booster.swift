@@ -8,9 +8,8 @@ import os
 /// requests, each pool member picking the next unfinished chunk — faster
 /// connections naturally absorb more work, the last slow chunks get raced
 /// in the endgame, and a persisted chunk bitmap survives pause/relaunch.
-/// Honest scope: this accelerates Drift-direct downloads from this Mac;
-/// torrent traffic runs inside the remote qB daemon and is unaffected
-/// (Stage B adds true multi-interface binding).
+/// HTTP requests follow the system route or Drift's configured tunnel.
+/// The torrent engine handles BitTorrent peer connections separately.
 @MainActor
 @Observable
 final class DownloadCenter {

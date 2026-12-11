@@ -54,11 +54,6 @@ final class TorrentTableProbe: NSView {
     var alternatingObservation: NSKeyValueObservation?
     var isReapplyingTableGeometry = false
     var loggedRowHeightRepin = false
-    /// Row-click menu pop state (see scheduleRowMenuPop).
-    var rowMenuPopWork: DispatchWorkItem?
-    var rowMenuDownPoint: NSPoint?
-    var rowMenuDownRow = -1
-    var lastRowMenuPopAt = Date.distantPast
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -83,6 +78,7 @@ final class TorrentTableProbe: NSView {
                 if event.type == .keyDown {
                     return self.handleTableShortcut(event) ? nil : event
                 }
+                if self.handleRowDoubleClick(event) { return nil }
                 return self.handle(event) ?? event
             }
         }

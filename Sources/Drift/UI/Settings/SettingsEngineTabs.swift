@@ -228,6 +228,13 @@ struct NetworkConnectionTab: View {
     @Bindable private var store = EngineSettingsStore.shared
     @Bindable private var tunnel = TunnelService.shared
     @State private var interfaces: [String] = []
+    @State private var interfaceLabels: [String: String] = [:]
+
+    private var outgoingInterfaces: [String] {
+        store.draft.outgoingInterface.split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+    }
 
     var body: some View {
         Form {
@@ -273,13 +280,21 @@ struct NetworkConnectionTab: View {
                         Text(iface).tag(iface)
                     }
                 }
-                Picker("Outgoing interface", selection: $store.draft.outgoingInterface) {
-                    Text("Any (OS routing)").tag("")
-                    ForEach(interfaces, id: \.self) { iface in
-                        Text(iface).tag(iface)
+                DisclosureGroup("Outgoing peer networks") {
+                    ForEach(interfaces + outgoingInterfaces.filter { !interfaces.contains($0) }, id: \.self) { iface in
+                        Toggle(outgoingNetworkLabel(iface), isOn: Binding(
+                            get: { outgoingInterfaces.contains(iface) },
+                            set: { enabled in
+                                var selected = outgoingInterfaces.filter { $0 != iface }
+                                if enabled { selected.append(iface) }
+                                store.draft.outgoingInterface = selected.joined(separator: ",")
+                            }
+                        ))
                     }
                 }
-                Text("Bind to a specific interface (e.g. utun* for VPN or en0 for Wi-Fi) to restrict traffic.")
+                Text(outgoingInterfaces.isEmpty
+                    ? "macOS routing is active. Select Wi-Fi and iPhone USB to distribute new TCP peer connections across both networks."
+                    : "New TCP peer connections rotate across the selected interfaces. Keep both networks online. Clear the selection to restore macOS routing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -332,7 +347,19 @@ struct NetworkConnectionTab: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             EngineSettingsApplyBar(model: model, store: store)
         }
-        .onAppear { interfaces = NetworkInterfaces.localNames() }
+        .task {
+            while !Task.isCancelled {
+                interfaces = NetworkInterfaces.localNames()
+                interfaceLabels = NetworkInterfaces.friendlyNamesByBSD()
+                do { try await Task.sleep(for: .seconds(3)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func outgoingNetworkLabel(_ iface: String) -> String {
+        let name = interfaceLabels[iface].map { "\($0) (\(iface))" } ?? iface
+        return interfaces.contains(iface) ? name : "\(name) — unavailable"
     }
 }
 
@@ -444,7 +471,10 @@ struct BitTorrentSettingsTab: View {
 // MARK: - Shared Connection Booster Section
 
 struct ConnectionBoosterSectionView: View {
+    let showConnectionTab: () -> Void
     @Bindable private var booster = BoosterSettings.shared
+    @State private var tether: NetworkInterfaceChoice?
+    @State private var showingSetup = false
 
     private var boosterEnabledBinding: Binding<Bool> {
         Binding(
@@ -455,6 +485,21 @@ struct ConnectionBoosterSectionView: View {
 
     var body: some View {
         Toggle("Enable Connection Booster", isOn: boosterEnabledBinding)
+        HStack {
+            tetherStatus
+            Spacer()
+            Button("Setup…") { showingSetup = true }
+        }
+        .sheet(isPresented: $showingSetup) {
+            setupSheet
+        }
+        .task {
+            while !Task.isCancelled {
+                tether = await NetworkInterfaces.activeChoices().first(where: \.isTetherOrCellular)
+                do { try await Task.sleep(for: .seconds(3)) }
+                catch { return }
+            }
+        }
         Picker("Streams", selection: $booster.mode) {
             ForEach(BoosterSettings.StreamMode.allCases) { mode in
                 Text(mode.label).tag(mode)
@@ -480,7 +525,7 @@ struct ConnectionBoosterSectionView: View {
         }
         Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
         Toggle("Auto-boost torrents with web seeds", isOn: $booster.autoBoostWebSeeds)
-        Text("Use Wi-Fi, Ethernet, or a phone tethered by USB. If using cellular, allow cellular-dependent interfaces. Torrents with embedded web seeds boost automatically when enabled.")
+        Text("Booster fetches pieces from HTTP web seeds or a direct link. It uses the Mac’s selected route. To use a phone on that route, enable Personal Hotspot and allow cellular-dependent interfaces.")
             .font(.caption)
             .foregroundStyle(.secondary)
             .onChange(of: booster.mode) { booster.save() }
@@ -488,6 +533,46 @@ struct ConnectionBoosterSectionView: View {
             .onChange(of: booster.slowModeMbps) { booster.save() }
             .onChange(of: booster.allowCellular) { booster.save() }
             .onChange(of: booster.autoBoostWebSeeds) { booster.save() }
+
+    }
+
+    private var tetherStatus: some View {
+        Label(
+            tether.map { "Tether detected: \($0.displayName)" } ?? "No active phone tether detected",
+            systemImage: tether == nil ? "iphone.slash" : "iphone"
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private var setupSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Connection Booster Setup")
+                .font(.title2.weight(.semibold))
+            tetherStatus
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("1. Connect your iPhone by USB. Turn on Personal Hotspot, tap **Trust** if prompted, and leave your Mac connected to Wi-Fi.")
+                Text("2. On your Mac, open **System Settings → Network → iPhone USB → Details**. Turn off **Disable Unless Needed** and wait for iPhone USB to show **Connected**.")
+                Text("3. In Drift, open **Connection → Outgoing peer networks**, select **Wi-Fi** and **iPhone USB**, then click **Apply Engine Settings**.")
+            }
+            Text("This applies to new TCP torrent peers. In the Peers tab, check the Local IP column to see which route each peer uses. HTTP web-seed boosts follow the Mac’s selected route.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Button("Open Drift Connection Settings") {
+                    showingSetup = false
+                    showConnectionTab()
+                }
+                Spacer()
+                Button("Done") { showingSetup = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(24)
+        .frame(width: 490, alignment: .leading)
     }
 }
 
@@ -495,6 +580,7 @@ struct ConnectionBoosterSectionView: View {
 
 struct SpeedSettingsTab: View {
     var model: ListViewModel
+    let showConnectionTab: () -> Void
     @Bindable private var speed = SpeedSettings.shared
     @Bindable private var store = EngineSettingsStore.shared
 
@@ -507,7 +593,7 @@ struct SpeedSettingsTab: View {
     var body: some View {
         Form {
             Section("Connection Booster") {
-                ConnectionBoosterSectionView()
+                ConnectionBoosterSectionView(showConnectionTab: showConnectionTab)
             }
 
             Section("Global Transfer Limits") {

@@ -6,7 +6,7 @@
 </p>
 
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
-![Version 3.0.0](https://img.shields.io/badge/version-3.0.0-blue)
+![Version 3.0.1](https://img.shields.io/badge/version-3.0.1-blue)
 
 ## Screenshots
 
@@ -24,7 +24,7 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-**Status: beta (v3.0.0).** It is in active development; expect rough edges
+**Status: beta (v3.0.1).** It is in active development; expect rough edges
 and please report anything odd via [Issues](https://github.com/Harshsanket/drift/issues).
 
 ## Features
@@ -163,7 +163,7 @@ Foundation, SwiftUI, AppKit, URLSession and the two packages above.
 
 ### 1. Grab a release build (embedded mode)
 
-`Drift-3.0.0-arm64.dmg` or the matching `Drift-3.0.0-arm64.zip` is available from
+`Drift-3.0.1-arm64.dmg` or the matching `Drift-3.0.1-arm64.zip` is available from
 the [Releases](https://github.com/Harshsanket/drift/releases) page. Open
 the DMG and drag Drift to Applications (or unzip and move `Drift.app`).
 
@@ -191,8 +191,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.0.0-arm64.dmg
-# → dist/Drift-3.0.0-arm64.zip
+# → dist/Drift-3.0.1-arm64.dmg
+# → dist/Drift-3.0.1-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 
@@ -200,6 +200,24 @@ Run the unit suite with `swift test --arch arm64`.
 
 > Building needs Xcode 26.4 or later (Swift 6.3+), CMake, and
 > Homebrew `boost` + `openssl@3` (the engine links them statically).
+
+## Use Wi-Fi and iPhone USB together
+
+1. On your iPhone, turn on cellular data. In **Settings → Personal Hotspot**,
+   turn on **Allow Others to Join**.
+2. Connect the iPhone to the Mac with a USB data cable. If prompted, click
+   **Allow** on the Mac and tap **Trust** on the iPhone.
+3. Keep the Mac connected to its usual Wi-Fi network. On the Mac, go to
+   **System Settings → Network → iPhone USB → Details**, turn off
+   **Disable Unless Needed**, and confirm that **iPhone USB** shows **Connected**.
+4. In Drift, open **Settings → Speed → Connection Booster → Setup…** to
+   check the tether status. In **Settings → Connection → Outgoing peer networks**,
+   select both **Wi-Fi** and **iPhone USB**, then click **Apply Engine Settings**.
+
+Drift can transfer torrent data over both connections when peers are available
+on each. The torrent's **Peers** tab shows the local IP for each connection.
+Speed gains depend on the swarm, and the USB connection uses cellular data.
+[Apple’s USB Personal Hotspot instructions](https://support.apple.com/en-us/111785)
 
 ## Languages used
 

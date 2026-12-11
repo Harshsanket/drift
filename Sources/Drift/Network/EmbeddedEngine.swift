@@ -293,7 +293,8 @@ final class EmbeddedStore: @unchecked Sendable {
                 peers: Int(int(row["peers"])),
                 seeds: Int(int(row["seeds"])),
                 leeches: Int(int(row["leeches"])),
-                downloaded: int(row["downloaded"])
+                downloaded: int(row["downloaded"]),
+                error: string(row["error"])
             )
         }
         let webSeeds = (raw["webSeeds"] as? [[String: Any]] ?? []).compactMap { row -> WebSeedRow? in
@@ -331,7 +332,8 @@ final class EmbeddedStore: @unchecked Sendable {
                 country: string(row["country"]) ?? "",
                 countryCode: string(row["countryCode"]) ?? "",
                 downloaded: int(row["downloaded"]),
-                uploaded: int(row["uploaded"])
+                uploaded: int(row["uploaded"]),
+                localAddress: string(row["localAddress"])
             )
         }
     }

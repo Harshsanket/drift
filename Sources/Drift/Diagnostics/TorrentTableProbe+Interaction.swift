@@ -4,9 +4,42 @@ import AppKit
 import QuartzCore
 
 extension TorrentTableProbe {
-    @objc func handleRowDoubleClicked() {
+    func handleRowDoubleClick(_ event: NSEvent) -> Bool {
+        guard event.type == .leftMouseDown, event.clickCount == 2,
+              event.window === window, window?.attachedSheet == nil,
+              event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+              let table = observedTable, let clip = table.enclosingScrollView?.contentView,
+              clip.bounds.contains(clip.convert(event.locationInWindow, from: nil)),
+              let model
+        else { return false }
+        if let dock = model.dockInteractionView,
+           dock.bounds.contains(dock.convert(event.locationInWindow, from: nil)) { return false }
+        let row = table.row(at: table.convert(event.locationInWindow, from: nil))
+        let torrents = model.filtered
+        guard torrents.indices.contains(row) else { return false }
+        let torrent = torrents[row]
+        switch AppSettings.shared.doubleClickAction {
+        case .details:
+            model.selectedIDs = [torrent.id]
+            model.openDetails()
+        case .toggleStartStop:
+            if torrent.status == .stopped {
+                model.startTorrents([torrent.id])
+            } else {
+                model.stopTorrents([torrent.id])
+            }
+        case .openInFinder:
+            guard !torrent.savePath.isEmpty else { return false }
+            let folder = URL(fileURLWithPath: NSString(string: torrent.savePath).expandingTildeInPath)
+            let target = folder.appendingPathComponent(torrent.name)
+            if FileManager.default.fileExists(atPath: target.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([target])
+            } else {
+                NSWorkspace.shared.open(folder)
+            }
+        }
         log("doubleAction fired")
-        model?.toggleDetails()
+        return true
     }
 
     /// Verification-only: --test-click synthesizes a real click into the
@@ -62,158 +95,17 @@ extension TorrentTableProbe {
         }
     }
 
-    func cancelRowMenuPop() {
-        rowMenuPopWork?.cancel()
-        rowMenuPopWork = nil
-        rowMenuDownPoint = nil
-        rowMenuDownRow = -1
-    }
-
-    /// This fires only if the click stays a plain single click: any
-    /// second press (a double-click), drag, or scroll cancels it first.
-    /// The pop itself synthesizes a secondary click at the row point so
-    /// SwiftUI shows exactly the menu a right-click would.
-    func scheduleRowMenuPop() {
-        // Cancel only the previous pending pop: the fresh down-point
-        // (set by the click handler just before this call) must stay.
-        rowMenuPopWork?.cancel()
-        rowMenuPopWork = nil
-        guard let downPoint = rowMenuDownPoint else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else {
-                writeProbeLog("[probe] row menu pop died (probe gone)")
-                return
-            }
-            self.log("row menu pop firing"
-                + (self.rowMenuDownPoint == nil ? " (state gone)" : ""))
-            guard let point = self.rowMenuDownPoint else {
-                self.log("row menu pop died (state gone)")
-                return
-            }
-            self.rowMenuPopWork = nil
-            self.rowMenuDownPoint = nil
-            self.rowMenuDownRow = -1
-            self.popRowMenuIfClear(at: point)
-        }
-        rowMenuPopWork = work
-        // Full double-click interval: a genuine double-click always
-        // cancels this before it can fire.
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + NSEvent.doubleClickInterval + 0.05,
-            execute: work
-        )
-    }
-
-    /// Pops the row's context menu by synthesizing a secondary click at
-    /// the row point.
-    ///
-    /// Guards keep this from fighting its own menu:
-    /// - never while a popUpMenu-level window (the menu itself) exists;
-    /// - never within a short grace window after the last pop, so the
-    ///   click that *dismisses* the menu does not immediately reopen it.
-    func popRowMenuIfClear(at locationInWindow: NSPoint) {
-        // Context menus surface as NSMenuWindowManagerWindow at
-        // .popUpMenu level. Other windows (SPRoundedWindow glass
-        // backing) share the level, so they are filtered by class.
-        let menuWindows = NSApp.windows
-            .filter {
-                $0.level == .popUpMenu
-                    && String(describing: type(of: $0)).contains("Menu")
-            }
-            .map { "\($0.className)#\($0.windowNumber)" }
-        let menuSession = !menuWindows.isEmpty
-        let withinGrace = Date().timeIntervalSince(lastRowMenuPopAt) < 0.6
-        if menuSession || withinGrace {
-            log("row menu pop suppressed"
-                + (menuSession ? " (menu session active)" : " (grace window)")
-                + (menuSession ? " windows=[\(menuWindows.joined(separator: ", "))]" : ""))
-            return
-        }
-        guard let window else {
-            log("row menu pop skipped (probe window nil)")
-            return
-        }
-        let windowNumber = window.windowNumber
-        let now = ProcessInfo.processInfo.systemUptime
-        let down = NSEvent.mouseEvent(
-            with: .rightMouseDown, location: locationInWindow,
-            modifierFlags: [], timestamp: now, windowNumber: windowNumber,
-            context: nil, eventNumber: Int(now), clickCount: 1, pressure: 0
-        )
-        let up = NSEvent.mouseEvent(
-            with: .rightMouseUp, location: locationInWindow,
-            modifierFlags: [], timestamp: now + 0.05, windowNumber: windowNumber,
-            context: nil, eventNumber: Int(now) + 1, clickCount: 1, pressure: 0
-        )
-        lastRowMenuPopAt = Date()
-        log("row menu pop left->right")
-        guard let down, let up else {
-            log("row menu pop event creation failed")
-            return
-        }
-        // Back-to-back synchronous delivery: SwiftUI materializes the
-        // context menu on this down/up pair only when they land in the
-        // same run-loop turn (a delayed up yields menu windows=0).
-        NSApp.sendEvent(down)
-        NSApp.sendEvent(up)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.logMenuWindowState()
-        }
-    }
-
-    /// Verification-only: logs whether a menu-owning window materialized
-    /// after the synthesized secondary click.
-    func logMenuWindowState() {
-        let menuWindows = NSApp.windows.filter {
-            $0.level == .popUpMenu
-                && String(describing: type(of: $0)).contains("Menu")
-        }
-        log("menu windows=\(menuWindows.count)")
-    }
-
     func handle(_ event: NSEvent) -> NSEvent? {
         if let dock = model?.dockInteractionView,
            let window = dock.window, window === event.window,
            dock.bounds.contains(dock.convert(event.locationInWindow, from: nil)) {
-            cancelRowMenuPop()
             return event
-        }
-        switch event.type {
-        case .leftMouseDown:
-            // Any other press cancels a pending pop (second click of a
-            // double-click, click elsewhere, multi-select clicks …).
-            cancelRowMenuPop()
-            if event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
-               event.clickCount == 1,
-               event.windowNumber == window?.windowNumber,
-               let table = tableScrollView()?.documentView as? NSTableView {
-                let point = table.convert(event.locationInWindow, from: nil)
-                let row = table.row(at: point)
-                if row >= 0 {
-                    rowMenuDownPoint = event.locationInWindow
-                    rowMenuDownRow = row
-                    scheduleRowMenuPop()
-                    log("row menu scheduled row=\(row)"
-                        + " dci=\(NSEvent.doubleClickInterval)")
-                }
-            }
-        case .leftMouseUp:
-            // A drag (pointer moved well past the down point) cancels.
-            if let downPoint = rowMenuDownPoint,
-               hypot(downPoint.x - event.locationInWindow.x,
-                     downPoint.y - event.locationInWindow.y) > 12 {
-                cancelRowMenuPop()
-            }
-        case .scrollWheel:
-            cancelRowMenuPop()
-        default:
-            break
         }
         // Clicks must pass through instantly: any synchronous work here
         // (logging I/O, view-tree walks) delays the mouseDown delivered
         // to SwiftUI and its row-click gestures stop recognizing. All
         // diagnostics therefore run on the next main-loop turn instead.
-        if event.type == .leftMouseDown {
+        if event.type == .leftMouseDown, event.window === window {
             let location = event.locationInWindow
             DispatchQueue.main.async { [weak self] in
                 guard let self, let sv = self.tableScrollView(),

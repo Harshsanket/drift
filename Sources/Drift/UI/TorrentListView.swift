@@ -18,6 +18,11 @@ struct TorrentListView: View {
             midColumns(model)
             tailColumns(model)
         }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if let torrent = model.filtered.first(where: { ids.contains($0.id) }) {
+                TorrentRowMenu(model: model, torrent: torrent, targets: Array(ids))
+            }
+        }
         .tableStyle(.inset)
         // Selection clicks trigger a SwiftUI re-render of the table whose
         // implicit animation eased every row/cell from its un-padded
@@ -166,38 +171,14 @@ struct TorrentListView: View {
 }
 
 private extension View {
-    /// Fixed 34pt table cell: 7 + 20 + 7, 10pt side insets, context menu.
-    func tableCell(_ alignment: Alignment = .leading,
-                   _ model: ListViewModel,
-                   _ torrent: TorrentSummary) -> some View {
+    /// Fixed 34pt table cell with 10pt side insets.
+    func tableCell(_ alignment: Alignment = .leading) -> some View {
         self
             .padding(.horizontal, DesignSystem.Metrics.tableCellHPad)
             .frame(maxWidth: .infinity, alignment: alignment)
             .frame(height: DesignSystem.Metrics.tableCellHeight)
             .padding(.vertical, DesignSystem.Metrics.tableCellVPad)
-            .contextMenu {
-                TorrentRowMenu(model: model, torrent: torrent)
-            }
-            .onTapGesture(count: 2) {
-                switch AppSettings.shared.doubleClickAction {
-                case .details:
-                    model.selectedIDs = [torrent.id]
-                    model.openDetails()
-                case .toggleStartStop:
-                    if torrent.status == .stopped {
-                        model.startTorrents([torrent.id])
-                    } else {
-                        model.stopTorrents([torrent.id])
-                    }
-                case .openInFinder:
-                    let target = (torrent.savePath as NSString).appendingPathComponent(torrent.name)
-                    if FileManager.default.fileExists(atPath: target) {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
-                    } else if !torrent.savePath.isEmpty {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: torrent.savePath))
-                    }
-                }
-            }
+
     }
 }
 
@@ -240,14 +221,14 @@ private extension View {
                     .help("Boostable — this torrent reports HTTP web seeds (use its context menu)")
             }
         }
-        .tableCell(.leading, model, torrent)
+        .tableCell(.leading)
     }
     .width(min: 220, ideal: 320)
 
     TableColumn("Status", sortUsing: KeyPathComparator(\TorrentSummary.status)) { torrent in
         Text(torrent.status.label)
             .foregroundStyle(torrent.status.tint)
-            .tableCell(.leading, model, torrent)
+            .tableCell(.leading)
     }
     .width(110)
     .customizationID("status")
@@ -262,7 +243,7 @@ private extension View {
                 .foregroundStyle(.secondary)
                 .fixedSize()
         }
-        .tableCell(.leading, model, torrent)
+        .tableCell(.leading)
     }
     .width(150)
     .customizationID("progress")
@@ -270,7 +251,7 @@ private extension View {
     TableColumn("Size", sortUsing: KeyPathComparator(\TorrentSummary.size)) { torrent in
         Text(DesignSystem.Format.size(torrent.size))
             .monospacedDigit()
-            .tableCell(.trailing, model, torrent)
+            .tableCell(.trailing)
     }
     .width(84)
     .customizationID("size")
@@ -279,24 +260,24 @@ private extension View {
         Text(DesignSystem.Format.speed(torrent.downloadSpeed))
             .monospacedDigit()
             .foregroundStyle(torrent.downloadSpeed > 0 ? DesignSystem.Palette.downloading : .secondary)
-            .tableCell(.trailing, model, torrent)
+            .tableCell(.trailing)
     }
-    .width(80)
+    .width(104)
     .customizationID("downloadSpeed")
 
     TableColumn("UP", sortUsing: KeyPathComparator(\TorrentSummary.uploadSpeed)) { torrent in
         Text(DesignSystem.Format.speed(torrent.uploadSpeed))
             .monospacedDigit()
             .foregroundStyle(torrent.uploadSpeed > 0 ? DesignSystem.Palette.seeding : .secondary)
-            .tableCell(.trailing, model, torrent)
+            .tableCell(.trailing)
     }
-    .width(80)
+    .width(104)
     .customizationID("uploadSpeed")
 
     TableColumn("ETA", sortUsing: KeyPathComparator(\TorrentSummary.etaSortKey)) { torrent in
         Text(DesignSystem.Format.eta(torrent.eta))
             .monospacedDigit()
-            .tableCell(.trailing, model, torrent)
+            .tableCell(.trailing)
     }
     .width(80)
     .customizationID("eta")
@@ -306,8 +287,6 @@ private extension View {
 // Secondary columns share one concrete cell view so the helper functions can
 // name TableColumn's four generics directly.
 private struct TorrentCellView: View {
-    let torrent: TorrentSummary
-    let model: ListViewModel
     let alignment: HorizontalAlignment
     let text: Text
     var truncates = false
@@ -323,29 +302,7 @@ private struct TorrentCellView: View {
             .frame(maxWidth: .infinity, alignment: Alignment(horizontal: alignment, vertical: .center))
             .frame(height: DesignSystem.Metrics.tableCellHeight)
             .padding(.vertical, DesignSystem.Metrics.tableCellVPad)
-            .contextMenu {
-                TorrentRowMenu(model: model, torrent: torrent)
-            }
-            .onTapGesture(count: 2) {
-                switch AppSettings.shared.doubleClickAction {
-                case .details:
-                    model.selectedIDs = [torrent.id]
-                    model.openDetails()
-                case .toggleStartStop:
-                    if torrent.status == .stopped {
-                        model.startTorrents([torrent.id])
-                    } else {
-                        model.stopTorrents([torrent.id])
-                    }
-                case .openInFinder:
-                    let target = (torrent.savePath as NSString).appendingPathComponent(torrent.name)
-                    if FileManager.default.fileExists(atPath: target) {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
-                    } else if !torrent.savePath.isEmpty {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: torrent.savePath))
-                    }
-                }
-            }
+
     }
 }
 
@@ -356,7 +313,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.timeActive)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text(DesignSystem.Format.duration(torrent.timeActive)),
             tint: .secondary
         )
@@ -372,7 +329,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.categorySortKey)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .leading,
+            alignment: .leading,
             text: Text(torrent.category ?? "—")
         )
     }
@@ -387,7 +344,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.tagsSortKey)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .leading,
+            alignment: .leading,
             text: Text(torrent.tags.isEmpty ? "—" : torrent.tags.joined(separator: ", "))
         )
     }
@@ -402,7 +359,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.ratio)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text(String(format: "%.2f", torrent.ratio))
         )
     }
@@ -417,7 +374,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.addedOn)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text(addedDisplay(torrent)),
             tint: .secondary
         )
@@ -440,7 +397,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.seeds)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text("\(torrent.seeds)"),
             tint: torrent.seeds > 0 ? DesignSystem.Palette.seeding : .secondary
         )
@@ -456,7 +413,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.peers)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text("\(torrent.peers)")
         )
     }
@@ -471,7 +428,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.availability)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text(torrent.progress >= 1 ? "∞" : String(format: "%.2f", torrent.availability))
         )
     }
@@ -486,7 +443,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.downloaded)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text(DesignSystem.Format.size(torrent.downloaded))
         )
     }
@@ -501,7 +458,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.uploaded)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .trailing,
+            alignment: .trailing,
             text: Text(DesignSystem.Format.size(torrent.uploaded))
         )
     }
@@ -516,7 +473,7 @@ private struct TorrentCellView: View {
         sortUsing: KeyPathComparator(\TorrentSummary.savePath)
     ) { torrent in
         TorrentCellView(
-            torrent: torrent, model: model, alignment: .leading,
+            alignment: .leading,
             text: Text(torrent.savePath.isEmpty ? "—" : torrent.savePath),
             truncates: true
         )
@@ -582,16 +539,11 @@ private struct TorrentRowMenu: View {
     let model: ListViewModel
     let torrent: TorrentSummary
 
-    /// qBittorrent semantics: right-clicking a row that is part of the
-    /// selection acts on the whole selection; otherwise on that row only.
-    private var targets: [String] {
-        model.selectedIDs.contains(torrent.id)
-            ? Array(model.selectedIDs)
-            : [torrent.id]
-    }
+    let targets: [String]
 
     var body: some View {
         Button {
+            if !model.selectedIDs.contains(torrent.id) { model.selectedIDs = [torrent.id] }
             model.openDetails()
         } label: {
             Label("Show Details", systemImage: "rectangle.bottomthird.inset.filled")

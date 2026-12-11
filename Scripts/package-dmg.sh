@@ -226,17 +226,9 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-Drift 3.0.0 is a major release bringing full qBittorrent/libtorrent engine settings, RSS feeds & auto-downloader rules, torrent creator, watched folders, speed scheduler & live speed test, and an updated libtorrent 2.1.3 engine.
-
-- **Engine & libtorrent 2.1.3** — upgrades the embedded arm64 engine to libtorrent 2.1.3 with full session settings (connections, proxy, UPnP/NAT-PMP, IP filter, DHT/LSD/PeX, encryption, anonymous mode, queueing, seeding limits, disk I/O & buffer tuning).
-- **RSS Reader & Auto-Downloader** — subscribe to RSS/Atom feeds, browse articles, filter by regex rules, and automatically queue matching torrents.
-- **Torrent Creator** — create \`.torrent\` files from local files or folders
-  with custom piece sizes, trackers, web seeds, and private flag.
-- **Watched Folders & Plugins** — monitor local folders for \`.torrent\` files to
-  auto-add, and manage tracker sync / blocklist / indexer plugins.
-- **Speed Control & Scheduler** — global and alternative transfer profiles, scheduled speed windows, network interface binding, and built-in speed test.
-- **Connection Booster & Mirror Discovery** — automatic web seed / HTTP mirror discovery and parallel ranged piece verification through libtorrent.
-- **UI & Diagnostics** — refreshed Statistics pane, redesigned tabbed Settings, Privacy Shield tunnel indicator, and improved table/window polish.
+- Added guided iPhone USB setup for Connection Booster and selection of multiple outgoing peer networks.
+- Added local IP addresses to the Peers tab and clearer tracker failure details.
+- Fixed torrent row double-clicks, context menus, and the expanded dock background.
 
 ## Install
 
@@ -264,7 +256,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift 3.0.0: libtorrent 2.1.3, full engine session settings, RSS feeds & rules, torrent creator, watched folders, speed scheduler, and UI polish.]]></description>
+      <description><![CDATA[Drift $VERSION adds guided iPhone USB setup, multiple outgoing peer networks, and fixes for torrent row interactions and the expanded dock.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

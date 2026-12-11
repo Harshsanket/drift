@@ -84,8 +84,6 @@ enum NetworkInterfaces {
     static func activeChoices() async -> [NetworkInterfaceChoice] {
         let friendly = friendlyNamesByBSD()
         let ipv4Map = activeIPv4ByBSD()
-        let nwIfaces = await activeNWInterfaces()
-        let primaryName = nwIfaces.first(where: { $0.type != .loopback })?.name
 
         var choices: [NetworkInterfaceChoice] = []
         for (bsd, ip) in ipv4Map {
@@ -93,11 +91,9 @@ enum NetworkInterfaces {
             if bsd.hasPrefix("utun") { continue }
             let rawLabel = friendly[bsd] ?? (bsd.hasPrefix("en") ? "USB / Ethernet" : bsd)
             let isTether = rawLabel.localizedCaseInsensitiveContains("iPhone")
-                || rawLabel.localizedCaseInsensitiveContains("USB")
                 || rawLabel.localizedCaseInsensitiveContains("Tether")
                 || rawLabel.localizedCaseInsensitiveContains("RNDIS")
                 || rawLabel.localizedCaseInsensitiveContains("Cellular")
-                || (bsd != primaryName && bsd.hasPrefix("en") && rawLabel != "Wi-Fi")
             choices.append(NetworkInterfaceChoice(
                 id: bsd,
                 displayName: "\(rawLabel) (\(bsd))",

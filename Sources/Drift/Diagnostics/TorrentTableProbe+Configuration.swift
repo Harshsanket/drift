@@ -61,11 +61,6 @@ extension TorrentTableProbe {
             table.intercellSpacing = NSSize(width: table.intercellSpacing.width, height: 0)
             log("intercellSpacing.height -> 0")
         }
-        if table.doubleAction != #selector(handleRowDoubleClicked) {
-            table.target = self
-            table.doubleAction = #selector(handleRowDoubleClicked)
-            log("doubleAction installed")
-        }
         if !startedClickTest,
            ProcessInfo.processInfo.arguments.contains("--test-click"),
            table.numberOfRows > 0 {

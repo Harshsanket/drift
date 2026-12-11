@@ -58,6 +58,7 @@ struct TrackerRow: Equatable, Identifiable {
     var seeds: Int
     var leeches: Int
     var downloaded: Int64
+    var error: String? = nil
 }
 
 struct PeerRow: Equatable, Identifiable {
@@ -74,6 +75,7 @@ struct PeerRow: Equatable, Identifiable {
     var countryCode: String
     var downloaded: Int64
     var uploaded: Int64
+    var localAddress: String? = nil
 }
 
 struct WebSeedRow: Equatable, Identifiable {

@@ -955,18 +955,30 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
     int complete = -1;
     int incomplete = -1;
     int downloaded = -1;
+    bool working = false;
+    std::string lastError;
     for (auto const& endpoint : tracker.endpoints) {
       for (auto const& ih : endpoint.info_hashes) {
         updating = updating || ih.updating;
         fails = std::max(fails, static_cast<int>(ih.fails));
+        working = working || (ih.start_sent && ih.fails == 0 && !ih.last_error);
+        if (ih.last_error && (lastError.empty() || !endpoint.local_endpoint.address().is_loopback())) {
+          const auto& message = ih.message;
+          const bool printable = !message.empty() && message.size() <= 240
+              && std::all_of(message.begin(), message.end(),
+                             [](unsigned char c) { return c >= 32 && c <= 126; });
+          lastError = printable ? message : ih.last_error.message();
+        }
         if (ih.scrape_complete >= 0) complete = std::max(complete, ih.scrape_complete);
         if (ih.scrape_incomplete >= 0) incomplete = std::max(incomplete, ih.scrape_incomplete);
         if (ih.scrape_downloaded >= 0) downloaded = std::max(downloaded, ih.scrape_downloaded);
       }
     }
     row["status"] = updating ? "Updating"
-                             : (fails > 0 ? "Not working"
-                                          : (tracker.verified ? "Working" : "Not contacted"));
+                             : (working ? "Working"
+                                        : (fails > 0 ? "Not working"
+                                                     : (tracker.verified ? "Working" : "Not contacted")));
+    if (!working && fails > 0 && !lastError.empty()) row["error"] = lastError;
     row["peers"] = std::max(0, complete + incomplete);
     row["seeds"] = std::max(0, complete);
     row["leeches"] = std::max(0, incomplete);
@@ -993,6 +1005,8 @@ boost::json::array Engine::peersFor(lt::torrent_handle const& handle) {
       auto endpoint = peer.remote_endpoint();
       row["ip"] = endpoint.address().to_string();
       row["port"] = endpoint.port();
+      auto local = peer.local_endpoint().address();
+      if (!local.is_unspecified()) row["localAddress"] = local.to_string();
       row["client"] = peer.client;
       std::string flags;
       if (peer.flags & lt::peer_info::seed) flags += "S";

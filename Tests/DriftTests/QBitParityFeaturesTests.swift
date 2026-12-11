@@ -248,6 +248,7 @@ final class QBitParityFeaturesTests: XCTestCase {
         settings.aioThreads = 6
         settings.autoRecheckOnCompletion = true
         settings.defaultTrackers = ["udp://tracker.example.org:6969/announce"]
+        settings.outgoingInterface = "en0,en5"
 
         let applied = try await embedded.updateSessionSettings(settings)
         XCTAssertEqual(applied.connectionsLimit, 333)
@@ -256,6 +257,9 @@ final class QBitParityFeaturesTests: XCTestCase {
         XCTAssertEqual(applied.aioThreads, 6)
         XCTAssertTrue(applied.autoRecheckOnCompletion)
         XCTAssertEqual(applied.defaultTrackers, ["udp://tracker.example.org:6969/announce"])
+        XCTAssertEqual(applied.outgoingInterface, "en0,en5")
+        let readback = try await embedded.sessionSettings()
+        XCTAssertEqual(readback.outgoingInterface, "en0,en5")
 
         let stats = embedded.engineStatistics()
         XCTAssertNotNil(stats)

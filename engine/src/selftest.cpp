@@ -143,6 +143,7 @@ bool runSelfTest(std::string const& root, std::string& error) {
     error = "selftest: seed add failed: " + ec.message();
     return false;
   }
+  seedHandle.set_upload_limit(256 * 1024);
   auto const seedPort = seeder.listen_port();
   if (!waitFor(30s, [&] {
         drain(seeder);
@@ -155,6 +156,8 @@ bool runSelfTest(std::string const& root, std::string& error) {
 
   EngineConfig config;
   config.savePath = (base / "download").string();
+  config.session.outgoingInterface = "lo0";
+  config.session.protocolMode = "tcp";
   Engine engine((base / "state").string(), config);
   if (!engine.init(error)) {
     error = "selftest: engine init failed: " + error;
@@ -176,9 +179,21 @@ bool runSelfTest(std::string const& root, std::string& error) {
     return false;
   }
 
+  bool sawBoundPeer = false;
   bool completed = waitFor(120s, [&] {
     engine.tick();
     drain(seeder);
+    if (!sawBoundPeer) {
+      auto const reply = engine.handle({{"op", "peers"}, {"id", hash}});
+      for (auto const& item : reply.at("peers").as_array()) {
+        auto const& peer = item.as_object();
+        auto const* local = peer.if_contains("localAddress");
+        if (local && *local == "127.0.0.1" && peer.at("connection") == "TCP") {
+          sawBoundPeer = true;
+          break;
+        }
+      }
+    }
     return engine.progress(hash) >= 0.999f;
   });
   if (!completed) {
@@ -186,6 +201,11 @@ bool runSelfTest(std::string const& root, std::string& error) {
             + std::to_string(engine.progress(hash)) + ")";
     return false;
   }
+  if (!sawBoundPeer) {
+    error = "selftest: no TCP peer reported its bound loopback address";
+    return false;
+  }
+  std::cout << "selftest: TCP peer reported its bound loopback address" << std::endl;
   std::cout << "selftest: download complete" << std::endl;
   auto const active = engine.handle({{"op", "list"}}).at("torrents").as_object();
   if (hash != v1Hash || active.size() != 1 || !active.contains(hash)

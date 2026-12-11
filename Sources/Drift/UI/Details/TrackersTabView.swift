@@ -49,10 +49,12 @@ struct TrackersTabView: View {
                     .width(min: 220, ideal: 340)
 
                     TableColumn("Status") { row in
-                        Text(row.status)
+                        Text(row.error ?? row.status)
                             .foregroundStyle(statusColor(row.status))
+                            .lineLimit(1)
+                            .help(row.error ?? row.status)
                     }
-                    .width(130)
+                    .width(min: 130, ideal: 175)
 
                     TableColumn("Peers") { row in
                         Text("\(row.peers)")
