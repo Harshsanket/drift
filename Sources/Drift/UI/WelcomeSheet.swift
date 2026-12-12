@@ -458,6 +458,9 @@ struct WelcomeSheet: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .disabled(!sharing.usageAvailable && !usage)
+                        .onChange(of: usage) { _, newValue in
+                            sharing.setUsageEnabled(newValue)
+                        }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)

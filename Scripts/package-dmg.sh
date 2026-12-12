@@ -107,7 +107,12 @@ done
 
 cp Support/Info.plist "$APP/Contents/Info.plist"
 if [[ -n "${DRIFT_TELEMETRY_URL:-}" ]]; then
-    plutil -insert DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
+    plutil -replace DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
+fi
+relay="$(plutil -extract DriftTelemetryURL raw "$APP/Contents/Info.plist")"
+if [[ ! "$relay" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/telemetry$ ]]; then
+    echo "error: invalid Drift telemetry endpoint" >&2
+    exit 1
 fi
 if [[ -n "${DRIFT_SENTRY_DSN:-}" ]]; then
     plutil -insert DriftSentryDSN -string "$DRIFT_SENTRY_DSN" "$APP/Contents/Info.plist"
@@ -252,10 +257,8 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- **Faster large libraries.** Drift Engine 0.2.0 batches status checks and reduces background work when torrents are paused.
-- **Safer saves.** Drift checks that new torrents and speed limits are saved, reports failed removals and lets you cancel quitting if a checkpoint fails.
-- **Home and Details.** The column header matches the toolbar, and the table background continues behind the expanded Liquid Glass dock.
-- **Search.** Built-in search providers and support for local Python search plugins expand the available search options.
+- Restores the optional usage and diagnostic sharing switches in Settings and setup, keeping both preferences independent and opt-in.
+- Includes Drift Engine 0.2.0, faster large libraries, safer saves, expanded search options, and the refreshed Liquid Glass dock.
 
 ## Install
 
@@ -283,7 +286,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION includes Drift Engine 0.2.0, faster large libraries, safer saves, expanded search options and a refreshed Liquid Glass dock.]]></description>
+      <description><![CDATA[Drift $VERSION includes Drift Engine 0.2.0, faster large libraries, safer saves, expanded search options, a refreshed Liquid Glass dock, and restored optional usage and diagnostic sharing.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

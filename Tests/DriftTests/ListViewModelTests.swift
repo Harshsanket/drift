@@ -568,4 +568,27 @@ struct ListViewModelTests {
         #expect(!model.showBoostSheet)
     }
 
+    @Test func telemetryConfigAndPackagingPreserveSharingEndpoints() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // DriftTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+        let plistURL = root.appendingPathComponent("Support/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let plist = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+        let telemetryString = plist?["DriftTelemetryURL"] as? String
+        let url = telemetryString.flatMap(URL.init(string:))
+        #expect(url?.scheme == "https")
+        #expect(url?.host != nil)
+        #expect(url?.path == "/telemetry")
+        #expect(url?.query == nil && url?.fragment == nil)
+
+        let releaseScript = try String(
+            contentsOf: root.appendingPathComponent("Scripts/package-release-app.sh"),
+            encoding: .utf8
+        )
+        #expect(releaseScript.contains("cp Support/Info.plist"))
+        #expect(releaseScript.contains("DriftTelemetryURL"))
+    }
+
 }

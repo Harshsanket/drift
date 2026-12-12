@@ -229,8 +229,7 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 
-Set `DRIFT_TELEMETRY_URL` and/or `DRIFT_SENTRY_DSN` when running
-`package-dmg.sh` or `package-dev-app.sh` to enable opt-in telemetry endpoints.
+Both packaging scripts use the bundled HTTPS relay. Set `DRIFT_TELEMETRY_URL` to override it or `DRIFT_SENTRY_DSN` to configure optional Sentry reporting.
 Usage details and crash diagnostics are each opt-in under **Settings →
 About → Sharing** (with full disclosure under **About Telemetry & Privacy…**).
 **Help → Report a Bug** can export a report locally or send feedback when

@@ -103,6 +103,7 @@ final class DriftTelemetry {
     private var diagnosticCounts: [String: Int] = [:]
 
     var diagnosticsAvailable: Bool { sentryDSN != nil || usageAvailable }
+    var feedbackAvailable: Bool { sentryDSN != nil }
 
     func start() {
         guard !started else { return }
@@ -137,10 +138,12 @@ final class DriftTelemetry {
     }
 
     func setUsageEnabled(_ enabled: Bool) {
-        guard usageEnabled != enabled else { return }
+        guard usageAvailable || !enabled, usageEnabled != enabled else { return }
         usageEnabled = enabled
         defaults.set(enabled, forKey: Self.usageKey)
-        if !enabled {
+        if enabled {
+            flushUsage()
+        } else {
             usageGeneration += 1
             usageTask?.cancel()
             usageTask = nil
@@ -181,7 +184,7 @@ final class DriftTelemetry {
     }
 
     func setDiagnosticsEnabled(_ enabled: Bool) {
-        guard diagnosticsAvailable, enabled != diagnosticsEnabled else { return }
+        guard diagnosticsAvailable || !enabled, enabled != diagnosticsEnabled else { return }
         diagnosticsEnabled = enabled
         defaults.set(enabled, forKey: Self.diagnosticsKey)
         if enabled {

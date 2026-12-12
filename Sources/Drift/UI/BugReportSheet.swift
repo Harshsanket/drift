@@ -183,7 +183,7 @@ struct BugReportSheet: View {
                 Link("Open GitHub Issues", destination: URL(string: "https://github.com/Harshsanket/drift/issues")!)
                 Spacer()
                 Button("Export…", action: export)
-                if DriftTelemetry.shared.diagnosticsAvailable {
+                if DriftTelemetry.shared.feedbackAvailable {
                     Button(sending ? "Sending…" : "Send Report") { Task { await send() } }
                         .buttonStyle(.borderedProminent)
                         .disabled(sending || submitted || description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

@@ -61,40 +61,21 @@ else
 fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-cat > "$APP/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleDisplayName</key>
-    <string>Drift</string>
-    <key>CFBundleExecutable</key>
-    <string>Drift</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.harshsanket.drift</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>Drift</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>$VERSION</string>
-    <key>CFBundleVersion</key>
-    <string>$BUILD</string>
-    <key>LSApplicationCategoryType</key>
-    <string>public.app-category.utilities</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>26.0</string>
-    <key>NSPrincipalClass</key>
-    <string>NSApplication</string>
-</dict>
-</plist>
-PLIST
+cp Support/Info.plist "$APP/Contents/Info.plist"
+if [[ -n "${DRIFT_TELEMETRY_URL:-}" ]]; then
+    plutil -replace DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
+fi
+relay="$(plutil -extract DriftTelemetryURL raw "$APP/Contents/Info.plist")"
+if [[ ! "$relay" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/telemetry$ ]]; then
+    echo "error: invalid Drift telemetry endpoint" >&2
+    exit 1
+fi
+if [[ -n "${DRIFT_SENTRY_DSN:-}" ]]; then
+    plutil -replace DriftSentryDSN -string "$DRIFT_SENTRY_DSN" "$APP/Contents/Info.plist" 2>/dev/null \
+        || plutil -insert DriftSentryDSN -string "$DRIFT_SENTRY_DSN" "$APP/Contents/Info.plist"
+fi
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
 
 echo "== signing =="
 IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \

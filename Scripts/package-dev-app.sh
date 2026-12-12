@@ -68,7 +68,12 @@ fi
 
 cp Support/Info.plist "$APP/Contents/Info.plist"
 if [[ -n "${DRIFT_TELEMETRY_URL:-}" ]]; then
-    plutil -insert DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
+    plutil -replace DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
+fi
+relay="$(plutil -extract DriftTelemetryURL raw "$APP/Contents/Info.plist")"
+if [[ ! "$relay" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/telemetry$ ]]; then
+    echo "error: invalid Drift telemetry endpoint" >&2
+    exit 1
 fi
 if [[ -n "${DRIFT_SENTRY_DSN:-}" ]]; then
     plutil -insert DriftSentryDSN -string "$DRIFT_SENTRY_DSN" "$APP/Contents/Info.plist"
