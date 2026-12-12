@@ -1,8 +1,7 @@
 # Drift
 
 <p align="center">
-  <b>Drift</b> — a native macOS BitTorrent client with a built-in engine.<br>
-  No server, no Docker, no separate qBittorrent install.
+  <b>Drift</b> — a native macOS Torrent client
 </p>
 
 ![Version 3.1.0](https://img.shields.io/badge/version-3.1.0-blue)
