@@ -56,6 +56,8 @@
 	<string>public.app-category.utilities</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUPublicEDKey</key>
+	<string>xYqeTNKL36lOZTYmMc/rblo81WuGvpjLNpXE2MK1CTY=</string>
 	<key>SUEnableAutomaticChecks</key>
 	<false/>
 </dict>

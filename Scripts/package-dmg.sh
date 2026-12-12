@@ -114,7 +114,11 @@ if [[ -n "${DRIFT_SENTRY_DSN:-}" ]]; then
 fi
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
-plutil -insert SUPublicEDKey -string "$PUBLIC_BASE64" "$APP/Contents/Info.plist"
+# Dev and release builds must trust the same Sparkle signing key.
+if [[ "$(plutil -extract SUPublicEDKey raw "$APP/Contents/Info.plist")" != "$PUBLIC_BASE64" ]]; then
+    echo "error: signing key does not match the pinned Sparkle public key" >&2
+    exit 1
+fi
 
 SYMBOLS_DIR="$DIST_DIR/symbols/$VERSION-$BUILD"
 mkdir -p "$SYMBOLS_DIR"
