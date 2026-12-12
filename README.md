@@ -5,7 +5,6 @@
   No server, no Docker, no separate qBittorrent install.
 </p>
 
-![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 ![Version 3.1.0](https://img.shields.io/badge/version-3.1.0-blue)
 
 ## Screenshots
@@ -24,8 +23,8 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-**Status: beta (v3.1.0).** It is in active development; expect rough edges
-and please report anything odd via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.1.0** is in active development;
+please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
 ## Features
 
