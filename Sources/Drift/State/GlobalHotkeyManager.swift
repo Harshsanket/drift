@@ -120,13 +120,12 @@ final class GlobalHotkeyManager {
         case .resumeAll:
             model?.resumeAll()
         case .toggleTunnel:
-            let tunnel = TunnelService.shared
-            if !tunnel.enabled, tunnel.storedProfileText() == nil {
-                NSApp.activate(ignoringOtherApps: true)
-                model?.tunnelSettingsRequest += 1
-                WindowOpener.openSettings?()
-            } else {
-                tunnel.enabled.toggle()
+            Task { @MainActor [weak self] in
+                await TunnelService.shared.toggleFromUserAction {
+                    NSApp.activate(ignoringOtherApps: true)
+                    self?.model?.tunnelSettingsRequest += 1
+                    WindowOpener.openSettings?()
+                }
             }
         case .toggleAltSpeed:
             model?.toggleAlternativeSpeed()

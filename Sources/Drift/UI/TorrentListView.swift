@@ -25,6 +25,8 @@ struct TorrentListView: View {
             }
         }
         .tableStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .scrollEdgeEffectHidden(true, for: .bottom)
         // Selection clicks trigger a SwiftUI re-render of the table whose
         // implicit animation eased every row/cell from its un-padded
         // mid-render geometry to the final one — a visible ~5pt/10pt shift
@@ -32,7 +34,7 @@ struct TorrentListView: View {
         // animation, so strip it from the whole update transaction.
         .transaction { $0.animation = nil }
         // SwiftUI draws its own alternating background at the default 24pt row
-        // metric behind the AppKit table; the probe stripes the real 34pt rows,
+        // metric behind the AppKit table; the probe stripes the actual rows,
         // but SwiftUI's pattern used to leak into the empty area below the last
         // row at the wrong pitch. Disable it and let the probe own striping.
         .alternatingRowBackgrounds(.disabled)
@@ -41,8 +43,29 @@ struct TorrentListView: View {
         }
         .overlay {
             if model.filtered.isEmpty {
-                emptyState
-                    .padding(.bottom, dockClearance)
+                GeometryReader { proxy in
+                    let available = max(0, proxy.size.height - dockClearance - 28)
+                    Group {
+                        if available >= 200 {
+                            emptyState
+                        } else if model.isConnected {
+                            VStack(spacing: 8) {
+                                Text(model.torrents.isEmpty ? "No Torrents" : "No Matching Torrents")
+                                    .font(.headline)
+                                if model.torrents.isEmpty {
+                                    Button("Add Torrent…") { model.showAddSheet = true }
+                                } else {
+                                    Button("Clear Filters", action: model.clearTorrentFilters)
+                                }
+                            }
+                        } else {
+                            Text(model.connectionState.label)
+                        }
+                    }
+                    .frame(width: proxy.size.width, height: available)
+                    .clipped()
+                    .offset(y: 28)
+                }
             }
         }
         .alert(
@@ -178,15 +201,29 @@ struct TorrentListView: View {
     }
 }
 
+struct RowHeightMenu: View {
+    @AppStorage("drift.tableRowHeight") private var height = Double(DesignSystem.Metrics.tableRowHeight)
+
+    var body: some View {
+        Menu("Row Height") {
+            Picker("Row Height", selection: $height) {
+                Text("Compact").tag(28.0)
+                Text("Standard").tag(34.0)
+                Text("Large").tag(42.0)
+                Text("Extra Large").tag(52.0)
+            }
+            .pickerStyle(.inline)
+        }
+    }
+}
+
 private extension View {
-    /// Fixed 34pt table cell with 10pt side insets.
+    /// The native table controls vertical spacing.
     func tableCell(_ alignment: Alignment = .leading) -> some View {
         self
             .padding(.horizontal, DesignSystem.Metrics.tableCellHPad)
             .frame(maxWidth: .infinity, alignment: alignment)
-            .frame(height: DesignSystem.Metrics.tableCellHeight)
-            .padding(.vertical, DesignSystem.Metrics.tableCellVPad)
-
+            .lineLimit(1)
     }
 }
 
@@ -206,83 +243,103 @@ private extension View {
     tagsColumn(model)
 }
 
+func rowForegroundStyle(_ style: some ShapeStyle, selected: Bool) -> AnyShapeStyle {
+    selected ? AnyShapeStyle(.primary) : AnyShapeStyle(style)
+}
+
 // Extraction keeps the Table's column closure small enough to type-check.
 @TableColumnBuilder<TorrentSummary, KeyPathComparator<TorrentSummary>>
 @MainActor private func baseColumns(_ model: ListViewModel)
     -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
     TableColumn("Name", sortUsing: KeyPathComparator(\TorrentSummary.name)) { torrent in
+        let selected = model.selectedIDs.contains(torrent.id)
         HStack(spacing: DesignSystem.Spacing.sm) {
             Image(systemName: torrent.status.systemImage)
-                .foregroundStyle(torrent.status.tint)
+                .foregroundStyle(rowForegroundStyle(torrent.status.tint, selected: selected))
             Text(torrent.name)
                 .lineLimit(1)
                 .truncationMode(.tail)
             if DownloadCenter.shared.eligibility(for: torrent.id)?.boostable == true {
                 Image(systemName: "bolt.horizontal.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(rowForegroundStyle(Color.orange, selected: selected))
                     .font(.caption2)
                     .help("Boostable — this torrent reports HTTP web seeds (use its context menu)")
             }
         }
         .tableCell(.leading)
     }
-    .width(min: 220, ideal: 320)
+    .width(min: 140, ideal: 230)
 
     TableColumn("Status", sortUsing: KeyPathComparator(\TorrentSummary.status)) { torrent in
+        let selected = model.selectedIDs.contains(torrent.id)
         Text(torrent.status.label)
-            .foregroundStyle(torrent.status.tint)
+            .foregroundStyle(rowForegroundStyle(torrent.status.tint, selected: selected))
             .tableCell(.leading)
     }
-    .width(110)
+    .width(min: 78, ideal: 94)
     .customizationID("status")
 
     TableColumn("Progress", sortUsing: KeyPathComparator(\TorrentSummary.progress)) { torrent in
+        let selected = model.selectedIDs.contains(torrent.id)
         HStack(spacing: DesignSystem.Spacing.sm) {
             ProgressView(value: torrent.progress)
                 .progressViewStyle(.linear)
-                .tint(torrent.status.tint)
+                .tint(selected ? Color.white : torrent.status.tint)
             Text(DesignSystem.Format.percent(torrent.progress))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(rowForegroundStyle(.secondary, selected: selected))
                 .fixedSize()
         }
         .tableCell(.leading)
     }
-    .width(150)
+    .width(min: 100, ideal: 112)
     .customizationID("progress")
 
     TableColumn("Size", sortUsing: KeyPathComparator(\TorrentSummary.size)) { torrent in
         Text(DesignSystem.Format.size(torrent.size))
+            .minimumScaleFactor(0.85)
             .monospacedDigit()
             .tableCell(.trailing)
     }
-    .width(84)
+    .width(min: 64, ideal: 86)
     .customizationID("size")
 
     TableColumn("DL", sortUsing: KeyPathComparator(\TorrentSummary.downloadSpeed)) { torrent in
+        let selected = model.selectedIDs.contains(torrent.id)
+        let style: AnyShapeStyle = torrent.downloadSpeed > 0
+            ? AnyShapeStyle(DesignSystem.Palette.downloading)
+            : AnyShapeStyle(.secondary)
         Text(DesignSystem.Format.speed(torrent.downloadSpeed))
+            .minimumScaleFactor(0.85)
+            .help(DesignSystem.Format.speed(torrent.downloadSpeed))
             .monospacedDigit()
-            .foregroundStyle(torrent.downloadSpeed > 0 ? DesignSystem.Palette.downloading : .secondary)
+            .foregroundStyle(rowForegroundStyle(style, selected: selected))
             .tableCell(.trailing)
     }
-    .width(104)
+    .width(min: 62, ideal: 76, max: 320)
     .customizationID("downloadSpeed")
 
     TableColumn("UP", sortUsing: KeyPathComparator(\TorrentSummary.uploadSpeed)) { torrent in
+        let selected = model.selectedIDs.contains(torrent.id)
+        let style: AnyShapeStyle = torrent.uploadSpeed > 0
+            ? AnyShapeStyle(DesignSystem.Palette.seeding)
+            : AnyShapeStyle(.secondary)
         Text(DesignSystem.Format.speed(torrent.uploadSpeed))
+            .minimumScaleFactor(0.85)
+            .help(DesignSystem.Format.speed(torrent.uploadSpeed))
             .monospacedDigit()
-            .foregroundStyle(torrent.uploadSpeed > 0 ? DesignSystem.Palette.seeding : .secondary)
+            .foregroundStyle(rowForegroundStyle(style, selected: selected))
             .tableCell(.trailing)
     }
-    .width(104)
+    .width(min: 62, ideal: 76, max: 320)
     .customizationID("uploadSpeed")
 
     TableColumn("ETA", sortUsing: KeyPathComparator(\TorrentSummary.etaSortKey)) { torrent in
-        Text(DesignSystem.Format.eta(torrent.eta))
+        Text(torrent.etaText)
             .monospacedDigit()
             .tableCell(.trailing)
     }
-    .width(80)
+    .width(min: 54, ideal: 70)
     .customizationID("eta")
 }
 
@@ -294,18 +351,16 @@ private struct TorrentCellView: View {
     let text: Text
     var truncates = false
     var tint: Color?
+    var isSelected = false
 
     var body: some View {
         text
             .monospacedDigit()
-            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary))
+            .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : (tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary)))
             .lineLimit(1)
             .truncationMode(truncates ? .middle : .tail)
             .padding(.horizontal, DesignSystem.Metrics.tableCellHPad)
             .frame(maxWidth: .infinity, alignment: Alignment(horizontal: alignment, vertical: .center))
-            .frame(height: DesignSystem.Metrics.tableCellHeight)
-            .padding(.vertical, DesignSystem.Metrics.tableCellVPad)
-
     }
 }
 
@@ -317,10 +372,11 @@ private struct TorrentCellView: View {
     ) { torrent in
         TorrentCellView(
             alignment: .leading,
-            text: Text(torrent.category ?? "—")
+            text: Text(torrent.category ?? "—"),
+            isSelected: model.selectedIDs.contains(torrent.id)
         )
     }
-    .width(100)
+    .width(min: 66, ideal: 100)
     .customizationID("category")
     .defaultVisibility(.hidden)
 }
@@ -333,10 +389,11 @@ private struct TorrentCellView: View {
     ) { torrent in
         TorrentCellView(
             alignment: .leading,
-            text: Text(torrent.tags.isEmpty ? "—" : torrent.tags.joined(separator: ", "))
+            text: Text(torrent.tags.isEmpty ? "—" : torrent.tags.joined(separator: ", ")),
+            isSelected: model.selectedIDs.contains(torrent.id)
         )
     }
-    .width(100)
+    .width(min: 66, ideal: 100)
     .customizationID("tags")
     .defaultVisibility(.hidden)
 }
@@ -349,10 +406,11 @@ private struct TorrentCellView: View {
     ) { torrent in
         TorrentCellView(
             alignment: .trailing,
-            text: Text(String(format: "%.2f", torrent.ratio))
+            text: Text(String(format: "%.2f", torrent.ratio)),
+            isSelected: model.selectedIDs.contains(torrent.id)
         )
     }
-    .width(70)
+    .width(min: 48, ideal: 70)
     .customizationID("ratio")
     .defaultVisibility(.hidden)
 }
@@ -366,10 +424,11 @@ private struct TorrentCellView: View {
         TorrentCellView(
             alignment: .trailing,
             text: Text(addedDisplay(torrent)),
-            tint: .secondary
+            tint: .secondary,
+            isSelected: model.selectedIDs.contains(torrent.id)
         )
     }
-    .width(110)
+    .width(min: 73, ideal: 110)
     .customizationID("addedOn")
     .defaultVisibility(.hidden)
 }
@@ -390,10 +449,11 @@ private struct TorrentCellView: View {
         TorrentCellView(
             alignment: .trailing,
             text: Text("\(torrent.seeds)"),
-            tint: torrent.seeds > 0 ? DesignSystem.Palette.seeding : .secondary
+            tint: torrent.seeds > 0 ? DesignSystem.Palette.seeding : .secondary,
+            isSelected: model.selectedIDs.contains(torrent.id)
         )
     }
-    .width(60)
+    .width(min: 48, ideal: 60)
     .customizationID("seeds")
     .defaultVisibility(.hidden)
 }
@@ -406,10 +466,11 @@ private struct TorrentCellView: View {
     ) { torrent in
         TorrentCellView(
             alignment: .trailing,
-            text: Text("\(torrent.peers)")
+            text: Text("\(torrent.peers)"),
+            isSelected: model.selectedIDs.contains(torrent.id)
         )
     }
-    .width(60)
+    .width(min: 48, ideal: 60)
     .customizationID("peers")
     .defaultVisibility(.hidden)
 }
@@ -425,18 +486,7 @@ private struct TorrentBoostMenu: View {
     }
 
     private var menuLabel: String {
-        if !BoosterSettings.shared.enabled { return "Boost with Connection Booster (off in settings)" }
-        if !model.isConnected { return "Boost with Connection Booster (no connection)" }
-        let status = DownloadCenter.shared.boosts
-            .first { $0.hash == torrent.id && $0.status != .failed && $0.status != .done }?
-            .status
-        if status != nil { return "Boosting…" }
-        switch eligibility {
-        case .some(let info) where info.boostable:
-            return "Boost with Connection Booster (\(info.webSeedCount) web seeds)"
-        default:
-            return "Boost with Connection Booster (choose a mirror URL…)"
-        }
+        eligibility?.boostable == true ? "Boost Download" : "Boost from Mirror…"
     }
 
     var body: some View {
@@ -447,7 +497,7 @@ private struct TorrentBoostMenu: View {
         }
         .disabled(
             !model.isConnected
-                || torrent.progress >= 1
+                || torrent.status == .stopped || torrent.progress >= 1
         )
         Button {
             model.requestBoostMirrorPrompt(for: torrent)
@@ -456,12 +506,9 @@ private struct TorrentBoostMenu: View {
         }
         .disabled(
             !model.isConnected
-                || torrent.progress >= 1
+                || torrent.status == .stopped || torrent.progress >= 1
         )
-        if let info = eligibility, info.boostable {
-            Text(info.seeds.prefix(2).joined(separator: "\n"))
-                .font(.caption)
-        }
+
     }
 }
 
@@ -478,7 +525,6 @@ private struct TorrentRowMenu: View {
         } label: {
             Label("Show Details", systemImage: "rectangle.bottomthird.inset.filled")
         }
-
         Divider()
 
         Button {
@@ -520,75 +566,79 @@ private struct TorrentRowMenu: View {
 
         Divider()
 
-        Button {
-            model.recheckTorrents(targets)
-        } label: {
-            Label("Recheck", systemImage: "arrow.triangle.2.circlepath")
-        }
-        .disabled(actionUnavailable(false))
-
-        Button {
-            if model.selectedIDs.contains(torrent.id) {
-                model.requestSetLocation(targets)
-            } else {
-                model.requestSetLocation([torrent.id])
+        Menu("Files") {
+            Button {
+                model.recheckTorrents(targets)
+            } label: {
+                Label("Recheck", systemImage: "arrow.triangle.2.circlepath")
             }
-        } label: {
-            Label("Location…", systemImage: "folder")
-        }
-        .disabled(!model.isConnected)
+            .disabled(actionUnavailable(false))
 
-        Button {
-            model.requestRename(torrent.id)
-        } label: {
-            Label("Rename…", systemImage: "pencil")
-        }
-        .disabled(!model.isConnected)
-
-        Button {
-            let contentPath = (NSString(string: torrent.savePath).expandingTildeInPath as NSString)
-                .appendingPathComponent(torrent.name)
-            QuickLookPreviewController.shared.preview(path: contentPath)
-        } label: {
-            Label("Quick Look", systemImage: "eye")
-        }
-        .disabled(torrent.savePath.isEmpty)
-
-        Button {
-            let expanded = NSString(string: torrent.savePath).expandingTildeInPath
-            guard FileManager.default.isReadableFile(atPath: expanded) else {
-                writeProbeLog("[ui] open destination skipped (unreadable) \(expanded)")
-                return
+            Button {
+                if model.selectedIDs.contains(torrent.id) {
+                    model.requestSetLocation(targets)
+                } else {
+                    model.requestSetLocation([torrent.id])
+                }
+            } label: {
+                Label("Location…", systemImage: "folder")
             }
-            let root = DownloadCenter.shared.openDestinationFolder(expanded)
-            if root { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: expanded) }
-        } label: {
-            Label("Open Destination Folder", systemImage: "arrow.up.right.folder")
+            .disabled(!model.isConnected)
+
+            Button {
+                model.requestRename(torrent.id)
+            } label: {
+                Label("Rename…", systemImage: "pencil")
+            }
+            .disabled(!model.isConnected)
+
+            Button {
+                let contentPath = (NSString(string: torrent.savePath).expandingTildeInPath as NSString)
+                    .appendingPathComponent(torrent.name)
+                QuickLookPreviewController.shared.preview(path: contentPath)
+            } label: {
+                Label("Quick Look", systemImage: "eye")
+            }
+            .disabled(torrent.savePath.isEmpty)
+
+            Button {
+                let expanded = NSString(string: torrent.savePath).expandingTildeInPath
+                guard FileManager.default.isReadableFile(atPath: expanded) else {
+                    writeProbeLog("[ui] open destination skipped (unreadable) \(expanded)")
+                    return
+                }
+                let root = DownloadCenter.shared.openDestinationFolder(expanded)
+                if root { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: expanded) }
+            } label: {
+                Label("Open Destination Folder", systemImage: "arrow.up.right.folder")
+            }
+            .disabled(torrent.savePath.isEmpty)
         }
-        .disabled(torrent.savePath.isEmpty)
 
         Divider()
 
-        TorrentBoostMenu(model: model, torrent: torrent)
+        Menu("Speed & Boost") {
+            TorrentBoostMenu(model: model, torrent: torrent)
 
-        Button {
-            model.scheduleControlsTargets = targets
-            model.scheduleControlsTarget = torrent
-        } label: {
-            Label("Speed & Schedule…", systemImage: "timer")
-        }
-        .disabled(!model.isConnected)
+            Button {
+                model.scheduleControlsTargets = targets
+                model.scheduleControlsTarget = torrent
+            } label: {
+                Label("Speed & Schedule…", systemImage: "timer")
+            }
+            .disabled(!model.isConnected)
 
-        Menu {
-            speedLimitButton("Unlimited", bytes: 0, torrent: torrent, targets: targets)
-            speedLimitButton("512 KB/s", bytes: 512 * 1024, torrent: torrent, targets: targets)
-            speedLimitButton("1 MB/s", bytes: 1024 * 1024, torrent: torrent, targets: targets)
-            speedLimitButton("5 MB/s", bytes: 5 * 1024 * 1024, torrent: torrent, targets: targets)
-            speedLimitButton("10 MB/s", bytes: 10 * 1024 * 1024, torrent: torrent, targets: targets)
-        } label: {
-            Label("Download Speed Limit", systemImage: "speedometer")
+            Menu {
+                speedLimitButton("Unlimited", bytes: 0, torrent: torrent, targets: targets)
+                speedLimitButton("512 KB/s", bytes: 512 * 1024, torrent: torrent, targets: targets)
+                speedLimitButton("1 MB/s", bytes: 1024 * 1024, torrent: torrent, targets: targets)
+                speedLimitButton("5 MB/s", bytes: 5 * 1024 * 1024, torrent: torrent, targets: targets)
+                speedLimitButton("10 MB/s", bytes: 10 * 1024 * 1024, torrent: torrent, targets: targets)
+            } label: {
+                Label("Download Speed Limit", systemImage: "speedometer")
+            }
+            .disabled(!model.isConnected)
         }
-        .disabled(!model.isConnected)
 
         Menu {
             Button {
@@ -621,34 +671,37 @@ private struct TorrentRowMenu: View {
 
         Divider()
 
-        Toggle(isOn: Binding(
-            get: { torrent.sequential },
-            set: { _ in model.toggleSequentialDownload(targets) }
-        )) {
-            Label("Sequential Download", systemImage: "arrow.down.number")
-        }
+        Menu("Options") {
+            RowHeightMenu()
+            Toggle(isOn: Binding(
+                get: { torrent.sequential },
+                set: { _ in model.toggleSequentialDownload(targets) }
+            )) {
+                Label("Sequential Download", systemImage: "arrow.down.number")
+            }
 
-        Toggle(isOn: Binding(
-            get: { torrent.firstLastPiecePriority },
-            set: { _ in model.toggleFirstLastPiecePriority(targets) }
-        )) {
-            Label("First & Last Piece Priority", systemImage: "rectangle.split.2x1")
-        }
+            Toggle(isOn: Binding(
+                get: { torrent.firstLastPiecePriority },
+                set: { _ in model.toggleFirstLastPiecePriority(targets) }
+            )) {
+                Label("First & Last Piece Priority", systemImage: "rectangle.split.2x1")
+            }
 
-        Toggle(isOn: Binding(
-            get: { torrent.superSeeding },
-            set: { model.setSuperSeeding(targets, enabled: $0) }
-        )) {
-            Label("Super Seeding", systemImage: "arrow.up.circle")
-        }
+            Toggle(isOn: Binding(
+                get: { torrent.superSeeding },
+                set: { model.setSuperSeeding(targets, enabled: $0) }
+            )) {
+                Label("Super Seeding", systemImage: "arrow.up.circle")
+            }
 
-        Divider()
+            Divider()
 
-        Toggle(isOn: Binding(
-            get: { torrent.autoManaged },
-            set: { model.setTorrentAutoManagement(targets, enabled: $0) }
-        )) {
-            Label("Automatic Torrent Management", systemImage: "automatic")
+            Toggle(isOn: Binding(
+                get: { torrent.autoManaged },
+                set: { model.setTorrentAutoManagement(targets, enabled: $0) }
+            )) {
+                Label("Automatic Torrent Management", systemImage: "automatic")
+            }
         }
 
         Divider()
@@ -689,7 +742,7 @@ private struct TorrentRowMenu: View {
             }
             .disabled(!model.isConnected)
         } label: {
-            Label(torrent.category ?? "Category", systemImage: "folder.badge.gearshape")
+            Label("Category", systemImage: "folder.badge.gearshape")
         }
         .disabled(!model.isConnected)
 
@@ -716,43 +769,45 @@ private struct TorrentRowMenu: View {
             }
             .disabled(!model.isConnected)
         } label: {
-            Label(torrent.tags.isEmpty ? "Tags" : torrent.tags.joined(separator: ", "), systemImage: "tag")
+            Label("Tags", systemImage: "tag")
         }
 
         Divider()
 
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(torrent.name, forType: .string)
-        } label: {
-            Label("Copy Name", systemImage: "doc.on.doc")
-        }
-
-        Button {
-            var comps = URLComponents()
-            comps.scheme = "magnet"
-            var items = [
-                URLQueryItem(name: "xt", value: "urn:btih:\(torrent.id)"),
-                URLQueryItem(name: "dn", value: torrent.name),
-            ]
-            if let trackers = model.details(for: torrent.id)?.trackers {
-                for tracker in trackers where tracker.url.hasPrefix("http") || tracker.url.hasPrefix("udp") || tracker.url.hasPrefix("wss") {
-                    items.append(URLQueryItem(name: "tr", value: tracker.url))
-                }
+        Menu("Copy") {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(torrent.name, forType: .string)
+            } label: {
+                Label("Name", systemImage: "doc.on.doc")
             }
-            comps.queryItems = items
-            let magnet = comps.string ?? "magnet:?xt=urn:btih:\(torrent.id)"
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(magnet, forType: .string)
-        } label: {
-            Label("Copy Magnet Link", systemImage: "link")
-        }
 
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(torrent.id, forType: .string)
-        } label: {
-            Label("Copy Info Hash", systemImage: "number")
+            Button {
+                var comps = URLComponents()
+                comps.scheme = "magnet"
+                var items = [
+                    URLQueryItem(name: "xt", value: "urn:btih:\(torrent.id)"),
+                    URLQueryItem(name: "dn", value: torrent.name),
+                ]
+                if let trackers = model.details(for: torrent.id)?.trackers {
+                    for tracker in trackers where tracker.url.hasPrefix("http") || tracker.url.hasPrefix("udp") || tracker.url.hasPrefix("wss") {
+                        items.append(URLQueryItem(name: "tr", value: tracker.url))
+                    }
+                }
+                comps.queryItems = items
+                let magnet = comps.string ?? "magnet:?xt=urn:btih:\(torrent.id)"
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(magnet, forType: .string)
+            } label: {
+                Label("Magnet Link", systemImage: "link")
+            }
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(torrent.id, forType: .string)
+            } label: {
+                Label("Info Hash", systemImage: "number")
+            }
         }
     }
 

@@ -238,24 +238,26 @@ final class EmbeddedStore: @unchecked Sendable {
     }
 
     static func summary(id: String, _ json: [String: Any]) -> TorrentSummary {
-        let eta: TimeInterval? = json["eta"] is NSNull ? nil : (json["eta"] as? NSNumber)?.doubleValue
+        let status = TorrentStatus(rawValue: string(json["status"]) ?? "") ?? .downloading
         return TorrentSummary(
             id: id,
             name: string(json["name"]) ?? "Untitled",
-            status: TorrentStatus(rawValue: string(json["status"]) ?? "") ?? .downloading,
+            status: status,
             progress: double(json["progress"]),
             size: int(json["size"]),
-            downloadSpeed: int(json["downloadSpeed"]),
-            uploadSpeed: int(json["uploadSpeed"]),
-            eta: eta,
+            downloadSpeed: status == .stopped ? 0 : int(json["downloadSpeed"]),
+            uploadSpeed: status == .stopped ? 0 : int(json["uploadSpeed"]),
+            eta: status == .downloading ? (json["eta"] as? NSNumber)?.doubleValue : nil,
             timeActive: double(json["timeActive"]),
             category: string(json["category"]),
             tags: (json["tags"] as? [String]) ?? [],
             ratio: double(json["ratio"]),
             seeds: Int(int(json["seeds"])),
             peers: Int(int(json["peers"])),
-            availability: double(json["availability"]),
+            availability: (json["availability"] as? NSNumber)?.doubleValue ?? -1,
             downloaded: int(json["downloaded"]),
+            completedBytes: int(json["completedBytes"] ?? json["downloaded"]),
+            remainingBytes: int(json["remainingBytes"]),
             uploaded: int(json["uploaded"]),
             savePath: string(json["savePath"]) ?? "",
             addedOn: double(json["addedOn"]),
@@ -293,7 +295,8 @@ final class EmbeddedStore: @unchecked Sendable {
             reannounceIn: double(generalJSON["reannounceIn"]),
             totalWanted: int(generalJSON["totalWanted"]),
             totalWantedDone: int(generalJSON["totalWantedDone"]),
-            isPrivate: bool(generalJSON["isPrivate"]),
+            isPrivate: generalJSON["isPrivate"] as? Bool,
+            pieceAvailability: generalJSON["pieceAvailability"] as? [Int] ?? [],
             hashV2: string(generalJSON["hashV2"]) ?? "",
             seedsConnected: Int(int(generalJSON["seedsConnected"])),
             seedsTotal: Int(int(generalJSON["seedsTotal"])),
@@ -554,7 +557,7 @@ actor EmbeddedConnection {
 
     private func handle(_ message: EngineMessage) {
         let op = message.raw["op"] as? String ?? ""
-        if op == "state" || op == "alert" || op == "log" || op == "pong" {
+        if op == "state" || op == "diagnostic" || op == "alert" || op == "log" || op == "pong" {
             eventHandler?(message)
             return
         }
@@ -639,8 +642,10 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     private var searchTasks: [Int64: Task<Void, Never>] = [:]
     private var nextSearchID: Int64 = 1
     private let refreshLock = NSLock()
+    private var updateScheduled = false
     private var refreshRunning = false
     private var refreshPending = false
+    private var pendingAdds: [(String, String)] = []
     private var supervisorTask: Task<Void, Never>?
     private var connection: EmbeddedConnection?
     private var process: Process?
@@ -648,7 +653,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     private var disconnectedAt: ContinuousClock.Instant?
     private var connected = false
     private var version = "embedded"
-    private var reportedEngineVersion = "0.1.0"
+    private var reportedEngineVersion = "0.2.0"
     private var reportedLibtorrentVersion = "unknown"
     private var reportedListenPort = 0
     private var readyWaiters: [CheckedContinuation<String, Error>] = []
@@ -710,7 +715,13 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    func stop() async {
+    func checkpointBeforeQuit() async throws {
+        guard let connection = currentConnection() else { return }
+        _ = try await connection.request(EngineMessage(raw: ["op": "checkpoint"]))
+    }
+
+    @discardableResult
+    func stop() async -> Bool {
         let current = stateLock.withLock {
             stopping = true
             disconnectedAt = nil
@@ -727,14 +738,21 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         if let connection = current.connection { await connection.close() }
         if let process = current.process, process.isRunning {
             process.terminate()
-            for _ in 0..<50 {
-                if !process.isRunning { break }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
+            // Allow the 5 s checkpoint deadline, watchdog join and teardown.
+            // Cancellation of the caller must not shorten the grace period.
+            await Task.detached {
+                let deadline = ContinuousClock.now + .seconds(10)
+                while process.isRunning && ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+            }.value
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
+                return false
             }
+            return process.terminationReason == .exit && process.terminationStatus == 0
         }
+        return true
     }
 
     /// Process-exit path: terminate without awaiting (the engine's own
@@ -792,7 +810,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
                     throw EmbeddedEngineError.protocolVersion(protocolVersion)
                 }
                 let libtorrent = hello.raw["libtorrent"] as? String ?? "unknown"
-                let engineVer = hello.raw["engineVersion"] as? String ?? "0.1.0"
+                let engineVer = hello.raw["engineVersion"] as? String ?? "0.2.0"
                 let listenPort = (hello.raw["listenPort"] as? NSNumber)?.intValue ?? 0
                 backoff = 1
                 markConnected(
@@ -893,10 +911,23 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
 
     private func notifyUpdate() {
         guard let onUpdate else { return }
-        Task { @MainActor in onUpdate() }
+        // Store every delta immediately but only redraw once per frame.
+        let scheduled = refreshLock.withLock {
+            if updateScheduled { return false }
+            updateScheduled = true
+            return true
+        }
+        guard scheduled else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(16))
+            guard let self else { return }
+            self.refreshLock.withLock { self.updateScheduled = false }
+            onUpdate()
+        }
     }
 
     private static let allowedEngineDiagnostics: Set<String> = [
+        "config_write_failed",
         "resume_write_failed",
         "resume_save_failed",
         "torrent_error",
@@ -953,6 +984,12 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         case "diagnostic":
             if let code = event["code"] as? String, Self.allowedEngineDiagnostics.contains(code) {
                 Task { @MainActor in DriftTelemetry.shared.diagnostic(code) }
+                if code == "resume_write_failed" || code == "config_write_failed",
+                   let onCommandError {
+                    Task { @MainActor in
+                        onCommandError("Drift couldn’t save changes. Check free space and folder permissions. Retry the operation after correcting the problem.")
+                    }
+                }
             }
         case "log":
             if let message = event["message"] as? String {
@@ -979,8 +1016,9 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     /// engine-owned (categories, tags, names, locations). Refreshes are
     /// serialized and coalesced so an older list response can never overwrite
     /// a newer organizer snapshot.
-    private func refreshSoon() {
+    private func refreshSoon(added: (String, String)? = nil) {
         refreshLock.lock()
+        if let added { pendingAdds.append(added) }
         if refreshRunning {
             refreshPending = true
             refreshLock.unlock()
@@ -991,11 +1029,27 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             while true {
-                self.refreshLock.withLock {
+                // Collect a burst of adds, then select only after their list arrived.
+                if self.refreshLock.withLock({ !self.pendingAdds.isEmpty }) {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                let adds = self.refreshLock.withLock {
                     self.refreshPending = false
+                    let batch = self.pendingAdds
+                    self.pendingAdds.removeAll()
+                    return batch
                 }
                 if let connection = self.currentConnection() {
-                    try? await self.refresh(using: connection)
+                    do {
+                        try await self.refresh(using: connection)
+                        if let callback = self.onTorrentAdded {
+                            for (placeholder, id) in adds where self.store.summary(id) != nil {
+                                await callback(placeholder, id)
+                            }
+                        }
+                    } catch {
+                        if !adds.isEmpty { self.notifyCommandError(error) }
+                    }
                 }
                 let again: Bool = self.refreshLock.withLock {
                     let pending = self.refreshPending
@@ -1271,12 +1325,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             do {
                 let message = try await buildRequest(self)
                 let response = try await self.request(message)
-                if let connection = self.currentConnection() {
-                    try? await self.refresh(using: connection)
-                }
-                if let id = response["id"] as? String, let onTorrentAdded = self.onTorrentAdded {
-                    await onTorrentAdded(placeholder.id, id)
-                }
+                self.refreshSoon(added: (response["id"] as? String).map { (placeholder.id, $0) })
             } catch {
                 self.notifyCommandError(error)
             }
@@ -1351,6 +1400,8 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
                 self.store.remove(response["removed"] as? [String] ?? [])
                 self.notifyUpdate()
             } catch {
+                // A batch may have succeeded for only a subset of the IDs.
+                self.refreshSoon()
                 self.notifyCommandError(error)
             }
         }
@@ -1637,50 +1688,141 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    // MARK: External search (E4)
+    // MARK: Unified search (Built-in + Python plugins + Jackett/Prowlarr)
+
+    private struct ActiveSearchSources: Sendable {
+        var useBuiltIn: Bool
+        var pythonPlugins: [(id: String, name: String, scriptURL: URL)]
+        var externalConfig: ExternalSearchConfiguration?
+
+        var isEmpty: Bool {
+            !useBuiltIn && pythonPlugins.isEmpty && externalConfig == nil
+        }
+    }
 
     func startSearch(pattern: String, category: String) async -> Int64? {
-        let configuration: ExternalSearchConfiguration?
+        let sources: ActiveSearchSources
         if let override = searchConfigurationOverride {
-            configuration = override
+            guard override.isConfigured else { return nil }
+            sources = ActiveSearchSources(useBuiltIn: false, pythonPlugins: [], externalConfig: override)
         } else {
-            configuration = await MainActor.run { ExternalSearchSettings.shared.configuration }
+            sources = await MainActor.run {
+                let manager = PluginsManager.shared
+                let external = (manager.isExternalSearchEnabled && ExternalSearchSettings.shared.isConfigured)
+                    ? ExternalSearchSettings.shared.configuration
+                    : nil
+                return ActiveSearchSources(
+                    useBuiltIn: manager.isBuiltInSearchEnabled,
+                    pythonPlugins: manager.enabledPythonPlugins,
+                    externalConfig: external
+                )
+            }
         }
-        guard let configuration, configuration.isConfigured else { return nil }
+        guard !sources.isEmpty else { return nil }
 
         return searchLock.withLock {
             let value = nextSearchID
             nextSearchID += 1
             searchStates[value] = SearchSnapshot()
             searchTasks[value] = Task { [weak self] in
-                await self?.runSearch(id: value, configuration: configuration, pattern: pattern, category: category)
+                await self?.runSearch(id: value, sources: sources, pattern: pattern, category: category)
             }
             return value
         }
     }
 
     private func runSearch(
-        id: Int64, configuration: ExternalSearchConfiguration, pattern: String, category: String
+        id: Int64, sources: ActiveSearchSources, pattern: String, category: String
     ) async {
-        do {
-            let session = try urlSessionOverride ?? TunnelProxy.makeSession()
-            defer { if urlSessionOverride == nil { session.finishTasksAndInvalidate() } }
-            let results = try await ExternalSearchClient(session: session).search(
-                configuration: configuration, query: pattern, category: category
-            )
-            finishSearch(id, with: SearchSnapshot(status: "Stopped", results: results))
-        } catch {
+        enum SourceResult: Sendable {
+            case rows([SearchResult])
+            case failed(Error)
+        }
+
+        let sessionOverride = self.urlSessionOverride
+        var tasks: [@Sendable () async -> SourceResult] = []
+
+        if sources.useBuiltIn {
+            tasks.append {
+                do {
+                    if let sessionOverride {
+                        return .rows(try await BuiltInSearchClient(session: sessionOverride).search(query: pattern, category: category))
+                    }
+                    return .rows(try await BuiltInSearchClient.search(query: pattern, category: category))
+                } catch {
+                    return .failed(error)
+                }
+            }
+        }
+
+        for plugin in sources.pythonPlugins {
+            tasks.append {
+                do {
+                    return .rows(try await PythonSearchRunner.run(
+                        scriptURL: plugin.scriptURL,
+                        pluginName: plugin.name,
+                        query: pattern,
+                        category: category
+                    ))
+                } catch {
+                    return .failed(error)
+                }
+            }
+        }
+
+        if let externalConfig = sources.externalConfig {
+            tasks.append {
+                do {
+                    let session = try sessionOverride ?? TunnelProxy.makeSession()
+                    defer { if sessionOverride == nil { session.finishTasksAndInvalidate() } }
+                    return .rows(try await ExternalSearchClient(session: session).search(
+                        configuration: externalConfig, query: pattern, category: category
+                    ))
+                } catch {
+                    return .failed(error)
+                }
+            }
+        }
+
+        var merged: [SearchResult] = []
+        var errors: [Error] = []
+
+        await withTaskGroup(of: SourceResult.self) { group in
+            for task in tasks {
+                group.addTask { await task() }
+            }
+            for await item in group {
+                switch item {
+                case .rows(let rows):
+                    merged.append(contentsOf: rows)
+                case .failed(let error):
+                    errors.append(error)
+                }
+            }
+        }
+
+        if Task.isCancelled { return }
+
+        if merged.isEmpty, let firstError = errors.first {
             var metrics: [String: Double] = [:]
-            if case ExternalSearchError.badStatus(let status) = error {
+            if case ExternalSearchError.badStatus(let status) = firstError {
                 metrics["http_status"] = Double(status)
             } else {
-                metrics["error_code"] = Double((error as NSError).code)
+                metrics["error_code"] = Double((firstError as NSError).code)
             }
             Task { @MainActor in
                 DriftTelemetry.shared.diagnostic("search_failed", metrics: metrics)
             }
-            finishSearch(id, with: SearchSnapshot(status: "Stopped", errorMessage: error.localizedDescription))
+            finishSearch(id, with: SearchSnapshot(status: "Stopped", errorMessage: firstError.localizedDescription))
+            return
         }
+
+        let sorted = merged.sorted { lhs, rhs in
+            lhs.seeders == rhs.seeders
+                ? lhs.fileName.localizedCaseInsensitiveCompare(rhs.fileName) == .orderedAscending
+                : lhs.seeders > rhs.seeders
+        }
+        finishSearch(id, with: SearchSnapshot(status: "Stopped", results: sorted))
     }
 
     func searchResults(id: Int64) async -> SearchSnapshot? {

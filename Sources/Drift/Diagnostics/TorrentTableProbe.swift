@@ -5,11 +5,18 @@ import QuartzCore
 
 /// Installs `TorrentTableProbe` behind the SwiftUI table.
 struct TorrentTableProbeView: NSViewRepresentable {
-    let model: ListViewModel
-    let dockClearance: CGFloat
+    var model: ListViewModel? = nil
+    var dockClearance: CGFloat = 0
+    @AppStorage("drift.tableRowHeight") private var rowHeight = Double(DesignSystem.Metrics.tableRowHeight)
+
+    init(model: ListViewModel? = nil, dockClearance: CGFloat = 0) {
+        self.model = model
+        self.dockClearance = dockClearance
+    }
 
     func makeNSView(context: Context) -> TorrentTableProbe {
         let probe = TorrentTableProbe()
+        probe.targetRowHeight = rowHeight
         probe.model = model
         probe.dockClearance = dockClearance
         probe.isDarkAppearance = context.environment.colorScheme == .dark
@@ -18,6 +25,7 @@ struct TorrentTableProbeView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: TorrentTableProbe, context: Context) {
+        nsView.targetRowHeight = rowHeight
         nsView.model = model
         nsView.dockClearance = dockClearance
         nsView.isDarkAppearance = context.environment.colorScheme == .dark
@@ -31,6 +39,7 @@ final class TorrentTableProbe: NSView {
     /// Re-runs the table configuration immediately (footer height changes).
     static func configureNow() { active?.configureTable() }
     weak var model: ListViewModel?
+    var targetRowHeight = DesignSystem.Metrics.tableRowHeight
     var isDarkAppearance = false
     var dockClearance: CGFloat = 0
     var monitor: Any?
@@ -71,6 +80,8 @@ final class TorrentTableProbe: NSView {
             configTimer = nil
             return
         }
+        // Detail tables share geometry only. Shortcuts and row actions belong to Home.
+        guard model != nil else { return }
         Self.active = self
         if monitor == nil {
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseUp, .keyDown]) { [weak self] event in
@@ -119,7 +130,7 @@ final class TorrentTableProbe: NSView {
         }
         guard configTimer == nil else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
-            self?.configureTable()
+            MainActor.assumeIsolated { self?.configureTable() }
         }
         RunLoop.main.add(timer, forMode: .common)
         configTimer = timer

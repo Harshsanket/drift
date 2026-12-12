@@ -37,20 +37,20 @@ struct PeersTabView: View {
                          : row.countryCode.isEmpty ? row.country : row.countryCode)
                         .foregroundStyle(.secondary)
                 }
-                .width(70)
+                .width(min: 48, ideal: 70)
 
                 TableColumn("Flags") { row in
                     Text(row.flags)
                         .monospaced()
                         .foregroundStyle(.secondary)
                 }
-                .width(55)
+                .width(min: 48, ideal: 55)
 
                 TableColumn("Progress") { row in
                     Text(DesignSystem.Format.percent(row.progress))
                         .monospacedDigit()
                 }
-                .width(75)
+                .width(min: 50, ideal: 75)
 
                 TableColumn("DL") { row in
                     Text(DesignSystem.Format.speed(row.downSpeed))
@@ -59,7 +59,7 @@ struct PeersTabView: View {
                             row.downSpeed > 0 ? DesignSystem.Palette.downloading : .secondary
                         )
                 }
-                .width(85)
+                .width(min: 56, ideal: 85)
 
                 TableColumn("UP") { row in
                     Text(DesignSystem.Format.speed(row.upSpeed))
@@ -68,13 +68,13 @@ struct PeersTabView: View {
                             row.upSpeed > 0 ? DesignSystem.Palette.seeding : .secondary
                         )
                 }
-                .width(85)
+                .width(min: 56, ideal: 85)
 
                 TableColumn("Connection") { row in
                     Text(row.connection)
                         .foregroundStyle(.secondary)
                 }
-                .width(70)
+                .width(min: 48, ideal: 70)
 
                 TableColumn("Local IP") { row in
                     Text(row.localAddress ?? "—")
@@ -84,7 +84,7 @@ struct PeersTabView: View {
                 }
                 .width(min: 120, ideal: 145)
             }
-            .scrollContentBackground(.hidden)
+            .detailTableStyle()
             .contextMenu {
                 Button("Ban Permanently", systemImage: "person.fill.xmark") {
                     ban(selectedRows)

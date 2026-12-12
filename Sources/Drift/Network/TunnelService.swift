@@ -23,11 +23,20 @@ import PartoutNative
 ///     and hands the INNER payload JSON to the helper; the text itself
 ///     never travels further than this process pair.
 
+extension Notification.Name {
+    static let driftTunnelStateChanged = Notification.Name("drift.tunnelStateChanged")
+}
+
 @MainActor
 @Observable
 final class TunnelService {
     static let shared = TunnelService(lr: true)
-    private init(lr: Bool) {}
+    private init(lr: Bool) {
+        let saved = Keychain.password(account: Self.profileAccount)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasHelper = HelperLauncher.helperPath().map { FileManager.default.isExecutableFile(atPath: $0) } ?? false
+        isConfigured = !saved.isEmpty && hasHelper
+    }
 
     enum Phase: Equatable, Sendable {
         case disabled
@@ -51,7 +60,13 @@ final class TunnelService {
     private(set) var port = 0
     private(set) var receivedBytes: UInt64 = 0
     private(set) var sentBytes: UInt64 = 0
-    private(set) var isStarting = false
+    private(set) var isStarting = false {
+        didSet {
+            guard oldValue != isStarting else { return }
+            NotificationCenter.default.post(name: .driftTunnelStateChanged, object: self)
+        }
+    }
+    private(set) var isConfigured = false
 
     private var pollTask: Task<Void, Never>?
     private var startupGraceDeadline: Date?
@@ -94,6 +109,7 @@ final class TunnelService {
                 stopPolling()
                 stopTunnel()
             }
+            NotificationCenter.default.post(name: .driftTunnelStateChanged, object: self)
         }
     }
 
@@ -110,16 +126,27 @@ final class TunnelService {
         return text
     }
 
+    private func setConfigured(_ configured: Bool) {
+        guard isConfigured != configured else { return }
+        isConfigured = configured
+        NotificationCenter.default.post(name: .driftTunnelStateChanged, object: self)
+    }
+
     func saveProfile(_ text: String) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw TunnelError.noProfile }
         _ = try await Task.detached(priority: .userInitiated) {
             try CProfileImport.wireguardPayload(text: trimmed)
         }.value
-        guard trimmed != storedProfileText() else { return }
+        let hasHelper = HelperLauncher.helperPath().map { FileManager.default.isExecutableFile(atPath: $0) } ?? false
+        if trimmed == storedProfileText() {
+            setConfigured(hasHelper)
+            return
+        }
         guard Keychain.setPassword(trimmed, account: Self.profileAccount) == 0 else {
             throw TunnelError.profileSaveFailed
         }
+        setConfigured(hasHelper)
         writeProbeLog("[tunnel] profile saved")
     }
 
@@ -141,6 +168,7 @@ final class TunnelService {
     func checkPrerequisites() async -> PrerequisiteFailure? {
         guard let helper = HelperLauncher.helperPath(),
               FileManager.default.isExecutableFile(atPath: helper) else {
+            setConfigured(false)
             return .helperMissing
         }
         let saved = await Task.detached(priority: .userInitiated) { [self] in
@@ -148,14 +176,17 @@ final class TunnelService {
         }.value
         let trimmed = saved?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmed.isEmpty else {
+            setConfigured(false)
             return .missingProfile
         }
         do {
             _ = try await Task.detached(priority: .userInitiated) {
                 try CProfileImport.wireguardPayload(text: trimmed)
             }.value
+            setConfigured(true)
             return nil
         } catch {
+            setConfigured(false)
             return .invalidProfile(error.localizedDescription)
         }
     }
@@ -196,6 +227,25 @@ final class TunnelService {
             enabled = false
         } else {
             stopTunnel()
+        }
+    }
+
+    /// Toggles the tunnel directly when configured, or triggers setup if prerequisites are missing.
+    func toggleFromUserAction(onSetupRequired: @MainActor @escaping () -> Void) async {
+        if phase == .up || phase == .starting || isStarting {
+            disableAndStop()
+            return
+        }
+        let outcome = await startFromSavedProfile()
+        switch outcome {
+        case .started:
+            break
+        case .missingProfile:
+            onSetupRequired()
+        case .failed:
+            if await checkPrerequisites() != nil {
+                onSetupRequired()
+            }
         }
     }
 
@@ -333,6 +383,7 @@ final class TunnelService {
             break
         }
         IPLeakProbe.shared.observePhase(phase)
+        NotificationCenter.default.post(name: .driftTunnelStateChanged, object: self)
     }
 
     private func waitForCtl(timeout: TimeInterval) async -> CtlClient.Response? {
@@ -613,6 +664,10 @@ enum TunnelProxy {
 
     static var isRequired: Bool {
         UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
+    static var activeRelayPort: UInt16? {
+        lock.withLock { relayPort }
     }
 
     static func setRequired(_ required: Bool) {

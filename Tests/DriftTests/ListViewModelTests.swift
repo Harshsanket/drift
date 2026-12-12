@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Testing
+import SwiftUI
 @testable import Drift
 
 /// Minimal in-memory engine so the model can be exercised without a network.
@@ -126,6 +127,276 @@ private func connectedModel() -> ListViewModel {
 @MainActor
 @Suite("ListViewModel")
 struct ListViewModelTests {
+    @Test func detailsRequireASelectedTorrent() {
+        let model = connectedModel()
+        model.openDetails()
+        #expect(model.detailsCollapsed)
+        model.selectedIDs = ["a"]
+        model.openDetails()
+        #expect(!model.detailsCollapsed)
+        model.selectedIDs = []
+        #expect(!model.canExpandDetails)
+    }
+
+    @Test func ratesAndETARespectTransferState() {
+        var active: [String: Any] = ["downloadSpeed": 215_040, "uploadSpeed": 100, "eta": 300]
+        active["status"] = "downloading"
+        let downloading = EmbeddedStore.summary(id: "a", active)
+        #expect(downloading.downloadSpeed == 215_040)
+        #expect(downloading.eta == 300)
+        active["status"] = "stopped"
+        let stopped = EmbeddedStore.summary(id: "a", active)
+        #expect(stopped.downloadSpeed == 0)
+        #expect(stopped.uploadSpeed == 0)
+        #expect(stopped.eta == nil)
+        #expect(stopped.etaText == "—")
+    }
+
+    @Test func boostUsesRemainingWantedBytesAndCannotRestartAStoppedTorrent() {
+        var torrent = EmbeddedStore.summary(id: "a", [
+            "status": "stalled", "completedBytes": 1024, "remainingBytes": 4096
+        ])
+        torrent.includeBoostRate(512)
+        #expect(torrent.completedBytes == 1024)
+        #expect(torrent.status == .downloading)
+        #expect(torrent.downloadSpeed == 512)
+        #expect(torrent.eta == 8)
+        var paused = EmbeddedStore.summary(id: "a", ["status": "stopped"])
+        paused.includeBoostRate(512)
+        #expect(paused.status == .stopped)
+        #expect(paused.downloadSpeed == 0)
+        #expect(paused.eta == nil)
+    }
+
+    @Test func metadataDistinguishesUnknownFromPublicAndPrivate() {
+        let pending = EmbeddedStore.details([:], fallback: nil)
+        #expect(pending.general.isPrivate == nil)
+        for isPrivate in [true, false] {
+            let general: [String: Any] = ["isPrivate": isPrivate, "pieceAvailability": [0, 1, 2]]
+            let details = EmbeddedStore.details(["general": general], fallback: nil)
+            #expect(details.general.isPrivate == isPrivate)
+            #expect(details.general.pieceAvailability == [0, 1, 2])
+        }
+    }
+
+    @Test func scheduleHonorsManualStopUntilNextWindow() throws {
+        let suite = "drift.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var store = TorrentScheduleStore(defaults: defaults)
+        store.setSchedule(TorrentSchedule(enabled: true, startMinutes: 0, durationMinutes: 60), for: "a")
+        let midnight = Calendar.current.startOfDay(for: Date())
+        let stopped = summary("a", "example", .stopped)
+        var starts = 0
+        func evaluate(_ date: Date) {
+            store.evaluate(torrents: [stopped], at: date, start: { starts += $0.count }, stop: { _ in })
+        }
+        evaluate(midnight)
+        evaluate(midnight.addingTimeInterval(30))
+        #expect(starts == 1)
+        store = TorrentScheduleStore(defaults: defaults)
+        evaluate(midnight.addingTimeInterval(60))
+        #expect(starts == 1)
+        evaluate(try #require(Calendar.current.date(byAdding: .day, value: 1, to: midnight)))
+        #expect(starts == 2)
+    }
+
+    @Test func homeAndContentTablesResizeIndependentlyOfDockClearance() throws {
+        _ = NSApplication.shared
+        let model = connectedModel()
+        let files = try #require(model.details(for: "a")).files
+        let fixture = ZStack(alignment: .bottom) {
+            TorrentListView(model: model, dockClearance: 150)
+            FilesTabView(rows: files).frame(width: 760, height: 130)
+        }
+        .frame(width: 890, height: 600)
+        let host = NSHostingView(rootView: fixture)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 890, height: 600),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        func probes(in view: NSView) -> [TorrentTableProbe] {
+            if let probe = view as? TorrentTableProbe { return [probe] }
+            return view.subviews.flatMap { probes(in: $0) }
+        }
+        let tables = probes(in: host)
+        try #require(tables.count == 2)
+        for probe in tables {
+            let scroll = try #require(probe.tableScrollView())
+            let table = try #require(scroll.documentView as? NSTableView)
+            probe.targetRowHeight = 42
+            probe.configureTable()
+            #expect(table.rowHeight == 42)
+            #expect(scroll.contentView.contentInsets.top > 0)
+            #expect(scroll.contentView.contentInsets.bottom == (probe.model == nil ? 0 : 150))
+            #expect(table.tableColumns.allSatisfy {
+                $0.minWidth < $0.maxWidth && $0.resizingMask.contains(.userResizingMask)
+            })
+            if probe.model != nil {
+                let download = try #require(table.tableColumns.first { $0.title == "DL" })
+                #expect(!download.isHidden)
+                #expect(download.width >= 62 && download.width < 96)
+            }
+        }
+    }
+
+    @Test func tableExpandsBackWhenBottomDockCloses() throws {
+        _ = NSApplication.shared
+        let oneTorrent = [summary("a", "ubuntu-26.04.1-desktop-arm64.iso", .downloading, progress: 0.34, size: 3_870_000_000, downloadSpeed: 10_400_000)]
+        let model = ListViewModel(engine: StubEngine(oneTorrent), connectionState: .connected(version: "test"), completionMonitor: nil)
+        model.reduceDetailsMotion = true
+        model.selectedIDs = ["a"]
+        let host = NSHostingView(rootView: ContentView(model: model).frame(width: 1100, height: 700))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1100, height: 700),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        defer { window.close() }
+        window.contentView = host
+
+        func probes(in view: NSView) -> [TorrentTableProbe] {
+            if let probe = view as? TorrentTableProbe { return [probe] }
+            return view.subviews.flatMap { probes(in: $0) }
+        }
+        func settledTableAndProbe() throws -> (TorrentTableProbe, NSScrollView, NSTableView) {
+            window.layoutIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            let probe = try #require(probes(in: host).first(where: { $0.model != nil }))
+            let sv = try #require(probe.tableScrollView())
+            let table = try #require(sv.documentView as? NSTableView)
+            probe.configureTable()
+            return (probe, sv, table)
+        }
+
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let (_, _, initialTable) = try settledTableAndProbe()
+        let initialHeight = initialTable.frame.height
+        #expect(initialHeight > 500)
+
+        model.openDetails()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let (openProbe, sv, openTable) = try settledTableAndProbe()
+        let back = try #require(openProbe.viewportBackdrop)
+        let document = back.convert(openTable.bounds, from: openTable)
+        #expect(!back.exposedArea.intersects(document))
+        #expect(back.exposedArea.height > 300)
+        #expect(back.exposedArea.maxY == sv.bounds.height)
+        #expect(back.hitTest(NSPoint(x: 10, y: 10)) == nil)
+        openTable.tile()
+        let openHeight = openTable.frame.height
+        #expect(openHeight < initialHeight - 200)
+
+        model.collapseDetailsFromOutsideClick()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let (closedProbe, closedScroll, closedTable) = try settledTableAndProbe()
+        #expect(abs(closedTable.frame.height - initialHeight) < 2)
+        #expect(abs((closedProbe.zebraView?.frame.height ?? 0) - closedTable.bounds.height) < 1)
+        let backdrop = try #require(closedProbe.viewportBackdrop)
+        #expect(backdrop.exposedArea.height == closedScroll.contentView.contentInsets.bottom)
+        #expect(!backdrop.exposedArea.intersects(backdrop.convert(closedTable.bounds, from: closedTable)))
+    }
+
+    @Test func selectedRowStyleUsesPrimaryAndRestoresTintWhenUnselected() throws {
+        _ = NSApplication.shared
+        func renderedAlpha(style: AnyShapeStyle) throws -> Int {
+            let host = NSHostingView(
+                rootView: Rectangle().fill(style).frame(width: 20, height: 20)
+            )
+            host.appearance = NSAppearance(named: .darkAqua)
+            host.frame = CGRect(x: 0, y: 0, width: 20, height: 20)
+            let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let color = try #require(rep.colorAt(x: 10, y: 10))
+            return Int(round(color.alphaComponent * 255))
+        }
+
+        let primaryAlpha = try renderedAlpha(style: AnyShapeStyle(.primary))
+        let secondaryAlpha = try renderedAlpha(style: AnyShapeStyle(.secondary))
+        #expect(primaryAlpha > secondaryAlpha)
+
+        let selectedMutedAlpha = try renderedAlpha(style: rowForegroundStyle(.secondary, selected: true))
+        let unselectedMutedAlpha = try renderedAlpha(style: rowForegroundStyle(.secondary, selected: false))
+        #expect(selectedMutedAlpha == primaryAlpha)
+        #expect(unselectedMutedAlpha == secondaryAlpha)
+    }
+
+    @Test func completionTransitionTriggersOnlyOnIncompleteToDone() {
+        let finishedSeeding = summary("a", "ubuntu.iso", .seeding, progress: 1.0)
+        let finishedCompleted = summary("a", "ubuntu.iso", .completed, progress: 1.0)
+        let pausedIncomplete = summary("a", "ubuntu.iso", .stopped, progress: 0.4)
+
+        #expect(CompletionMonitor.isTransitionToComplete(previous: .downloading, current: finishedSeeding))
+        #expect(CompletionMonitor.isTransitionToComplete(previous: .stalled, current: finishedCompleted))
+        #expect(!CompletionMonitor.isTransitionToComplete(previous: nil, current: finishedSeeding))
+        #expect(!CompletionMonitor.isTransitionToComplete(previous: .seeding, current: finishedSeeding))
+        #expect(!CompletionMonitor.isTransitionToComplete(previous: .downloading, current: pausedIncomplete))
+    }
+
+    @Test func menuBarOpenMenuUpdatesInPlaceWithoutDestroyingItems() async throws {
+        _ = NSApplication.shared
+        let torrent = summary("a", "ubuntu.iso", .downloading, progress: 0.25, downloadSpeed: 1_000_000)
+        let engine = StubEngine([torrent])
+        let model = ListViewModel(engine: engine, connectionState: .connected(version: "test"), completionMonitor: nil)
+        let controller = StatusItemController()
+        controller.bindModel(model)
+
+        controller.menuNeedsUpdate(controller.menu)
+        controller.menuWillOpen(controller.menu)
+
+        let itemBefore = try #require(controller.menu.items.first { $0.title.contains("ubuntu.iso") })
+        let submenuBefore = try #require(itemBefore.submenu)
+        #expect(itemBefore.title.contains("25%"))
+
+        model.torrents[0].progress = 0.60
+        model.torrents[0].downloadSpeed = 5_000_000
+        NotificationCenter.default.post(name: .driftRefreshed, object: model)
+        try await Task.sleep(for: .milliseconds(50))
+
+        let itemDuring = try #require(controller.menu.items.first { $0.title.contains("ubuntu.iso") })
+        #expect(itemDuring === itemBefore)
+        #expect(itemDuring.submenu === submenuBefore)
+        #expect(itemDuring.title.contains("60%"))
+
+        model.torrents[0].progress = 1.0
+        model.torrents[0].status = .seeding
+        NotificationCenter.default.post(name: .driftRefreshed, object: model)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(controller.menu.items.contains { $0 === itemBefore })
+
+        controller.menuDidClose(controller.menu)
+        #expect(!controller.menu.items.contains { $0 === itemBefore })
+        #expect(controller.menu.items.contains { $0.title == "No downloading files" })
+    }
+
+    @Test func menuBarTunnelMenuPresentationAndMissingSetup() async {
+        let setupRequired = StatusItemController.tunnelMenuPresentation(isConfigured: false, phase: .disabled, isStarting: false)
+        #expect(setupRequired.title == "Tunnel: Setup Required")
+        #expect(setupRequired.state == .off)
+
+        let configuredOff = StatusItemController.tunnelMenuPresentation(isConfigured: true, phase: .disabled, isStarting: false)
+        #expect(configuredOff.title == "Tunnel: Off")
+        #expect(configuredOff.state == .off)
+
+        let starting = StatusItemController.tunnelMenuPresentation(isConfigured: true, phase: .starting, isStarting: true)
+        #expect(starting.title == "Tunnel: Starting…")
+        #expect(starting.state == .mixed)
+
+        let connected = StatusItemController.tunnelMenuPresentation(isConfigured: true, phase: .up, isStarting: false)
+        #expect(connected.title == "Tunnel: On")
+        #expect(connected.state == .on)
+
+        if !TunnelService.shared.isConfigured {
+            var openedSetup = false
+            await TunnelService.shared.toggleFromUserAction {
+                openedSetup = true
+            }
+            #expect(openedSetup)
+        }
+    }
+
     @Test func torrentShortcutsRequireTableFocus() throws {
         _ = NSApplication.shared
         let window = NSWindow(

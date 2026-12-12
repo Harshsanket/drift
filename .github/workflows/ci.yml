@@ -20,6 +20,8 @@ jobs:
         run: brew install boost cmake openssl@3
       - name: Build the embedded engine
         run: ./engine/build.sh
+      - name: Test engine persistence and stalled readers
+        run: python3 engine/tests/reliability.py
       - name: Test Swift app and engine integration
         run: swift test --arch arm64
       - name: Package and verify the development bundle

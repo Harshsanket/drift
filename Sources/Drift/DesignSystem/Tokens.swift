@@ -17,7 +17,7 @@ enum DesignSystem {
     /// Shared geometry for the window chrome: the compact titlebar header,
     /// the separated capsule controls and the floating status bar.
     enum Metrics {
-        /// Uniform height for every header control and the floating status bar.
+        /// Uniform height for every header control.
         static let controlHeight: CGFloat = 32
         /// Breathing room above and below the header controls, so the capsules
         /// never sit flush against the window's top edge.
@@ -30,15 +30,11 @@ enum DesignSystem {
         static let trafficLightLeading: CGFloat = 20
         static let trafficLightGap: CGFloat = 8
         static let trafficLightCenterFromTop: CGFloat = headerHeight / 2
-        static let statusBarHeight: CGFloat = 32
+        static let statusBarHeight: CGFloat = 38
         /// Natural height of the details panel above the status bar.
-        static let detailsPanelHeight: CGFloat = 305
-        /// Torrent table geometry: SwiftUI's table cell hosting adds 8pt of
-        /// style padding to cell content, so 4 + 18 + 4 (+ 8) = 34pt rows.
+        static let detailsPanelHeight: CGFloat = 368
         static let tableRowHeight: CGFloat = 34
-        static let tableCellHeight: CGFloat = 18
-        static let tableCellVPad: CGFloat = 4
-        static let tableCellHPad: CGFloat = 10
+        static let tableCellHPad: CGFloat = 4
         static let iconSize: CGFloat = 14
         static let searchIconSize: CGFloat = 11
         /// Gap between neighbouring standalone controls.

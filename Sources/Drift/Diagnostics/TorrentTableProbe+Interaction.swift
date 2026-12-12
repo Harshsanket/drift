@@ -200,7 +200,11 @@ extension TorrentTableProbe {
         var match: NSScrollView?
         func walk(_ view: NSView) {
             if let scrollView = view as? NSScrollView,
-               scrollView.convert(scrollView.bounds, to: nil).contains(probeFrameInWindow) {
+               scrollView.documentView is NSTableView,
+               // A dock table sits entirely over the main table. Match its own bounds.
+               abs(scrollView.bounds.width - probeFrameInWindow.width) < 2,
+               abs(scrollView.bounds.height - probeFrameInWindow.height) < 2,
+               scrollView.convert(scrollView.bounds, to: nil).insetBy(dx: -2, dy: -2).contains(probeFrameInWindow) {
                 match = scrollView
                 return
             }

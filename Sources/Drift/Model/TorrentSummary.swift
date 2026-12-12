@@ -19,8 +19,10 @@ struct TorrentSummary: Identifiable, Equatable {
     var ratio: Double = 0
     var seeds: Int = 0
     var peers: Int = 0
-    var availability: Double = 0
+    var availability: Double = -1
     var downloaded: Int64 = 0
+    var completedBytes: Int64 = 0
+    var remainingBytes: Int64 = 0
     var uploaded: Int64 = 0
     var savePath: String = ""
     var addedOn: TimeInterval = 0
@@ -30,6 +32,20 @@ struct TorrentSummary: Identifiable, Equatable {
     var autoManaged: Bool = true
     var downloadLimit: Int = 0
     var uploadLimit: Int = 0
+
+    mutating func includeBoostRate(_ rate: Int64) {
+        guard rate > 0, status == .stalled || status == .downloading else { return }
+        downloadSpeed += rate
+        status = .downloading
+        eta = remainingBytes > 0 ? Double(remainingBytes) / Double(downloadSpeed) : nil
+    }
+
+    var etaText: String {
+        switch status {
+        case .downloading, .stalled: DesignSystem.Format.eta(eta)
+        default: "—"
+        }
+    }
 
     var etaSortKey: TimeInterval { eta ?? .infinity }
     var categorySortKey: String { category ?? "" }

@@ -46,7 +46,7 @@ struct TrackersTabView: View {
                                 .disabled(!model.isConnected)
                             }
                     }
-                    .width(min: 220, ideal: 340)
+                    .width(min: 160, ideal: 250)
 
                     TableColumn("Status") { row in
                         Text(row.error ?? row.status)
@@ -54,33 +54,33 @@ struct TrackersTabView: View {
                             .lineLimit(1)
                             .help(row.error ?? row.status)
                     }
-                    .width(min: 130, ideal: 175)
+                    .width(min: 120, ideal: 164)
 
                     TableColumn("Peers") { row in
                         Text("\(row.peers)")
                             .monospacedDigit()
                     }
-                    .width(60)
+                    .width(min: 48, ideal: 60)
 
                     TableColumn("Seeds") { row in
                         Text("\(row.seeds)")
                             .monospacedDigit()
                     }
-                    .width(60)
+                    .width(min: 48, ideal: 60)
 
                     TableColumn("Leeches") { row in
                         Text("\(row.leeches)")
                             .monospacedDigit()
                     }
-                    .width(70)
+                    .width(min: 48, ideal: 70)
 
                     TableColumn("Downloaded") { row in
                         Text(DesignSystem.Format.size(row.downloaded))
                             .monospacedDigit()
                     }
-                    .width(100)
+                    .width(min: 66, ideal: 100)
                 }
-                .scrollContentBackground(.hidden)
+                .detailTableStyle()
             }
         }
     }

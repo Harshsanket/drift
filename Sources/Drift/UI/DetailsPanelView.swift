@@ -23,7 +23,7 @@ struct DetailsPanelView: View {
 
                 if model.selectedIDs.count > 1 {
                     Text("\(model.selectedIDs.count) selected")
-                        .font(.caption.weight(.medium))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -49,17 +49,26 @@ struct DetailsPanelView: View {
                     } label: {
                         Label("Actions", systemImage: "ellipsis.circle")
                     }
-                    .controlSize(.small)
+                    .controlSize(.regular)
                 }
             }
             .padding(.bottom, DesignSystem.Spacing.sm)
 
-            HStack(spacing: 6) {
-                ForEach(DetailTab.allCases) { tab in
-                    pill(tab)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(DetailTab.allCases) { tab in
+                        pill(tab)
+                    }
                 }
-                Spacer()
+                .fixedSize()
+                Picker("Details", selection: $model.selectedTab) {
+                    ForEach(DetailTab.allCases) { tab in
+                        Label(tab.label, systemImage: tab.systemImage).tag(tab)
+                    }
+                }
+                .labelsHidden()
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, DesignSystem.Spacing.sm)
 
             content
@@ -79,17 +88,17 @@ struct DetailsPanelView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: tab.systemImage)
-                    .font(.caption)
+                    .font(.body)
                 Text(tab.label)
-                    .font(.callout.weight(active ? .semibold : .regular))
+                    .font(.body.weight(active ? .semibold : .regular))
                 if let badgeCount {
                     Text("\(badgeCount)")
-                        .font(.caption2.monospacedDigit())
+                        .font(.body.monospacedDigit())
                         .foregroundStyle(active ? AnyShapeStyle(DesignSystem.Palette.accent) : AnyShapeStyle(.tertiary))
                 }
             }
             .padding(.horizontal, DesignSystem.Spacing.md)
-            .padding(.vertical, 5)
+            .frame(height: DesignSystem.Metrics.controlHeight)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(active ? DesignSystem.Palette.accent.opacity(0.16) : Color.primary.opacity(0.05))
@@ -129,7 +138,7 @@ struct DetailsPanelView: View {
         } label: {
             Label("Remove", systemImage: "trash")
         }
-        .controlSize(.small)
+        .controlSize(.regular)
         .disabled(!canModify)
     }
 
@@ -165,6 +174,7 @@ struct DetailsPanelView: View {
         guard model.selectedIDs.count == 1,
               let torrent = model.selectedTorrent,
               model.isConnected,
+              torrent.status != .stopped,
               boostTask == nil
         else { return false }
         return torrent.progress < 1
@@ -176,6 +186,7 @@ struct DetailsPanelView: View {
         }
         if model.selectedIDs.count > 1 { return "Select a single torrent to boost" }
         if !model.isConnected { return "Not connected" }
+        if torrent.status == .stopped { return "Resume the torrent to boost it" }
         if boostTask != nil { return "Boosting…" }
         if !BoosterSettings.shared.enabled {
             return "Connection Booster is off — click to enable and configure"
@@ -195,10 +206,10 @@ struct DetailsPanelView: View {
     ) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
-                .font(.system(size: 11, weight: .medium))
+                .font(.body.weight(.medium))
         }
         .buttonStyle(.bordered)
-        .controlSize(.small)
+        .controlSize(.regular)
         .disabled(disabled)
         .help(help)
         .accessibilityLabel(help)
@@ -238,7 +249,7 @@ struct DetailsPanelView: View {
                 DetailsEmptyState(title: "Select a torrent to see its details", systemImage: "cursor.arrow")
             } else if model.isConnected {
                 ProgressView("Loading torrent details…")
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 DetailsEmptyState(title: "Torrent details are unavailable", systemImage: "bolt.horizontal.circle")
@@ -328,5 +339,17 @@ private struct MarqueeTitle: View {
                 try? await Task.sleep(for: .seconds(duration))
             }
         }
+    }
+}
+
+extension View {
+    func detailTableStyle() -> some View {
+        tableStyle(.inset)
+            .font(.body)
+            .alternatingRowBackgrounds(.disabled)
+            .scrollContentBackground(.hidden)
+            .scrollEdgeEffectHidden(true)
+            .background { TorrentTableProbeView() }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
 
-/// Full-pane embedded indexer search (Jackett/Prowlarr).
+/// Full-pane embedded torrent search (Built-in + Python plugins + Jackett/Prowlarr).
 struct SearchPaneView: View {
     @Bindable var model: ListViewModel
     let dockClearance: CGFloat
+    @Bindable private var plugins = PluginsManager.shared
     @Environment(\.openWindow) private var openWindow
 
 
@@ -55,7 +56,7 @@ struct SearchPaneView: View {
                     .controlSize(.small)
             }
 
-            if ExternalSearchSettings.shared.isConfigured {
+            if plugins.isExternalSearchEnabled && ExternalSearchSettings.shared.isConfigured {
                 Button(indexers.map { "\($0.count) indexers" } ?? "Indexers") {
                     showingIndexers.toggle()
                 }
@@ -67,19 +68,25 @@ struct SearchPaneView: View {
                 openWindow(id: "settings")
             }
             .buttonStyle(.bordered)
-            .help("Configure Jackett or Prowlarr")
+            .help("Manage built-in search, .py plugins, and Search Provider")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
     private var headerSubtitle: String {
-        if model.searchRunning { return "Searching configured indexers…" }
-        let configuration = ExternalSearchSettings.shared.configuration
-        guard configuration.isConfigured else {
-            return "Connect Jackett or Prowlarr to search its indexers."
+        if model.searchRunning { return "Searching active sources…" }
+        var activeSources: [String] = []
+        if plugins.isBuiltInSearchEnabled { activeSources.append("Built-in search") }
+        let pyCount = plugins.enabledPythonPlugins.count
+        if pyCount > 0 { activeSources.append("\(pyCount) .py plugin\(pyCount == 1 ? "" : "s")") }
+        if plugins.isExternalSearchEnabled && ExternalSearchSettings.shared.isConfigured {
+            activeSources.append(ExternalSearchSettings.shared.configuration.providerHint)
         }
-        return "Searches the indexers in your configured provider."
+        if activeSources.isEmpty {
+            return "Enable Built-in Public Search, install a .py plugin, or connect Jackett/Prowlarr."
+        }
+        return "Searching via " + activeSources.joined(separator: " · ")
     }
 
     private func loadIndexers(configuration: ExternalSearchConfiguration) async {
@@ -163,7 +170,7 @@ struct SearchPaneView: View {
 
     private var canSubmit: Bool {
         !model.searchDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && model.isConnected && ExternalSearchSettings.shared.isConfigured && !model.searchRunning
+            && model.isConnected && plugins.hasAnySearchSource && !model.searchRunning
     }
 
     private func submit() {
@@ -180,18 +187,18 @@ struct SearchPaneView: View {
         } else if model.searchRunning {
             VStack(spacing: DesignSystem.Spacing.md) {
                 ProgressView()
-                Text("Searching indexers…")
+                Text("Searching…")
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let notice = model.searchNotice {
             emptyState(icon: "magnifyingglass", text: notice)
-        } else if !ExternalSearchSettings.shared.isConfigured {
-            emptyState(icon: "gearshape", text: "Open Search Settings to connect a provider.")
+        } else if !plugins.hasAnySearchSource {
+            emptyState(icon: "gearshape", text: "Enable Built-in Public Search, install a .py plugin, or configure Jackett/Prowlarr in Settings → Plugins.")
         } else if !model.isConnected {
             emptyState(icon: "bolt.horizontal.circle", text: "Search is available when the torrent engine is connected.")
         } else {
-            emptyState(icon: "magnifyingglass", text: "Enter a query to search your indexers.")
+            emptyState(icon: "magnifyingglass", text: "Enter a query to search torrents.")
         }
     }
 
@@ -200,7 +207,7 @@ struct SearchPaneView: View {
             TableColumn("Name") { result in
                 Text(result.fileName).lineLimit(1)
             }
-            TableColumn("Indexer") { result in
+            TableColumn("Source") { result in
                 Text(result.engineName).lineLimit(1)
             }
             TableColumn("Size") { result in

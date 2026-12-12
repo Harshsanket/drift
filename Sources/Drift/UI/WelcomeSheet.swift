@@ -548,8 +548,10 @@ struct WelcomeSheet: View {
 
     private func requestNotificationPermission() {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        CompletionMonitor.shared.install()
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in
             Task { @MainActor in
+                CompletionMonitor.shared.refreshAuthorizationStatus()
                 refreshPermissionStates()
             }
         }

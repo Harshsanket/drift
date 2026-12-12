@@ -219,6 +219,138 @@ final class ExternalSearchTests: XCTestCase {
         XCTAssertTrue(results[0].fileURL.contains("file=C%2B%2B+Guide.torrent"))
         XCTAssertTrue(results[0].fileURL.contains("apikey=KEY%2B1"))
     }
+
+    func testBuiltInSearchWorksWithoutExternalProviderOrPlugins() async throws {
+        StubURLProtocol.handler = { request in
+            switch request.url?.host {
+            case "apibay.org":
+                let body = """
+                [{"id":"101","name":"Ubuntu 26.04 Desktop","info_hash":"0123456789abcdef0123456789abcdef01234567","size":"4000000000","seeders":"42","leechers":"5"}]
+                """
+                return (200, Data(body.utf8))
+            case "yts.mx":
+                let body = """
+                {"status":"ok","data":{"movies":[{"title_long":"Big Buck Bunny (2008)","url":"https://yts.mx/movies/bbb","torrents":[{"hash":"abcdef0123456789abcdef0123456789abcdef01","quality":"1080p","type":"web","seeds":15,"peers":2,"size_bytes":1234567}]}]}}
+                """
+                return (200, Data(body.utf8))
+            default:
+                return (503, Data())
+            }
+        }
+        let results = try await BuiltInSearchClient(session: session).search(query: "ubuntu", category: "all")
+        XCTAssertEqual(results.count, 2)
+        XCTAssertEqual(results[0].fileName, "Ubuntu 26.04 Desktop")
+        XCTAssertEqual(results[0].engineName, "The Pirate Bay")
+        XCTAssertEqual(results[0].seeders, 42)
+        XCTAssertTrue(results[0].fileURL.hasPrefix("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+        XCTAssertEqual(results[1].engineName, "YTS")
+    }
+
+    func testPythonPluginRunnerExecutesNovaPrinterPlugin() async throws {
+        guard let python = PythonSearchRunner.findPythonExecutable() else {
+            return
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("drift-py-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let script = """
+        # VERSION: 2.1
+        import novaprinter
+
+        class sample_engine:
+            url = 'https://example.test'
+            name = 'SamplePy'
+
+            def search(self, what, cat='all'):
+                novaprinter.prettyPrinter({
+                    'link': 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=' + what,
+                    'name': f'{what} ISO',
+                    'size': '2.5 GB',
+                    'seeds': 33,
+                    'leech': 4,
+                    'engine_url': self.url,
+                    'desc_link': 'https://example.test/item/1',
+                })
+        """
+        let scriptURL = dir.appendingPathComponent("sample_engine.py")
+        try Data(script.utf8).write(to: scriptURL)
+
+        let results = try await PythonSearchRunner.run(
+            scriptURL: scriptURL,
+            pluginName: "SamplePy",
+            query: "debian",
+            category: "all",
+            pythonOverride: python
+        )
+        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(results[0].fileName, "debian ISO")
+        XCTAssertEqual(results[0].seeders, 33)
+        XCTAssertEqual(results[0].leechers, 4)
+        XCTAssertEqual(results[0].engineName, "SamplePy")
+        XCTAssertEqual(results[0].fileSize, Int64((2.5 * 1024 * 1024 * 1024).rounded()))
+    }
+
+    @MainActor
+    func testPluginsManagerInstallsFromFileAndWebLinkAndPersists() async throws {
+        let suiteName = "DriftTests.plugins.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let pluginsDir = FileManager.default.temporaryDirectory.appendingPathComponent("drift-plugins-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: pluginsDir)
+        }
+
+        let manager = PluginsManager(defaults: defaults, session: session, pluginsDirectory: pluginsDir)
+        XCTAssertTrue(manager.isBuiltInSearchEnabled)
+        XCTAssertTrue(manager.hasAnySearchSource)
+
+        let localPy = pluginsDir.appendingPathComponent("source_local.py")
+        try FileManager.default.createDirectory(at: pluginsDir, withIntermediateDirectories: true)
+        let pyBody = """
+        # VERSION: 1.4
+        import novaprinter
+        class local_engine:
+            url = 'https://local.example'
+            name = 'Local Engine'
+            def search(self, what, cat='all'):
+                pass
+        """
+        try Data(pyBody.utf8).write(to: localPy)
+
+        let installedLocal = try manager.installPlugin(fromFile: localPy)
+        XCTAssertEqual(installedLocal.name, "Local Engine")
+        XCTAssertEqual(installedLocal.version, "1.4")
+        XCTAssertEqual(installedLocal.kind, .pythonSearch)
+        XCTAssertEqual(manager.enabledPythonPlugins.count, 1)
+
+        let badFile = pluginsDir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: badFile)
+        XCTAssertThrowsError(try manager.installPlugin(fromFile: badFile))
+
+        StubURLProtocol.handler = { _ in
+            let remotePy = """
+            # VERSION: 3.0
+            import novaprinter
+            class web_engine:
+                url = 'https://web.example'
+                name = 'Web Engine'
+                def search(self, what, cat='all'):
+                    pass
+            """
+            return (200, Data(remotePy.utf8))
+        }
+        let installedWeb = try await manager.installPlugin(fromURL: "https://example.test/plugins/web_engine.py")
+        XCTAssertEqual(installedWeb.name, "Web Engine")
+        XCTAssertEqual(installedWeb.version, "3.0")
+        XCTAssertEqual(installedWeb.sourceURL, "https://example.test/plugins/web_engine.py")
+
+        let reloaded = PluginsManager(defaults: defaults, session: session, pluginsDirectory: pluginsDir)
+        XCTAssertEqual(reloaded.enabledPythonPlugins.count, 2)
+
+        reloaded.removePlugin(id: installedWeb.id)
+        XCTAssertEqual(reloaded.enabledPythonPlugins.count, 1)
+    }
 }
 
 /// URLSession stub for deterministic external-search tests.

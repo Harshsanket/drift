@@ -40,7 +40,7 @@ struct SourcesTabView: View {
                             }
                     }
                 }
-                .scrollContentBackground(.hidden)
+                .detailTableStyle()
             }
         }
     }

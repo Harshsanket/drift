@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.1.0](https://img.shields.io/badge/version-3.1.0-blue)
+![Version 3.2.0](https://img.shields.io/badge/version-3.2.0-blue)
 
 ## Screenshots
 
@@ -22,8 +22,14 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.1.0** is in active development;
-please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.2.0** is in active development. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+
+## What’s new in 3.2.0
+
+- **Faster large libraries.** Drift Engine 0.2.0 batches status checks and reduces background work when torrents are paused.
+- **Safer saves.** Drift checks that new torrents and speed limits are saved, reports failed removals and lets you cancel quitting if a checkpoint fails.
+- **Home and Details.** The column header matches the toolbar, and the table background continues behind the expanded Liquid Glass dock.
+- **Search.** Built-in search providers and support for local Python search plugins expand the available search options.
 
 ## Features
 
@@ -93,11 +99,10 @@ please report any issues via [Issues](https://github.com/Harshsanket/drift/issue
   URL or guides enabling Booster if requirements aren't met, with USB phone
   tether and Android **TetherKit** guidance. Boost tasks and direct
   downloads live in the Downloads window.
-- **Search & live-synced plugins** — queries **Jackett or Prowlarr**
-  natively (with proper `+` and source URI query encoding) and feeds
-  results straight into the engine, alongside a built-in plugin manager for
-  trackers sync and IP blocklist updates with periodic GitHub update checks
-  and in-app sync notifications.
+- **Search** — use built-in providers, connect Jackett or Prowlarr, or
+  run trusted local Python search plugins. Add results directly to Drift.
+- **Plugin updates** — sync trackers and IP blocklists with periodic
+  GitHub update checks and in-app notifications.
 - **Statistics & Activity heatmaps** — equal-sized Network & Protocol and
   Internet Speed Test cards, live transfer speed chart, Transfer totals,
   Torrents & Disk I/O, and GitHub-style **Active Days** and **Download
@@ -181,7 +186,7 @@ Foundation, SwiftUI, AppKit, URLSession, MetricKit, and the packages above.
 
 ### 1. Grab a release build (embedded mode)
 
-`Drift-3.1.0-arm64.dmg` or the matching `Drift-3.1.0-arm64.zip` is available from
+Download the latest Apple silicon DMG or ZIP from
 the [Releases](https://github.com/Harshsanket/drift/releases) page. Open
 the DMG and drag Drift to Applications (or unzip and move `Drift.app`).
 
@@ -219,8 +224,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.1.0-arm64.dmg
-# → dist/Drift-3.1.0-arm64.zip
+# → dist/Drift-3.2.0-arm64.dmg
+# → dist/Drift-3.2.0-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 

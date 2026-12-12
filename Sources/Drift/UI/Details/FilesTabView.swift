@@ -22,13 +22,13 @@ struct FilesTabView: View {
                     Text(DesignSystem.Format.size(row.size))
                         .monospacedDigit()
                 }
-                .width(90)
+                .width(min: 60, ideal: 90)
 
                 TableColumn("Progress") { row in
                     Text(DesignSystem.Format.percent(row.progress))
                         .monospacedDigit()
                 }
-                .width(80)
+                .width(min: 53, ideal: 80)
 
                 TableColumn("Priority") { row in
                     Menu {
@@ -45,19 +45,14 @@ struct FilesTabView: View {
                         }
                     } label: {
                         Text(row.priority.rawValue)
-                            .font(.caption)
-                            .padding(.horizontal, DesignSystem.Spacing.xs)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(.quaternary))
-                            .foregroundStyle(row.priority == .ignored ? .tertiary : .secondary)
                     }
                     .accessibilityLabel("Priority for \(row.name)")
                     .accessibilityValue(row.priority.rawValue)
-                    .fixedSize()
+                    .controlSize(.regular)
                 }
-                .width(90)
+                .width(min: 110, ideal: 130)
             }
-            .scrollContentBackground(.hidden)
+            .detailTableStyle()
         }
     }
 }

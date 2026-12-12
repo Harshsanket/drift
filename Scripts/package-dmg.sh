@@ -248,11 +248,10 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- **Context-aware Bottom Dock & Expanded Details UI**: Redesigned expanded details panel with a smooth marquee header, section counts (\`General\`, \`Trackers\`, \`Peers\`, \`HTTP Sources\`, \`Content\`), full qBittorrent-style Transfer and Information cards, cycling active downloads in the dock, pane-specific Search \`Clear\` / RSS \`Refresh\` controls, and active-colored transfer arrows.
-- **Direct Privacy Shield Tunnel Toggle**: Shield button now toggles tunnel ON/OFF directly when configured (routing Drift traffic by default), shows explicit setup guidance when unconfigured, and fixes the helper daemon idle startup race.
-- **Background Mode, Menu Bar & Global Shortcuts**: Added run-in-background and login launch options, dedicated transparent menu bar status item with per-torrent quick controls, customizable up-to-3-key global shortcuts, and Quick-Add popup with automatic clipboard magnet/URL paste.
-- **Connection Booster, Schedules & Controls**: Added Boost mirror/requirement prompts, Android USB TetherKit guidance, per-torrent schedules and speed limits, Bytes (\`kB/s, MB/s\`) vs Bits (\`kbps, Mbps\`) speed display toggle, corrupted data cleanup, and full app Uninstall in Settings → About.
-- **Statistics, Heatmaps & Local Vault**: Reordered equal-height Statistics cards, added uncapped Month/Year layout-fit toggles for Active Days and Download Activity heatmaps, Esc-to-close Settings, automatic GitHub plugin sync checks, encrypted local credential vault (\`DriftVault\`), separated opt-in usage/diagnostic telemetry, and \`+\`/URI query encoding fixes for external search.
+- **Faster large libraries.** Drift Engine 0.2.0 batches status checks and reduces background work when torrents are paused.
+- **Safer saves.** Drift checks that new torrents and speed limits are saved, reports failed removals and lets you cancel quitting if a checkpoint fails.
+- **Home and Details.** The column header matches the toolbar, and the table background continues behind the expanded Liquid Glass dock.
+- **Search.** Built-in search providers and support for local Python search plugins expand the available search options.
 
 ## Install
 
@@ -280,7 +279,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION brings a context-aware bottom dock and full qBittorrent-style details panel, 1-click Privacy Shield tunnel toggle, menu bar quick controls, global shortcuts with Quick-Add, Bytes/Bits speed units, redesigned Setup & Statistics heatmaps, and separated opt-in diagnostics.]]></description>
+      <description><![CDATA[Drift $VERSION includes Drift Engine 0.2.0, faster large libraries, safer saves, expanded search options and a refreshed Liquid Glass dock.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

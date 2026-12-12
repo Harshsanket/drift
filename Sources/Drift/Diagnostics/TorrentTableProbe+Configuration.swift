@@ -5,7 +5,7 @@ import QuartzCore
 
 extension TorrentTableProbe {
     /// Pins the NSTableView backing the SwiftUI Table to the design row
-    /// geometry (34pt flat full-width alternating rows) and hooks its
+    /// geometry (flat full-width alternating rows) and hooks its
     /// native double-click action to the details toggle (SwiftUI exposes
     /// no double-click API for `Table`).
     func configureTable() {
@@ -19,7 +19,14 @@ extension TorrentTableProbe {
             log("style \(table.style.rawValue) -> fullWidth")
             table.style = .fullWidth
         }
-        let rowHeight = DesignSystem.Metrics.tableRowHeight
+        // Match Home's toolbar and first stripe without replacing native
+        // header cells, sort indicators or resize handles.
+        if model != nil, let headerClip = table.headerView?.superview as? NSClipView {
+            let surface = TableZebraView.stripeColors(isDarkAppearance: isDarkAppearance).even
+            if headerClip.backgroundColor != surface { headerClip.backgroundColor = surface }
+            if !headerClip.drawsBackground { headerClip.drawsBackground = true }
+        }
+        let rowHeight = targetRowHeight
         if table.usesAutomaticRowHeights {
             table.usesAutomaticRowHeights = false
             log("usesAutomaticRowHeights -> false")
@@ -36,6 +43,25 @@ extension TorrentTableProbe {
             table.usesAlternatingRowBackgroundColors = false
             log("alternating -> false")
         }
+        // Add room at the end of the scroll range while the actual
+        // viewport stays fixed underneath the floating dock.
+        let clip = scrollView.contentView
+        let clearance = table.numberOfRows == 0 ? 0 : dockClearance
+        var insets = clip.contentInsets
+        if model != nil, abs(insets.bottom - clearance) > 0.5 {
+            // Preserve the header inset. Automatic adjustment otherwise drops
+            // our bottom inset as soon as AppKit lays out the clip view.
+            clip.automaticallyAdjustsContentInsets = false
+            insets.bottom = clearance
+            clip.contentInsets = insets
+            // Re-tile immediately so the table expands back into the freed
+            // viewport height as soon as the bottom dock closes.
+            withoutAnimations {
+                table.tile()
+                scrollView.reflectScrolledClipView(clip)
+            }
+            log("clip bottom clearance=\(clearance)")
+        }
         // SwiftUI and AppKit use different row heights for their alternating
         // backgrounds. Paint the stripes against the measured row frames.
         let zebra: TableZebraView
@@ -49,6 +75,7 @@ extension TorrentTableProbe {
             zebra = fresh
         }
         zebra.isDarkAppearance = isDarkAppearance
+        if rowHeightChanged { zebra.needsDisplay = true }
         zebra.rowCount = table.numberOfRows
         if table.subviews.first !== zebra {
             table.addSubview(zebra, positioned: .below, relativeTo: nil)
@@ -61,7 +88,7 @@ extension TorrentTableProbe {
             table.intercellSpacing = NSSize(width: table.intercellSpacing.width, height: 0)
             log("intercellSpacing.height -> 0")
         }
-        if !startedClickTest,
+        if model != nil, !startedClickTest,
            ProcessInfo.processInfo.arguments.contains("--test-click"),
            table.numberOfRows > 0 {
             startedClickTest = true
@@ -72,35 +99,21 @@ extension TorrentTableProbe {
                 self?.simulateRowClick(row: 0, xFraction: 0.9)
             }
         }
-        // Add room at the end of the scroll range while the actual
-        // viewport stays fixed underneath the floating dock.
-        let clip = scrollView.contentView
-        let clearance = table.numberOfRows == 0 ? 0 : dockClearance
-        var insets = clip.contentInsets
-        if abs(insets.bottom - clearance) > 0.5 {
-            insets.bottom = clearance
-            clip.contentInsets = insets
-            log("clip bottom clearance=\(clearance)")
-        }
         clip.drawsBackground = false
-        let backdrop: TableViewportBackdrop
-        if let existing = viewportBackdrop, existing.superview === scrollView {
-            backdrop = existing
-        } else {
-            backdrop = TableViewportBackdrop()
-            scrollView.addSubview(backdrop, positioned: .below, relativeTo: clip)
-            viewportBackdrop = backdrop
+        // The system scroll pocket covers anything behind the clip view.
+        // Paint only its uncovered tail and pass input through to the table.
+        if model != nil {
+            let backdrop: TableViewportBackdrop
+            if let existing = viewportBackdrop, existing.superview === scrollView {
+                backdrop = existing
+            } else {
+                viewportBackdrop?.removeFromSuperview()
+                backdrop = TableViewportBackdrop()
+                scrollView.addSubview(backdrop, positioned: .above, relativeTo: clip)
+                viewportBackdrop = backdrop
+            }
+            backdrop.update(table: table, dark: isDarkAppearance)
         }
-        let document = scrollView.convert(table.bounds, from: table)
-        var uncovered = clip.frame
-        if scrollView.isFlipped {
-            let start = min(max(document.maxY, uncovered.minY), uncovered.maxY)
-            uncovered.size.height = uncovered.maxY - start
-            uncovered.origin.y = start
-        } else {
-            uncovered.size.height = max(0, min(document.minY, uncovered.maxY) - uncovered.minY)
-        }
-        backdrop.update(table: table, frame: uncovered, dark: isDarkAppearance)
         if !loggedScrollerConfig {
             loggedScrollerConfig = true
             log("table rows=\(table.numberOfRows)"
@@ -154,12 +167,17 @@ extension TorrentTableProbe {
                     + " zebra=\(String(describing: zebraFrame))")
             }
         }
-        if ProcessInfo.processInfo.arguments.contains("--test-scroll"),
+        if model != nil, ProcessInfo.processInfo.arguments.contains("--test-scroll"),
            !startedTestScroll {
             startedTestScroll = true
             startTestScroll()
         }
         if observedTable !== table {
+            if let observedTable {
+                NotificationCenter.default.removeObserver(
+                    self, name: NSTableView.selectionDidChangeNotification, object: observedTable
+                )
+            }
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(selectionChanged),
@@ -178,66 +196,78 @@ extension TorrentTableProbe {
             rowHeightObservation?.invalidate()
             autoHeightsObservation?.invalidate()
             rowHeightObservation = table.observe(\.rowHeight, options: [.new]) { [weak self] table, _ in
-                guard let self, !self.isReapplyingTableGeometry else { return }
-                let target = DesignSystem.Metrics.tableRowHeight
-                guard abs(table.rowHeight - target) > 0.5 else { return }
-                self.isReapplyingTableGeometry = true
-                self.reapplyRowHeight(table, target)
-                self.isReapplyingTableGeometry = false
-                if !self.loggedRowHeightRepin {
-                    self.loggedRowHeightRepin = true
-                    self.log("rowHeight KVO re-pin \(table.rowHeight) (SwiftUI reset it)")
+                MainActor.assumeIsolated {
+                    guard let self, !self.isReapplyingTableGeometry else { return }
+                    let target = self.targetRowHeight
+                    guard abs(table.rowHeight - target) > 0.5 else { return }
+                    self.isReapplyingTableGeometry = true
+                    self.reapplyRowHeight(table, target)
+                    self.isReapplyingTableGeometry = false
+                    if !self.loggedRowHeightRepin {
+                        self.loggedRowHeightRepin = true
+                        self.log("rowHeight KVO re-pin \(table.rowHeight) (SwiftUI reset it)")
+                    }
                 }
             }
             autoHeightsObservation = table.observe(\.usesAutomaticRowHeights, options: [.new]) { [weak self] table, _ in
-                guard let self, !self.isReapplyingTableGeometry else { return }
-                guard table.usesAutomaticRowHeights else { return }
-                self.isReapplyingTableGeometry = true
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                table.usesAutomaticRowHeights = false
-                CATransaction.commit()
-                self.isReapplyingTableGeometry = false
-                self.log("autoH KVO re-pin (SwiftUI reset it)")
+                MainActor.assumeIsolated {
+                    guard let self, !self.isReapplyingTableGeometry else { return }
+                    guard table.usesAutomaticRowHeights else { return }
+                    self.isReapplyingTableGeometry = true
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    table.usesAutomaticRowHeights = false
+                    CATransaction.commit()
+                    self.isReapplyingTableGeometry = false
+                    self.log("autoH KVO re-pin (SwiftUI reset it)")
+                }
             }
             styleObservation?.invalidate()
             intercellObservation?.invalidate()
             gridStyleObservation?.invalidate()
             alternatingObservation?.invalidate()
             styleObservation = table.observe(\.style, options: [.new]) { [weak self] table, _ in
-                guard let self, !self.isReapplyingTableGeometry else { return }
-                let reset = table.style.rawValue
-                guard table.style != .fullWidth else { return }
-                self.isReapplyingTableGeometry = true
-                self.withoutAnimations { table.style = .fullWidth }
-                self.isReapplyingTableGeometry = false
-                self.log("style KVO re-pin fullWidth (SwiftUI reset \(reset))")
+                MainActor.assumeIsolated {
+                    guard let self, !self.isReapplyingTableGeometry else { return }
+                    let reset = table.style.rawValue
+                    guard table.style != .fullWidth else { return }
+                    self.isReapplyingTableGeometry = true
+                    self.withoutAnimations { table.style = .fullWidth }
+                    self.isReapplyingTableGeometry = false
+                    self.log("style KVO re-pin fullWidth (SwiftUI reset \(reset))")
+                }
             }
             intercellObservation = table.observe(\.intercellSpacing, options: [.new]) { [weak self] table, _ in
-                guard let self, !self.isReapplyingTableGeometry else { return }
-                guard table.intercellSpacing.height != 0 else { return }
-                self.isReapplyingTableGeometry = true
-                self.withoutAnimations {
-                    table.intercellSpacing = NSSize(width: table.intercellSpacing.width, height: 0)
+                MainActor.assumeIsolated {
+                    guard let self, !self.isReapplyingTableGeometry else { return }
+                    guard table.intercellSpacing.height != 0 else { return }
+                    self.isReapplyingTableGeometry = true
+                    self.withoutAnimations {
+                        table.intercellSpacing = NSSize(width: table.intercellSpacing.width, height: 0)
+                    }
+                    self.isReapplyingTableGeometry = false
+                    self.log("intercell KVO re-pin (SwiftUI reset it)")
                 }
-                self.isReapplyingTableGeometry = false
-                self.log("intercell KVO re-pin (SwiftUI reset it)")
             }
             gridStyleObservation = table.observe(\.gridStyleMask, options: [.new]) { [weak self] table, _ in
-                guard let self, !self.isReapplyingTableGeometry else { return }
-                guard table.gridStyleMask != [] else { return }
-                self.isReapplyingTableGeometry = true
-                self.withoutAnimations { table.gridStyleMask = [] }
-                self.isReapplyingTableGeometry = false
-                self.log("gridStyle KVO re-pin (SwiftUI reset it)")
+                MainActor.assumeIsolated {
+                    guard let self, !self.isReapplyingTableGeometry else { return }
+                    guard table.gridStyleMask != [] else { return }
+                    self.isReapplyingTableGeometry = true
+                    self.withoutAnimations { table.gridStyleMask = [] }
+                    self.isReapplyingTableGeometry = false
+                    self.log("gridStyle KVO re-pin (SwiftUI reset it)")
+                }
             }
             alternatingObservation = table.observe(\.usesAlternatingRowBackgroundColors, options: [.new]) { [weak self] table, _ in
-                guard let self, !self.isReapplyingTableGeometry else { return }
-                guard table.usesAlternatingRowBackgroundColors else { return }
-                self.isReapplyingTableGeometry = true
-                self.withoutAnimations { table.usesAlternatingRowBackgroundColors = false }
-                self.isReapplyingTableGeometry = false
-                self.log("alternating KVO re-pin (SwiftUI reset it)")
+                MainActor.assumeIsolated {
+                    guard let self, !self.isReapplyingTableGeometry else { return }
+                    guard table.usesAlternatingRowBackgroundColors else { return }
+                    self.isReapplyingTableGeometry = true
+                    self.withoutAnimations { table.usesAlternatingRowBackgroundColors = false }
+                    self.isReapplyingTableGeometry = false
+                    self.log("alternating KVO re-pin (SwiftUI reset it)")
+                }
             }
         }
     }

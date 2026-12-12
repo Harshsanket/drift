@@ -119,6 +119,7 @@ struct HeaderTrailingControls: View {
                         model.toggleDetails()
                     }
                 )
+                .disabled(!model.canExpandDetails)
             }
         }
         .padding(.trailing, DesignSystem.Metrics.headerTrailing)
@@ -542,6 +543,7 @@ private struct MoreOptionsMenu: View {
                     }
                 }
             ))
+            .disabled(!model.canExpandDetails)
 
             Divider()
 

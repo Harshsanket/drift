@@ -122,7 +122,7 @@ extension TorrentEngine {
     // Global transfer controls (A6)
     func engineStatistics() -> EngineStatistics? { nil }
     func engineVersionInfo() -> (engine: String, version: String, libtorrent: String, listenPort: Int) {
-        ("drift-engine", "0.1.0", "unknown", 0)
+        ("drift-engine", "0.2.0", "unknown", 0)
     }
     func sessionSettings() async throws -> SessionSettingsPayload { SessionSettingsPayload() }
     func updateSessionSettings(_ settings: SessionSettingsPayload) async throws -> SessionSettingsPayload { settings }

@@ -2,6 +2,29 @@
 import Foundation
 import Observation
 
+enum PluginKind: String, Codable, Equatable, Sendable {
+    case builtIn
+    case pythonSearch
+}
+
+enum PluginInstallError: LocalizedError {
+    case invalidFileURL
+    case invalidWebURL
+    case fileTooLarge
+    case badServerResponse(Int)
+    case emptyDownload
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidFileURL: "Choose a readable .py plugin file."
+        case .invalidWebURL: "Enter a valid HTTP or HTTPS plugin URL (e.g. https://…/plugin.py)."
+        case .fileTooLarge: "Plugin files must be 1 MB or smaller."
+        case .badServerResponse(let code): "Couldn’t download plugin (HTTP \(code))."
+        case .emptyDownload: "Downloaded plugin file was empty."
+        }
+    }
+}
+
 struct DriftPluginItem: Identifiable, Codable, Equatable, Sendable {
     let id: String
     var name: String
@@ -12,9 +35,13 @@ struct DriftPluginItem: Identifiable, Codable, Equatable, Sendable {
     var statusText: String
     var remoteETag: String? = nil
     var updateAvailable: Bool = false
+    var kind: PluginKind = .builtIn
+    var fileName: String? = nil
+    var sourceURL: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, summary, version, enabled, lastUpdated, statusText, remoteETag, updateAvailable
+        case kind, fileName, sourceURL
     }
 
     init(
@@ -26,7 +53,10 @@ struct DriftPluginItem: Identifiable, Codable, Equatable, Sendable {
         lastUpdated: Date?,
         statusText: String,
         remoteETag: String? = nil,
-        updateAvailable: Bool = false
+        updateAvailable: Bool = false,
+        kind: PluginKind = .builtIn,
+        fileName: String? = nil,
+        sourceURL: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -37,6 +67,9 @@ struct DriftPluginItem: Identifiable, Codable, Equatable, Sendable {
         self.statusText = statusText
         self.remoteETag = remoteETag
         self.updateAvailable = updateAvailable
+        self.kind = kind
+        self.fileName = fileName
+        self.sourceURL = sourceURL
     }
 
     init(from decoder: Decoder) throws {
@@ -50,12 +83,15 @@ struct DriftPluginItem: Identifiable, Codable, Equatable, Sendable {
         statusText = try container.decode(String.self, forKey: .statusText)
         remoteETag = try container.decodeIfPresent(String.self, forKey: .remoteETag)
         updateAvailable = try container.decodeIfPresent(Bool.self, forKey: .updateAvailable) ?? false
+        kind = try container.decodeIfPresent(PluginKind.self, forKey: .kind) ?? .builtIn
+        fileName = try container.decodeIfPresent(String.self, forKey: .fileName)
+        sourceURL = try container.decodeIfPresent(String.self, forKey: .sourceURL)
     }
 }
 
-/// Manages installed Drift plugins (tracker sync, IP blocklist updater, and
-/// external indexer bridge) with persisted enablement, TunnelProxy transport,
-/// and periodic Git upstream update detection.
+/// Manages installed Drift plugins (built-in search, tracker sync, IP blocklist updater,
+/// Jackett/Prowlarr bridge, and user-installed `.py` search plugins) with persisted enablement,
+/// TunnelProxy transport, and periodic upstream update detection.
 @MainActor
 @Observable
 final class PluginsManager {
@@ -63,6 +99,7 @@ final class PluginsManager {
 
     /// Git raw endpoints are checked every 24 hours while Drift is running.
     static let checkInterval: TimeInterval = 24 * 60 * 60
+    private static let maxPluginBytes = 1_048_576
 
     private static let storageKey = "drift.installedPlugins"
     private static let lastCheckKey = "drift.pluginsLastUpdateCheck"
@@ -71,6 +108,7 @@ final class PluginsManager {
 
     private let defaults: UserDefaults
     private let sessionOverride: URLSession?
+    private let pluginsDirectory: URL
     private var updateLoopTask: Task<Void, Never>?
     private var promptedETags: [String: String] = [:]
 
@@ -86,17 +124,70 @@ final class PluginsManager {
         plugins.filter { $0.enabled && $0.updateAvailable }
     }
 
-    init(defaults: UserDefaults = .standard, session: URLSession? = nil) {
+    var isBuiltInSearchEnabled: Bool {
+        plugins.first(where: { $0.id == "built-in-search" })?.enabled ?? true
+    }
+
+    var isExternalSearchEnabled: Bool {
+        plugins.first(where: { $0.id == "external-search" })?.enabled ?? true
+    }
+
+    var enabledPythonPlugins: [(id: String, name: String, scriptURL: URL)] {
+        plugins.compactMap { item in
+            guard item.kind == .pythonSearch, item.enabled, let fileName = item.fileName else { return nil }
+            let url = pluginsDirectory.appendingPathComponent(fileName)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return (item.id, item.name, url)
+        }
+    }
+
+    var hasAnySearchSource: Bool {
+        isBuiltInSearchEnabled
+            || !enabledPythonPlugins.isEmpty
+            || (isExternalSearchEnabled && ExternalSearchSettings.shared.isConfigured)
+    }
+
+    var isPythonRuntimeAvailable: Bool {
+        PythonSearchRunner.findPythonExecutable() != nil
+    }
+
+    init(
+        defaults: UserDefaults = .standard,
+        session: URLSession? = nil,
+        pluginsDirectory: URL? = nil
+    ) {
         self.defaults = defaults
         self.sessionOverride = session
+        if let pluginsDirectory {
+            self.pluginsDirectory = pluginsDirectory
+        } else {
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.pluginsDirectory = support.appendingPathComponent("Drift/plugins", isDirectory: true)
+        }
+
         if let data = defaults.data(forKey: Self.storageKey),
            let saved = try? JSONDecoder().decode([DriftPluginItem].self, from: data),
            !saved.isEmpty {
             plugins = saved
+            mergeMissingDefaults()
         } else {
             plugins = Self.defaultPlugins()
             persist()
         }
+    }
+
+    private func mergeMissingDefaults() {
+        var changed = false
+        for fallback in Self.defaultPlugins() where !plugins.contains(where: { $0.id == fallback.id }) {
+            if fallback.id == "built-in-search" {
+                plugins.insert(fallback, at: 0)
+            } else {
+                plugins.append(fallback)
+            }
+            changed = true
+        }
+        if changed { persist() }
     }
 
     func setEnabled(_ enabled: Bool, id: String, engine: (any TorrentEngine)?) {
@@ -118,6 +209,142 @@ final class PluginsManager {
         persist()
     }
 
+    @discardableResult
+    func installPlugin(fromFile url: URL) throws -> DriftPluginItem {
+        guard url.isFileURL, url.pathExtension.lowercased() == "py" else {
+            throw PluginInstallError.invalidFileURL
+        }
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let data = try handle.read(upToCount: Self.maxPluginBytes + 1),
+              data.count <= Self.maxPluginBytes else {
+            throw PluginInstallError.fileTooLarge
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw PythonRunnerError.invalidScript("The selected file is not valid UTF-8 Python text.")
+        }
+        return try savePythonPlugin(
+            text: text,
+            fallbackName: url.deletingPathExtension().lastPathComponent,
+            sourceURL: nil,
+            remoteETag: nil
+        )
+    }
+
+    @discardableResult
+    func installPlugin(fromURL rawURL: String) async throws -> DriftPluginItem {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty,
+              let url = components.url else {
+            throw PluginInstallError.invalidWebURL
+        }
+
+        let session = try makeSession()
+        defer { if sessionOverride == nil { session.finishTasksAndInvalidate() } }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.setValue("Drift/1.0", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw PluginInstallError.badServerResponse(http.statusCode)
+        }
+        guard !data.isEmpty else { throw PluginInstallError.emptyDownload }
+        guard data.count <= Self.maxPluginBytes else { throw PluginInstallError.fileTooLarge }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw PythonRunnerError.invalidScript("Downloaded plugin is not valid UTF-8 Python text.")
+        }
+
+        let http = response as? HTTPURLResponse
+        let etag = http?.value(forHTTPHeaderField: "ETag") ?? http?.value(forHTTPHeaderField: "Last-Modified")
+        let rawName = url.deletingPathExtension().lastPathComponent
+        let fallbackName = rawName.isEmpty || rawName == "/" ? host : rawName
+        return try savePythonPlugin(
+            text: text,
+            fallbackName: fallbackName,
+            sourceURL: url.absoluteString,
+            remoteETag: etag
+        )
+    }
+
+    func removePlugin(id: String) {
+        guard let idx = plugins.firstIndex(where: { $0.id == id }),
+              plugins[idx].kind == .pythonSearch else { return }
+        if let fileName = plugins[idx].fileName {
+            let target = pluginsDirectory.appendingPathComponent(fileName)
+            try? FileManager.default.removeItem(at: target)
+        }
+        plugins.remove(at: idx)
+        if pluginsWithUpdates.isEmpty {
+            pendingUpdatePrompt = false
+        }
+        persist()
+    }
+
+    private func savePythonPlugin(
+        text: String,
+        fallbackName: String,
+        sourceURL: String?,
+        remoteETag: String?
+    ) throws -> DriftPluginItem {
+        try PythonSearchRunner.validateScriptText(text)
+        let metadata = PythonSearchRunner.extractMetadata(fromScriptText: text, fallbackName: fallbackName)
+        let slug = Self.sanitizedSlug(fallbackName.isEmpty ? metadata.name : fallbackName)
+        let pluginID = "py-\(slug)"
+        let fileName = "\(slug).py"
+
+        try FileManager.default.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
+        let destination = pluginsDirectory.appendingPathComponent(fileName)
+        try Data(text.utf8).write(to: destination, options: .atomic)
+
+        let summary: String
+        if !metadata.siteURL.isEmpty {
+            summary = "Python search plugin · \(metadata.siteURL)"
+        } else if let sourceURL {
+            summary = "Python search plugin · \(sourceURL)"
+        } else {
+            summary = "Python search plugin (.py)"
+        }
+
+        let item = DriftPluginItem(
+            id: pluginID,
+            name: metadata.name,
+            summary: summary,
+            version: metadata.version,
+            enabled: true,
+            lastUpdated: Date(),
+            statusText: sourceURL != nil ? "Installed from web link" : "Installed from .py file",
+            remoteETag: remoteETag,
+            updateAvailable: false,
+            kind: .pythonSearch,
+            fileName: fileName,
+            sourceURL: sourceURL
+        )
+
+        if let existing = plugins.firstIndex(where: { $0.id == pluginID }) {
+            plugins[existing] = item
+        } else {
+            plugins.append(item)
+        }
+        persist()
+        return item
+    }
+
+    private static func sanitizedSlug(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        let chars = lower.map { char -> Character in
+            (char.isASCII && (char.isLetter || char.isNumber)) ? char : "-"
+        }
+        let collapsed = String(chars)
+            .split(separator: "-")
+            .joined(separator: "-")
+        return collapsed.isEmpty ? "plugin-\(UUID().uuidString.prefix(8).lowercased())" : collapsed
+    }
+
     func startUpdateChecks() {
         guard updateLoopTask == nil else { return }
         updateLoopTask = Task { [weak self] in
@@ -137,10 +364,15 @@ final class PluginsManager {
             return
         }
 
-        let candidates: [(id: String, url: URL)] = [
+        var candidates: [(id: String, url: URL)] = [
             ("trackers-sync", Self.trackersURL),
             ("ip-blocklist", Self.blocklistURL),
         ]
+        for plugin in plugins where plugin.kind == .pythonSearch && plugin.enabled {
+            if let raw = plugin.sourceURL, let url = URL(string: raw) {
+                candidates.append((plugin.id, url))
+            }
+        }
 
         var anyChecked = false
         for candidate in candidates {
@@ -194,7 +426,16 @@ final class PluginsManager {
         case "ip-blocklist":
             await syncIPBlocklist(index: idx, engine: engine)
         default:
-            break
+            if plugins[idx].kind == .pythonSearch, let sourceURL = plugins[idx].sourceURL {
+                do {
+                    _ = try await installPlugin(fromURL: sourceURL)
+                } catch {
+                    if let currentIdx = plugins.firstIndex(where: { $0.id == id }) {
+                        plugins[currentIdx].statusText = "Update failed: \(error.localizedDescription)"
+                        persist()
+                    }
+                }
+            }
         }
         if pluginsWithUpdates.isEmpty {
             pendingUpdatePrompt = false
@@ -313,6 +554,15 @@ final class PluginsManager {
 
     private static func defaultPlugins() -> [DriftPluginItem] {
         [
+            DriftPluginItem(
+                id: "built-in-search",
+                name: "Built-in Public Search",
+                summary: "Searches public torrent directories directly without Jackett, Prowlarr, or Python plugins.",
+                version: "1.0.0",
+                enabled: true,
+                lastUpdated: nil,
+                statusText: "Active"
+            ),
             DriftPluginItem(
                 id: "trackers-sync",
                 name: "Public Trackers Sync",

@@ -27,10 +27,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     static let shared = StatusItemController()
 
     private var statusItem: NSStatusItem?
-    private var menu = NSMenu()
+    private(set) var menu = NSMenu()
     private weak var model: ListViewModel?
     private var installed = false
+    private var observingNotifications = false
     private var hiddenLogged = false
+    private var isMenuOpen = false
+    private var needsRebuildAfterClose = false
+    private var statsItem: NSMenuItem?
+    private var torrentItems: [String: (item: NSMenuItem, pause: NSMenuItem, stop: NSMenuItem, resume: NSMenuItem)] = [:]
+    private var displayedTorrentIDs: [String] = []
+    private var pauseAllItem: NSMenuItem?
+    private var resumeAllItem: NSMenuItem?
+    private var tunnelItem: NSMenuItem?
 
     /// Actual menu-bar visibility: app setting AND system toggle.
     var isItemVisible: Bool { statusItem?.isVisible ?? false }
@@ -68,15 +77,32 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         item.menu = menu
         statusItem = item
 
+        observeNotifications()
+        applyVisibility()
+        rebuildMenu()
+    }
+
+    func bindModel(_ model: ListViewModel) {
+        self.model = model
+        menu.autoenablesItems = false
+        menu.delegate = self
+        observeNotifications()
+        rebuildMenu()
+    }
+
+    private func observeNotifications() {
+        guard !observingNotifications else { return }
+        observingNotifications = true
         NotificationCenter.default.addObserver(
             forName: .driftRefreshed, object: nil, queue: .main
         ) { [weak self] note in
             let refreshedModel = note.object as? ListViewModel
             Task { @MainActor in
                 guard let self else { return }
-                if let refreshedModel {
+                if self.model == nil, let refreshedModel {
                     self.model = refreshedModel
                 }
+                guard refreshedModel == nil || refreshedModel === self.model else { return }
                 self.update()
             }
         }
@@ -88,11 +114,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             forName: .driftShortcutsChanged, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.rebuildMenu() }
+            Task { @MainActor in self?.rebuildMenuIfClosed() }
         }
-
-        applyVisibility()
-        rebuildMenu()
+        NotificationCenter.default.addObserver(
+            forName: .driftTunnelStateChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.update() }
+        }
     }
 
     private static func menuBarAppIcon() -> NSImage? {
@@ -133,34 +161,134 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === self.menu, !isMenuOpen else { return }
         rebuildMenu()
+        Task { @MainActor [weak self] in
+            _ = await TunnelService.shared.checkPrerequisites()
+            self?.update()
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isMenuOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isMenuOpen = false
+        if needsRebuildAfterClose {
+            needsRebuildAfterClose = false
+            rebuildMenu()
+        }
+    }
+
+    private func rebuildMenuIfClosed() {
+        if isMenuOpen {
+            needsRebuildAfterClose = true
+        } else {
+            rebuildMenu()
+        }
     }
 
     private func update() {
-        guard let statusItem, let model else { return }
-        let down = DesignSystem.Format.speed(model.globalDownloadSpeed)
-        let up = DesignSystem.Format.speed(model.globalUploadSpeed)
-        statusItem.button?.setAccessibilityLabel("Drift. Download \(down). Upload \(up).")
-        rebuildMenu()
+        if let statusItem, let model {
+            let down = DesignSystem.Format.speed(model.globalDownloadSpeed)
+            let up = DesignSystem.Format.speed(model.globalUploadSpeed)
+            statusItem.button?.setAccessibilityLabel("Drift. Download \(down). Upload \(up).")
+        }
+        if isMenuOpen {
+            updateOpenMenuInPlace()
+        } else {
+            rebuildMenu()
+        }
     }
 
-    private func rebuildMenu() {
-        menu.removeAllItems()
-
-        let down = model.map { DesignSystem.Format.speed($0.globalDownloadSpeed) } ?? DesignSystem.Format.speed(0)
-        let up = model.map { DesignSystem.Format.speed($0.globalUploadSpeed) } ?? DesignSystem.Format.speed(0)
-        let statsItem = NSMenuItem(title: "↓ \(down)   ↑ \(up)", action: nil, keyEquivalent: "")
-        statsItem.isEnabled = false
-        menu.addItem(statsItem)
-        menu.addItem(.separator())
-
-        let downloading = (model?.torrents ?? [])
+    private func downloadingTorrents() -> [TorrentSummary] {
+        (model?.torrents ?? [])
             .filter { $0.progress < 1.0 && $0.status != .completed && $0.status != .seeding }
             .sorted { lhs, rhs in
                 if lhs.status == .downloading, rhs.status != .downloading { return true }
                 if lhs.status != .downloading, rhs.status == .downloading { return false }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
+    }
+
+    private static func torrentTitle(_ torrent: TorrentSummary) -> String {
+        let shortName = Self.shortName(torrent.name)
+        let pct = Int((torrent.progress * 100).rounded())
+        let suffix = torrent.status == .stopped ? "Paused · \(pct)%" : "\(pct)%"
+        return "\(shortName) (\(suffix))"
+    }
+
+    static func tunnelMenuPresentation(
+        isConfigured: Bool,
+        phase: TunnelService.Phase,
+        isStarting: Bool
+    ) -> (title: String, state: NSControl.StateValue) {
+        if !isConfigured && phase != .up {
+            return ("Tunnel: Setup Required", .off)
+        }
+        switch phase {
+        case .up:
+            return ("Tunnel: On", .on)
+        case .starting:
+            return ("Tunnel: Starting…", .mixed)
+        case .disabled, .needsElevation, .down:
+            return isStarting ? ("Tunnel: Starting…", .mixed) : ("Tunnel: Off", .off)
+        }
+    }
+
+    private func applyTunnelMenuState(to item: NSMenuItem) {
+        let tunnel = TunnelService.shared
+        let presentation = Self.tunnelMenuPresentation(
+            isConfigured: tunnel.isConfigured,
+            phase: tunnel.phase,
+            isStarting: tunnel.isStarting
+        )
+        item.title = presentation.title
+        item.state = presentation.state
+    }
+
+    private func updateOpenMenuInPlace() {
+        let down = model.map { DesignSystem.Format.speed($0.globalDownloadSpeed) } ?? DesignSystem.Format.speed(0)
+        let up = model.map { DesignSystem.Format.speed($0.globalUploadSpeed) } ?? DesignSystem.Format.speed(0)
+        statsItem?.title = "↓ \(down)   ↑ \(up)"
+
+        let downloading = downloadingTorrents()
+        if downloading.map(\.id) != displayedTorrentIDs {
+            needsRebuildAfterClose = true
+        }
+        for torrent in downloading {
+            guard let entry = torrentItems[torrent.id] else { continue }
+            entry.item.title = Self.torrentTitle(torrent)
+            entry.pause.isEnabled = torrent.status != .stopped && torrent.status != .error
+            entry.stop.isEnabled = torrent.status != .stopped
+            entry.resume.isEnabled = torrent.status == .stopped || torrent.status == .error
+        }
+
+        pauseAllItem?.isEnabled = model?.canPauseAll ?? false
+        resumeAllItem?.isEnabled = model?.canResumeAll ?? false
+        if let tunnelItem {
+            applyTunnelMenuState(to: tunnelItem)
+        }
+    }
+
+    private func rebuildMenu() {
+        menu.removeAllItems()
+        torrentItems.removeAll()
+        needsRebuildAfterClose = false
+
+        let down = model.map { DesignSystem.Format.speed($0.globalDownloadSpeed) } ?? DesignSystem.Format.speed(0)
+        let up = model.map { DesignSystem.Format.speed($0.globalUploadSpeed) } ?? DesignSystem.Format.speed(0)
+        let statsItem = NSMenuItem(title: "↓ \(down)   ↑ \(up)", action: nil, keyEquivalent: "")
+        statsItem.isEnabled = false
+        self.statsItem = statsItem
+        menu.addItem(statsItem)
+        menu.addItem(.separator())
+
+        let downloading = downloadingTorrents()
+        displayedTorrentIDs = downloading.map(\.id)
 
         if downloading.isEmpty {
             let emptyItem = NSMenuItem(title: "No downloading files", action: nil, keyEquivalent: "")
@@ -168,10 +296,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             menu.addItem(emptyItem)
         } else {
             for torrent in downloading {
-                let shortName = Self.shortName(torrent.name)
-                let pct = Int((torrent.progress * 100).rounded())
-                let suffix = torrent.status == .stopped ? "Paused · \(pct)%" : "\(pct)%"
-                let fileItem = NSMenuItem(title: "\(shortName) (\(suffix))", action: nil, keyEquivalent: "")
+                let fileItem = NSMenuItem(title: Self.torrentTitle(torrent), action: nil, keyEquivalent: "")
 
                 let sub = NSMenu()
                 sub.autoenablesItems = false
@@ -195,6 +320,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 sub.addItem(stop)
                 sub.addItem(resume)
                 fileItem.submenu = sub
+                torrentItems[torrent.id] = (item: fileItem, pause: pause, stop: stop, resume: resume)
                 menu.addItem(fileItem)
             }
         }
@@ -203,23 +329,25 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         let pauseAll = makeActionItem("Pause All", action: #selector(pauseAllAction), shortcut: .pauseAll)
         pauseAll.isEnabled = model?.canPauseAll ?? false
+        self.pauseAllItem = pauseAll
         menu.addItem(pauseAll)
 
         let resumeAll = makeActionItem("Resume All", action: #selector(resumeAllAction), shortcut: .resumeAll)
         resumeAll.isEnabled = model?.canResumeAll ?? false
+        self.resumeAllItem = resumeAll
         menu.addItem(resumeAll)
 
         menu.addItem(.separator())
 
         menu.addItem(makeActionItem("Open Drift", action: #selector(openMainAction), shortcut: .openDrift))
 
-        let tunnelEnabled = TunnelService.shared.enabled
         let tunnelItem = makeActionItem(
-            tunnelEnabled ? "Tunnel: On" : "Tunnel: Off",
+            "Tunnel: Off",
             action: #selector(toggleTunnelAction),
             shortcut: .toggleTunnel
         )
-        tunnelItem.state = tunnelEnabled ? .on : .off
+        applyTunnelMenuState(to: tunnelItem)
+        self.tunnelItem = tunnelItem
         menu.addItem(tunnelItem)
 
         menu.addItem(makeActionItem("Settings…", action: #selector(openSettingsAction), shortcut: .openSettings))
@@ -267,7 +395,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openMainAction() {
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         if let action = WindowOpener.openMain {
             action()
         } else {
@@ -277,18 +405,24 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func toggleTunnelAction() {
         let tunnel = TunnelService.shared
-        if !tunnel.enabled, tunnel.storedProfileText() == nil {
-            NSApp.activate()
+        if !tunnel.isConfigured && tunnel.phase != .up {
+            NSApp.activate(ignoringOtherApps: true)
             model?.tunnelSettingsRequest += 1
             WindowOpener.openSettings?()
             return
         }
-        tunnel.enabled.toggle()
-        rebuildMenu()
+        Task { @MainActor [weak self] in
+            await tunnel.toggleFromUserAction {
+                NSApp.activate(ignoringOtherApps: true)
+                self?.model?.tunnelSettingsRequest += 1
+                WindowOpener.openSettings?()
+            }
+            self?.update()
+        }
     }
 
     @objc private func openSettingsAction() {
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         if let action = WindowOpener.openSettings {
             action()
         } else if !NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) {

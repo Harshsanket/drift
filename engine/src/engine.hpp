@@ -6,7 +6,10 @@
 
 #include <libtorrent/session.hpp>
 #include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_status.hpp>
 
+#include <chrono>
+#include <set>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -140,7 +143,7 @@ class Engine {
   ~Engine();
 
   bool init(std::string& error);
-  void shutdown();
+  bool shutdown();
 
   void setEmitter(Emit emit) { emit_ = std::move(emit); }
   void tick();
@@ -244,22 +247,27 @@ class Engine {
   boost::json::object setSessionSettings(boost::json::object const& request);
   boost::json::object createTorrent(boost::json::object const& request);
 
-  boost::json::object summary(lt::torrent_handle const& handle) const;
-  boost::json::object summaryForHash(std::string const& hash) const;
+  using Snapshot = std::vector<lt::torrent_status>;
+  Snapshot snapshot() const;
+  boost::json::object stats(Snapshot const& statuses);
+  boost::json::object summary(lt::torrent_status const& status) const;
   boost::json::object detailsFor(lt::torrent_handle const& handle) const;
   static boost::json::array peersFor(lt::torrent_handle const& handle);
 
+  bool checkpointNew(lt::torrent_handle const& handle, std::string& error);
+  void completeResume(lt::torrent_handle const& handle, bool success);
   void popAlerts();
   void saveResume(lt::torrent_handle const& handle);
-  void writeResume(lt::torrent_handle const& handle, lt::add_torrent_params const& atp);
+  bool writeResume(lt::torrent_handle const& handle, lt::add_torrent_params const& atp);
   void loadResumeFiles();
   void broadcastState(bool force);
+  void broadcastState(bool force, Snapshot const& statuses);
   void emitLog(std::string const& message);
   void emitDiagnostic(char const* code);
   void loadConfig();
-  void saveConfig() const;
+  bool saveConfig() const;
   std::string resumePath(std::string const& hash) const;
-  void removeResumeAliases(std::string const& id, lt::info_hash_t const& hashes) const;
+  bool removeResumeAliases(std::string const& id, lt::info_hash_t const& hashes) const;
   std::string torrentHash(lt::torrent_handle const& handle) const;
   std::string registerTorrent(lt::torrent_handle const& handle, std::string id);
   lt::torrent_handle find(std::string const& hash) const;
@@ -270,7 +278,7 @@ class Engine {
   void applySessionSettings(lt::settings_pack& pack, bool includeListenInterfaces) const;
   void applyTorrentSessionDefaults(lt::torrent_handle const& handle) const;
   void applyIncompleteExtension(lt::torrent_handle const& handle, bool addExtension) const;
-  void enforceSeedingLimits(std::int64_t now);
+  void enforceSeedingLimits(Snapshot const& statuses);
   void initMetricIndices();
   void updateSessionStats(lt::span<std::int64_t const> counters);
   boost::json::object serializeSessionSettings() const;
@@ -289,8 +297,12 @@ class Engine {
   std::map<std::string, std::string> categoryPaths_;
   std::vector<std::string> knownTags_;
   std::vector<std::string> bannedIPs_;
-  std::map<std::string, std::string> lastSummary_;
+  std::chrono::steady_clock::time_point nextSnapshot_{};
+  std::map<std::string, boost::json::object> lastSummary_;
   std::map<std::string, std::int64_t> resumeRequestedAt_;
+  std::map<lt::torrent_handle, unsigned> pendingSaves_;
+  std::set<lt::torrent_handle> failedSaves_;
+  std::int64_t lastConfigAttempt_ = 0;
   SessionStatsSnapshot sessionStats_;
   std::map<std::string, int> metricIdx_;
   std::int64_t startedAt_ = 0;

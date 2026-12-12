@@ -1,26 +1,60 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import Foundation
-import UserNotifications
 import AppKit
+import Foundation
+import Observation
+@preconcurrency import UserNotifications
 
 /// A10 polish: dock badge with the active-download count and completion
 /// notifications when a torrent flips into a done state while the app runs.
 @MainActor
-final class CompletionMonitor {
+@Observable
+final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
     static let shared = CompletionMonitor()
 
+    private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    private(set) var lastAuthorizationError: String?
+
     private var lastStatuses: [String: TorrentStatus] = [:]
+    private var notifiedIDs: Set<String> = []
     private var lastBadge = -1
     private var lastDockProgressBucket = -1
     private var lastDownloadingCount = 0
+    private var installed = false
+
+    private static var isAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    func install() {
+        guard Self.isAppBundle, !installed else { return }
+        installed = true
+        UNUserNotificationCenter.current().delegate = self
+        refreshAuthorizationStatus()
+    }
+
+    func refreshAuthorizationStatus() {
+        guard Self.isAppBundle else { return }
+        Task { @MainActor [weak self] in
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            self?.authorizationStatus = settings.authorizationStatus
+        }
+    }
 
     func requestPermission() {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-        UNUserNotificationCenter.current().requestAuthorization(
-            options: [.alert, .sound]
-        ) { granted, _ in
-            Task { @MainActor in
+        guard Self.isAppBundle else { return }
+        install()
+        Task { @MainActor [weak self] in
+            do {
+                let granted = try await UNUserNotificationCenter.current().requestAuthorization(
+                    options: [.alert, .sound]
+                )
+                self?.lastAuthorizationError = nil
+                self?.refreshAuthorizationStatus()
                 writeProbeLog("[polish] notification permission granted=\(granted)")
+            } catch {
+                self?.lastAuthorizationError = error.localizedDescription
+                self?.refreshAuthorizationStatus()
+                writeProbeLog("[polish] notification permission err=\(error.localizedDescription)")
             }
         }
     }
@@ -59,6 +93,13 @@ final class CompletionMonitor {
         writeProbeLog("[polish] dock badge -> \(active) progress=\(bucket)%")
     }
 
+    static func isTransitionToComplete(previous: TorrentStatus?, current: TorrentSummary) -> Bool {
+        let wasIncomplete = previous.map { !$0.isDone } ?? false
+        let nowComplete = (current.status == .seeding || current.status == .completed)
+            || (current.status.isDone && current.progress >= 1)
+        return wasIncomplete && nowComplete
+    }
+
     private func notifyCompletions(_ torrents: [TorrentSummary]) {
         let notifyEnabled = AppSettings.shared.completionNotifications
         let scriptEnabled = AppSettings.shared.runExternalProgramEnabled
@@ -68,9 +109,12 @@ final class CompletionMonitor {
         for torrent in torrents {
             let previous = lastStatuses[torrent.id]
             lastStatuses[torrent.id] = torrent.status
-            let wasIncomplete = previous.map { !$0.isDone } ?? false
-            let nowComplete = torrent.status.isDone && torrent.progress >= 1
-            guard wasIncomplete, nowComplete else { continue }
+            if torrent.progress < 1 && !torrent.status.isDone {
+                notifiedIDs.remove(torrent.id)
+            }
+            guard Self.isTransitionToComplete(previous: previous, current: torrent),
+                  !notifiedIDs.contains(torrent.id) else { continue }
+            notifiedIDs.insert(torrent.id)
             anyCompletedThisTick = true
             if notifyEnabled {
                 sendCompletion(torrent)
@@ -88,6 +132,7 @@ final class CompletionMonitor {
         if lastStatuses.count > torrents.count + 32 {
             let ids = Set(torrents.map(\.id))
             lastStatuses = lastStatuses.filter { ids.contains($0.key) }
+            notifiedIDs = notifiedIDs.intersection(ids)
         }
     }
 
@@ -140,22 +185,80 @@ final class CompletionMonitor {
     }
 
     private func sendCompletion(_ torrent: TorrentSummary) {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Download complete"
-        content.body = torrent.name
-        content.sound = .default
-        let request = UNNotificationRequest(
-            identifier: "drift.completion.\(torrent.id)",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request) { error in
-            if let error {
-                writeProbeLog("[polish] notification failed \(error.localizedDescription)")
+        guard Self.isAppBundle else { return }
+        install()
+        let torrentID = torrent.id
+        let torrentName = torrent.name
+        Task { @MainActor [weak self] in
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            self?.authorizationStatus = settings.authorizationStatus
+            switch settings.authorizationStatus {
+            case .notDetermined:
+                do {
+                    let granted = try await center.requestAuthorization(options: [.alert, .sound])
+                    self?.lastAuthorizationError = nil
+                    self?.refreshAuthorizationStatus()
+                    if granted {
+                        await Self.enqueueCompletionNotification(id: torrentID, name: torrentName)
+                    } else {
+                        writeProbeLog("[polish] notification auth declined")
+                    }
+                } catch {
+                    self?.lastAuthorizationError = error.localizedDescription
+                    self?.refreshAuthorizationStatus()
+                    writeProbeLog("[polish] notification auth failed \(error.localizedDescription)")
+                }
+            case .authorized, .provisional, .ephemeral:
+                await Self.enqueueCompletionNotification(id: torrentID, name: torrentName)
+            case .denied:
+                writeProbeLog("[polish] notification skipped (denied in macOS Settings)")
+            @unknown default:
+                break
             }
         }
         writeProbeLog("[polish] completion notify \(torrent.name)")
+    }
+
+    private nonisolated static func enqueueCompletionNotification(id: String, name: String) async {
+        let content = UNMutableNotificationContent()
+        content.title = "Download complete"
+        content.body = name
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "drift.completion.\(id).\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+        } catch {
+            await MainActor.run {
+                writeProbeLog("[polish] notification failed \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - UNUserNotificationCenterDelegate
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            NSApp.activate(ignoringOtherApps: true)
+            WindowOpener.openMain?()
+        }
+        completionHandler()
     }
 }
 

@@ -12,6 +12,12 @@ struct ContentView: View {
     @Bindable private var plugins = PluginsManager.shared
     @State private var detailTopInset: CGFloat = DesignSystem.Metrics.titlebarBand
 
+    @State private var paneHeight = DesignSystem.Metrics.detailsPanelHeight + 220
+
+    private var panelHeight: CGFloat {
+        min(DesignSystem.Metrics.detailsPanelHeight, max(200, paneHeight - 190))
+    }
+
     private var footerRadius: CGFloat {
         let collapsedRadius = DesignSystem.Metrics.statusBarHeight / 2
         return collapsedRadius - (collapsedRadius - 12) * model.detailsProgress
@@ -19,7 +25,7 @@ struct ContentView: View {
 
     private var dockClearance: CGFloat {
         let reserveDetails = model.canExpandDetails && (!model.detailsCollapsed || model.detailsProgress > 0)
-        let detailsHeight = reserveDetails ? DesignSystem.Metrics.detailsPanelHeight : 0
+        let detailsHeight = reserveDetails ? panelHeight : 0
         return detailsHeight + DesignSystem.Metrics.statusBarHeight
             + DesignSystem.Metrics.statusBarBottomMargin + DesignSystem.Metrics.dockGap
     }
@@ -112,6 +118,7 @@ struct ContentView: View {
 
                 detailPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { paneHeight = $0 }
                     .onGeometryChange(for: CGRect.self) { proxy in
                         VerificationHooks.measuresFrontendLayout ? proxy.frame(in: .global) : .zero
                     } action: { frame in
@@ -130,6 +137,9 @@ struct ContentView: View {
                     .background(DetailInsetProbe { detailTopInset = $0 })
             }
             .tint(DesignSystem.Palette.accent)
+            .onChange(of: model.canExpandDetails) { _, available in
+                if !available { model.collapseDetailsIfOpen() }
+            }
             .onChange(of: model.selectedIDs) { _, ids in
                 let firstID = ids.first.map { String($0.prefix(8)) } ?? "-"
                 writeProbeLog("[model] selection count=\(ids.count) first=\(firstID)")
@@ -214,8 +224,8 @@ struct ContentView: View {
         return VStack(spacing: 0) {
             if expanded {
                 DetailsPanelView(model: model)
-                    .frame(height: DesignSystem.Metrics.detailsPanelHeight)
-                    .frame(height: DesignSystem.Metrics.detailsPanelHeight * model.detailsProgress, alignment: .top)
+                    .frame(height: panelHeight)
+                    .frame(height: panelHeight * model.detailsProgress, alignment: .top)
                     .clipped()
                     .opacity(model.detailsProgress)
                     .allowsHitTesting(!model.detailsCollapsed)
@@ -230,6 +240,7 @@ struct ContentView: View {
             }
         }
         .glassEffect(.regular, in: shape)
+        .clipShape(shape)
         .contentShape(shape)
         .onTapGesture(count: 2) {
             guard canExpand else { return }

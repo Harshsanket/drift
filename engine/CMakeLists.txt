@@ -45,7 +45,7 @@ add_executable(drift-engine
 )
 target_link_libraries(drift-engine PRIVATE torrent-rasterbar Boost::json OpenSSL::SSL OpenSSL::Crypto)
 target_compile_definitions(drift-engine PRIVATE
-  DRIFT_ENGINE_VERSION="0.1.0"
+  DRIFT_ENGINE_VERSION="0.2.0"
   LIBTORRENT_VERSION_STRING="${LIBTORRENT_VERSION}"
 )
 

@@ -209,7 +209,7 @@ struct SidebarView: View {
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("sidebar.search")
-        .help("Search Jackett or Prowlarr")
+        .help("Search torrents")
     }
 
     private func paneRow(

@@ -22,7 +22,15 @@ struct StatusbarView: View {
                 if tunnel.enabled || tunnel.phase != .disabled {
                     shieldDockButton
                 }
-                contextSection
+                if hoveringTurtle {
+                    let settings = SpeedSettings.shared
+                    let limits = settings.alternativeEnabled ? "On" : "Off"
+                    Text("Alternative speed · \(limits)   ↓ \(alternativeRate(settings.alternativeDownloadLimit))   ↑ \(alternativeRate(settings.alternativeUploadLimit))")
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                } else {
+                    contextSection
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -61,7 +69,7 @@ struct StatusbarView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
         }
-        .font(.system(size: 12))
+        .font(.body)
         .lineLimit(1)
         .padding(.horizontal, DesignSystem.Spacing.lg)
         .frame(maxWidth: .infinity, minHeight: DesignSystem.Metrics.statusBarHeight)
@@ -148,7 +156,7 @@ struct StatusbarView: View {
 
     private func activeDownloadRow(_ torrent: TorrentSummary, index: Int, total: Int) -> some View {
         let shortName = Self.truncatedName(torrent.name, maxChars: 28)
-        let downloaded = DesignSystem.Format.size(max(0, torrent.downloaded))
+        let downloaded = DesignSystem.Format.size(max(0, torrent.completedBytes))
         let progressText = torrent.size > 0
             ? "\(downloaded) / \(DesignSystem.Format.size(torrent.size))"
             : downloaded
@@ -167,7 +175,7 @@ struct StatusbarView: View {
                     .monospacedDigit()
             }
         }
-        .help("\(torrent.name) — \(progressText) downloaded")
+        .help("\(torrent.name) — \(progressText) complete")
         .accessibilityIdentifier("dock.active-download")
     }
 
@@ -183,7 +191,7 @@ struct StatusbarView: View {
             )
             .progressViewStyle(.linear)
             .tint(DesignSystem.Palette.accent)
-            .frame(width: 140)
+            .frame(maxWidth: 140)
             Text("\(general.piecesHave) / \(general.piecesTotal)")
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -275,10 +283,14 @@ struct StatusbarView: View {
         .accessibilityIdentifier("dock.tunnel-shield")
     }
 
+    private func alternativeRate(_ limit: Int64) -> String {
+        limit == 0 ? "Unlimited" : DesignSystem.Format.speed(limit * 1024)
+    }
+
     private var alternativeSpeedButton: some View {
         let speed = SpeedSettings.shared
-        let altDL = DesignSystem.Format.speed(speed.alternativeDownloadLimit * 1024)
-        let altUL = DesignSystem.Format.speed(speed.alternativeUploadLimit * 1024)
+        let altDL = alternativeRate(speed.alternativeDownloadLimit)
+        let altUL = alternativeRate(speed.alternativeUploadLimit)
         let stateLabel = speed.alternativeEnabled
             ? "Alternative speed limits ON (↓ \(altDL) · ↑ \(altUL)) — Click for standard limits"
             : "Alternative speed limits OFF (Alt: ↓ \(altDL) · ↑ \(altUL)) — Click to limit speeds"

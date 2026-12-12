@@ -1,0 +1,297 @@
+"""Local engine regression tests. Run with python3 engine/tests/reliability.py.
+Use --benchmark to measure idle CPU and full list requests on macOS.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import resource
+import signal
+import socket
+import statistics
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+from contextlib import contextmanager
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--binary', type=Path, default=Path(__file__).resolve().parents[1] / 'build/drift-engine')
+parser.add_argument('--benchmark', action='store_true')
+parser.add_argument('--seconds', type=int, default=60)
+parser.add_argument('--samples', type=int, default=100)
+parser.add_argument('--runs', type=int, default=3)
+args = parser.parse_args()
+
+
+@contextmanager
+def readonly(directory):
+    mode = directory.stat().st_mode
+    directory.chmod(0o500)
+    try:
+        yield
+    finally:
+        directory.chmod(mode)
+
+
+def magnet(i):
+    return 'magnet:?xt=urn:btih:' + hashlib.sha1(str(i).encode()).hexdigest()
+
+
+class Engine:
+    def __init__(self, root):
+        self.root = root
+        self.resume = root / 'resume'
+        self.path = str(root / 'engine.sock')
+        self.process = None
+
+    def start(self, limit_writes=False):
+        # Keep all peer traffic local, including default DHT bootstrap.
+        profile = '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(allow network-outbound (remote ip "localhost:*"))'
+        def restrict_file_size():
+            # Cause short writes on the child only, without filling the disk.
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
+
+        self.process = subprocess.Popen([
+            'sandbox-exec', '-p', profile, args.binary.resolve(), '--state-dir', self.root,
+            '--save-path', self.root / 'downloads', '--watchdog-seconds', '180'
+        ], env=dict(os.environ, HOME=str(self.root)), stdout=subprocess.DEVNULL,
+           preexec_fn=restrict_file_size if limit_writes else None)
+        deadline = time.monotonic() + 15
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(15)
+        while True:
+            try:
+                self.sock.connect(self.path)
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if self.process.poll() is not None or time.monotonic() > deadline:
+                    raise
+                time.sleep(.02)
+        self.reader = self.sock.makefile('rb')
+
+    def stop(self, crash=False, expected=0):
+        self.reader.close()
+        self.sock.close()
+        if crash:
+            self.process.kill()
+        else:
+            self.process.terminate()
+        try:
+            code = self.process.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise
+        if not crash and code != expected:
+            raise RuntimeError(f'Unexpected exit {code}')
+
+    def restart(self, crash=False):
+        self.stop(crash)
+        self.start()
+
+    def call(self, op, **fields):
+        body = json.dumps(dict(fields, op=op, requestId=1)).encode()
+        self.sock.sendall(struct.pack('<I', len(body)) + body)
+        while True:
+            length, = struct.unpack('<I', self.reader.read(4))
+            reply = json.loads(self.reader.read(length))
+            if reply.get('requestId') == 1:
+                return reply
+
+    def add(self, i):
+        return self.call('add', magnet=magnet(i), options={'stopped': True})
+
+    def ids(self):
+        return set(self.call('list')['torrents'])
+
+
+class Persistence(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(tmp.cleanup)
+        self.e = Engine(Path(tmp.name))
+        self.e.start()
+        self.addCleanup(self.e.stop)
+
+    def test_add_retry_and_crash(self):
+        with readonly(self.e.resume):
+            self.assertFalse(self.e.add(1)['ok'])
+            self.assertEqual(self.e.ids(), set())
+        key = self.e.add(1)['id']
+        self.e.restart(crash=True)
+        self.assertEqual(self.e.ids(), {key})
+
+    def test_remove_retry_and_crash(self):
+        keys = [self.e.add(i)['id'] for i in range(100)]
+        self.assertTrue(self.e.call('remove', ids=keys[:50])['ok'])
+        with readonly(self.e.resume):
+            self.assertFalse(self.e.call('remove', ids=keys[50:])['ok'])
+            self.assertEqual(self.e.ids(), set(keys[50:]))
+        self.e.restart()
+        self.assertEqual(self.e.ids(), set(keys[50:]))
+        self.assertTrue(self.e.call('remove', ids=keys[50:])['ok'])
+        self.e.restart(crash=True)
+        self.assertFalse(self.e.ids())
+
+    def test_partial_writes_preserve_previous_files(self):
+        key = self.e.add(1)['id']
+        self.assertTrue(self.e.call('set_limits', download=1234)['ok'])
+        self.e.stop()
+        config = self.e.root / 'session.conf'
+        checkpoint = self.e.resume / (key + '.fastresume')
+        original = config.read_bytes(), checkpoint.read_bytes()
+        self.e.start(limit_writes=True)
+        try:
+            self.assertFalse(self.e.call('set_limits', download=5678)['ok'])
+            self.assertFalse(self.e.call('checkpoint')['ok'])
+            self.assertEqual((config.read_bytes(), checkpoint.read_bytes()), original)
+        finally:
+            self.e.stop(expected=74)
+            self.e.start()
+        self.assertEqual(self.e.ids(), {key})
+        self.assertEqual(self.e.call('limits')['download'], 1234)
+
+    def test_failed_shutdown_reports_error(self):
+        key = self.e.add(8)['id']
+        with readonly(self.e.resume):
+            self.assertFalse(self.e.call('checkpoint')['ok'])
+            self.e.stop(expected=74)
+        self.e.start()
+        self.assertEqual(self.e.ids(), {key})
+
+    def test_delete_payload_only_after_persistent_removal(self):
+        root = self.e.root / 'downloads'
+        payload = root / 'test.bin'
+        payload.write_bytes(b'fixture')
+        other = root / 'unrelated.bin'
+        other.write_bytes(b'keep')
+        info = (b'd4:infod6:lengthi7e4:name8:test.bin12:piece lengthi16384e6:pieces20:'
+                + hashlib.sha1(payload.read_bytes()).digest() + b'ee')
+        key = self.e.call('add', torrent=base64.b64encode(info).decode(),
+                          options={'stopped': True, 'savePath': str(root)})['id']
+        with readonly(self.e.resume):
+            self.assertFalse(self.e.call('remove', ids=[key], deleteFiles=True)['ok'])
+            self.assertEqual(payload.read_bytes(), b'fixture')
+        self.e.restart()
+        self.assertEqual(self.e.ids(), {key})
+        self.assertEqual(payload.read_bytes(), b'fixture')
+        self.assertTrue(self.e.call('remove', ids=[key], deleteFiles=True)['ok'])
+        deadline = time.monotonic() + 5
+        while payload.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(payload.exists())
+        self.assertEqual(other.read_bytes(), b'keep')
+
+    def test_failed_checkpoint_rename_and_retry(self):
+        key = magnet(19).split(':')[-1]
+        target = self.e.resume / (key + '.fastresume')
+        target.mkdir()
+        self.assertFalse(self.e.add(19)['ok'])
+        self.assertFalse(self.e.ids())
+        target.rmdir()
+        self.assertTrue(self.e.add(19)['ok'])
+        self.assertTrue(self.e.call('checkpoint')['ok'])
+        self.e.restart()
+        self.assertEqual(self.e.ids(), {key})
+
+    def test_mixed_batch_removal(self):
+        keys = [self.e.add(i)['id'] for i in range(3)]
+        protected = self.e.resume / (keys[1] + '.fastresume')
+        os.chflags(protected, stat.UF_IMMUTABLE)
+        try:
+            result = self.e.call('remove', ids=keys)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['failed'], [keys[1]])
+            self.assertEqual(result['removed'], [keys[0], keys[2]])
+        finally:
+            os.chflags(protected, 0)
+        self.e.restart()
+        self.assertEqual(self.e.ids(), {keys[1]})
+
+    def test_stalled_reader_does_not_block_other_clients(self):
+        keys = {self.e.add(i)['id'] for i in range(1000)}
+        with socket.socket(socket.AF_UNIX) as slow:
+            slow.settimeout(5)
+            slow.connect(self.e.path)
+            request = b'{"op":"list","requestId":2}'
+            slow.sendall((struct.pack('<I', len(request)) + request) * 80)
+            # A healthy client continues to receive complete snapshots.
+            self.assertEqual(self.e.ids(), keys)
+            time.sleep(.5)
+            received = 0
+            try:
+                while True:
+                    chunk = slow.recv(65536)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+            except ConnectionResetError:
+                pass
+            self.assertLess(received, 32 * 1024 * 1024)
+        self.assertEqual(self.e.ids(), keys)
+
+    def test_limits_rollback_and_retry(self):
+        self.assertTrue(self.e.call('set_limits', download=12345, upload=6789)['ok'])
+        with readonly(self.e.root):
+            self.assertFalse(self.e.call('set_limits', download=56789)['ok'])
+            self.assertEqual(self.e.call('limits')['download'], 12345)
+        self.e.restart(crash=True)
+        self.assertEqual(self.e.call('limits')['download'], 12345)
+        self.assertTrue(self.e.call('set_limits', download=56789)['ok'])
+        self.e.restart()
+        self.assertEqual(self.e.call('limits')['download'], 56789)
+        self.assertEqual(self.e.call('limits')['upload'], 6789)
+
+
+def process_stat(e, field):
+    return subprocess.check_output(['ps', '-p', str(e.process.pid), '-o', field + '='], text=True).strip()
+
+
+def cpu(e):
+    minutes, seconds = process_stat(e, 'time').split(':')
+    return 60 * int(minutes) + float(seconds)
+
+
+def benchmark(e, sizes):
+    e.start()
+    try:
+        keys = set()
+        for count in sizes:
+            start = time.monotonic()
+            for i in range(len(keys), count):
+                keys.add(e.add(i)['id'])
+            elapsed = time.monotonic() - start
+            assert len(keys) == count and e.ids() == keys
+            time.sleep(2)
+            start = time.monotonic()
+            before = cpu(e)
+            time.sleep(args.seconds if count == 1000 else min(args.seconds, 4))
+            idle = (cpu(e) - before) * 100 / (time.monotonic() - start)
+            times = []
+            for _ in range(args.samples):
+                start = time.monotonic()
+                assert e.ids() == keys
+                times.append(1000 * (time.monotonic() - start))
+            print(f'{count=} add_s={elapsed:.2f} cpu={idle:.2f}% rss_kib={process_stat(e,"rss")} '
+                  f'median_ms={statistics.median(times):.2f} p95_ms={sorted(times)[math.ceil(.95 * len(times)) - 1]:.2f} max_ms={max(times):.2f}', flush=True)
+        e.restart()
+        assert e.ids() == keys
+        print('Restart verified', len(keys), flush=True)
+    finally:
+        e.stop()
+
+
+if __name__ == '__main__':
+    if args.benchmark:
+        for run in range(args.runs):
+            with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+                benchmark(Engine(Path(tmp)), [0, 100, 500, 1000] if not run else [1000])
+    else:
+        unittest.main(argv=['reliability'], verbosity=2)

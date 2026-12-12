@@ -14,6 +14,43 @@ final class EmbeddedEngineTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testCheckpointFailurePreservesConnectionAndAllowsRetry() async throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let binary = root.appendingPathComponent("engine/build/drift-engine")
+        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
+            throw XCTSkip("Build drift-engine before running integration tests")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        stateDir = dir
+        let embedded = EmbeddedEngine(
+            stateDir: dir,
+            socketPath: "/tmp/drift-embedded-\(UUID().uuidString.prefix(8)).sock",
+            binaryURL: binary
+        )
+        engine = embedded
+        _ = try await embedded.start()
+        let connection = try XCTUnwrap(embedded.currentConnection())
+        let hash = String(repeating: "b", count: 40)
+        _ = try await connection.request(EngineMessage(raw: [
+            "op": "add", "magnet": "magnet:?xt=urn:btih:\(hash)", "options": ["stopped": true],
+        ]))
+        let resume = dir.appendingPathComponent("resume").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: resume)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: resume) }
+        do {
+            try await embedded.checkpointBeforeQuit()
+            XCTFail("Checkpoint must reject an unwritable resume directory")
+        } catch EmbeddedEngineError.commandRejected {
+            // An unsolicited diagnostic can arrive before the command reply.
+            let reply = try await connection.request(EngineMessage(raw: ["op": "list"]))
+            XCTAssertNotNil((reply.raw["torrents"] as? [String: Any])?[hash])
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: resume)
+        try await embedded.checkpointBeforeQuit()
+        let saved = await embedded.stop()
+        XCTAssertTrue(saved)
+    }
+
     func testStartsListsAndRemovesTorrent() async throws {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let binary = root.appendingPathComponent("engine/build/drift-engine")

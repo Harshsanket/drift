@@ -68,8 +68,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Drift</string>
     <key>CFBundleExecutable</key>
     <string>Drift</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.harshsanket.drift</string>
     <key>CFBundleInfoDictionaryVersion</key>

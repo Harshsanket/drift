@@ -130,6 +130,7 @@ bool runSelfTest(std::string const& root, std::string& error) {
   seedSettings.set_bool(lt::settings_pack::enable_lsd, false);
   seedSettings.set_bool(lt::settings_pack::enable_upnp, false);
   seedSettings.set_bool(lt::settings_pack::enable_natpmp, false);
+  seedSettings.set_int(lt::settings_pack::upload_rate_limit, 128 * 1024);
   lt::session seeder{lt::session_params(seedSettings)};
 
   lt::add_torrent_params seedParams;
@@ -179,6 +180,37 @@ bool runSelfTest(std::string const& root, std::string& error) {
     return false;
   }
 
+  auto const currentRow = [&] {
+    return engine.handle({{"op", "list"}}).at("torrents").as_object().at(hash).as_object();
+  };
+  if (!waitFor(20s, [&] {
+        engine.tick();
+        drain(seeder);
+        auto const row = currentRow();
+        return row.at("downloadSpeed").as_int64() > 0 && !row.at("eta").is_null();
+      })) {
+    error = "selftest: active download did not report a speed and ETA";
+    return false;
+  }
+  auto const general = engine.handle({{"op", "details"}, {"id", hash}})
+                           .at("torrent").as_object().at("general").as_object();
+  if (general.at("pieceAvailability").as_array().empty()
+      || general.at("isPrivate") != false || currentRow().at("availability").as_double() < 1) {
+    error = "selftest: missing availability or incorrect privacy";
+    return false;
+  }
+  engine.handle({{"op", "set_flags"}, {"ids", boost::json::array{hash}}, {"autoManaged", true}});
+  engine.handle({{"op", "stop"}, {"id", hash}});
+  auto const stopped = currentRow();
+  if (stopped.at("status") != "stopped" || stopped.at("autoManaged") != false
+      || stopped.at("downloadSpeed") != 0 || stopped.at("uploadSpeed") != 0
+      || !stopped.at("eta").is_null()) {
+    error = "selftest: stopped torrent still active";
+    return false;
+  }
+  std::cout << "selftest: rates, availability and manual stop verified" << std::endl;
+  engine.handle({{"op", "start"}, {"id", hash}});
+  engine.connectPeer(hash, "127.0.0.1", static_cast<int>(seedPort));
   bool sawBoundPeer = false;
   bool completed = waitFor(120s, [&] {
     engine.tick();
@@ -225,6 +257,7 @@ bool runSelfTest(std::string const& root, std::string& error) {
   }
   std::cout << "selftest: payload verified (" << actual.size() << " bytes)" << std::endl;
 
+  engine.handle({{"op", "stop"}, {"id", hash}});
   if (!engine.saveAllResume()) {
     error = "selftest: resume save timed out";
     return false;
@@ -253,6 +286,10 @@ bool runSelfTest(std::string const& root, std::string& error) {
   auto const state = restored.handle({{"op", "list"}}).at("torrents").as_object();
   if (state.size() != 1 || state.at(hash).as_object().at("category").as_string() != options.category) {
     error = "selftest: torrent identity or category changed on restart";
+    return false;
+  }
+  if (state.at(hash).as_object().at("status") != "stopped") {
+    error = "selftest: manual stop lost after restart";
     return false;
   }
   std::cout << "selftest: resume restored progress " << restoredProgress << std::endl;

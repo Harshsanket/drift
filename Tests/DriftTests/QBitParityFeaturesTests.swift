@@ -238,7 +238,7 @@ final class QBitParityFeaturesTests: XCTestCase {
         _ = try await embedded.start()
         let info = embedded.engineVersionInfo()
         XCTAssertEqual(info.engine, "drift-engine")
-        XCTAssertEqual(info.version, "0.1.0")
+        XCTAssertEqual(info.version, "0.2.0")
         XCTAssertTrue(info.libtorrent.hasPrefix("2.1.3"), "Expected libtorrent 2.1.3+, got \(info.libtorrent)")
 
         var settings = try await embedded.sessionSettings()
@@ -278,10 +278,13 @@ final class QBitParityFeaturesTests: XCTestCase {
             isPrivate: true,
             startSeeding: true,
             comment: "Drift test",
-            trackers: ["udp://tracker.example.org:6969/announce"]
+            trackers: ["udp://private.example.org:6969/announce"]
         ))
         XCTAssertTrue(FileManager.default.fileExists(atPath: created.outputPath))
-        XCTAssertNotNil(created.torrentID)
+        let privateID = try XCTUnwrap(created.torrentID)
+        let details = await embedded.fetchDetails(for: privateID)
+        XCTAssertEqual(details.general.isPrivate, true)
+        XCTAssertEqual(details.trackers.map(\.url), ["udp://private.example.org:6969/announce"])
     }
 
     func testTorrentMirrorDiscoveryAndNetworkInterfaces() async {

@@ -26,6 +26,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -183,7 +184,7 @@ bool Engine::init(std::string& error) {
   session_->post_session_stats();
   lastStatsPostedAt_ = unixNow();
   initialized_ = true;
-  saveConfig();
+  configDirty_ = !saveConfig();
   emitLog("engine started libtorrent=" LIBTORRENT_VERSION
           " listen=" + std::to_string(config_.listenPort)
           + " state=" + stateDir_);
@@ -275,7 +276,7 @@ void Engine::loadConfig() {
   }
 }
 
-void Engine::saveConfig() const {
+bool Engine::saveConfig() const {
   boost::json::object obj;
   obj["savePath"] = config_.savePath;
   obj["listenPort"] = config_.listenPort;
@@ -315,11 +316,13 @@ void Engine::saveConfig() const {
   auto path = fs::path(stateDir_) / "session.conf";
   auto tmp = fs::path(stateDir_) / "session.conf.tmp";
   std::ofstream out(tmp, std::ios::trunc);
-  if (!out) return;
+  if (!out) return false;
   out << boost::json::serialize(obj) << "\n";
   out.close();
+  if (!out) return false;
   std::error_code ec;
   fs::rename(tmp, path, ec);
+  return !ec;
 }
 
 void Engine::emitLog(std::string const& message) {
@@ -346,14 +349,16 @@ std::string Engine::resumePath(std::string const& hash) const {
   return (fs::path(stateDir_) / "resume" / (hash + ".fastresume")).string();
 }
 
-void Engine::removeResumeAliases(std::string const& id, lt::info_hash_t const& hashes) const {
+bool Engine::removeResumeAliases(std::string const& id, lt::info_hash_t const& hashes) const {
   for (auto version : {lt::protocol_version::V1, lt::protocol_version::V2}) {
     if (!hashes.has(version)) continue;
     auto const alias = hashHex(hashes.get(version));
     if (alias == id || torrents_.count(alias) > 0) continue;
     std::error_code ec;
     fs::remove(resumePath(alias), ec);
+    if (ec) return false;
   }
+  return true;
 }
 
 std::string Engine::torrentHash(lt::torrent_handle const& handle) const {
@@ -440,10 +445,14 @@ void Engine::applyAddOptions(lt::add_torrent_params& atp, AddOptions const& opti
   if (!config_.session.enablePeX) {
     atp.flags |= lt::torrent_flags::disable_pex;
   }
-  for (auto const& tracker : config_.session.defaultTrackers) {
-    if (!tracker.empty()
-        && std::find(atp.trackers.begin(), atp.trackers.end(), tracker) == atp.trackers.end()) {
-      atp.trackers.push_back(tracker);
+  // Keep private torrents on their own trackers. A magnet's privacy flag
+  // isn't known until its metadata arrives.
+  if (atp.ti && !atp.ti->priv()) {
+    for (auto const& tracker : config_.session.defaultTrackers) {
+      if (!tracker.empty()
+          && std::find(atp.trackers.begin(), atp.trackers.end(), tracker) == atp.trackers.end()) {
+        atp.trackers.push_back(tracker);
+      }
     }
   }
   if (options.stopped) {
@@ -499,6 +508,7 @@ bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
     error = "add failed: " + ec.message();
     return false;
   }
+  bool const isNew = !torrentIDs_.count(handle);
   hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
   auto& meta = meta_[hash];
   if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
@@ -518,7 +528,11 @@ bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
   if (!options.category.empty() || !options.tags.empty() || options.firstLastPiecePriority) {
     configDirty_ = true;
   }
-  saveResume(handle);
+  if (isNew) {
+    if (!checkpointNew(handle, error)) return false;
+  } else {
+    saveResume(handle);
+  }
   emitLog("add " + hash + " " + (options.stopped ? "paused" : "started"));
   return true;
 }
@@ -546,6 +560,7 @@ bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
     error = "add failed: " + ec.message();
     return false;
   }
+  bool const isNew = !torrentIDs_.count(handle);
   hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
   auto& meta = meta_[hash];
   if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
@@ -568,7 +583,11 @@ bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
   if (!options.category.empty() || !options.tags.empty() || options.firstLastPiecePriority) {
     configDirty_ = true;
   }
-  saveResume(handle);
+  if (isNew) {
+    if (!checkpointNew(handle, error)) return false;
+  } else {
+    saveResume(handle);
+  }
   emitLog("add " + hash + " file");
   return true;
 }
@@ -583,66 +602,86 @@ bool Engine::connectPeer(std::string const& hash, std::string const& address, in
   return true;
 }
 
+// New handles have no earlier save requests. Wait for libtorrent's actual
+// checkpoint before acknowledging an add. Never delete payload on rollback.
+bool Engine::checkpointNew(lt::torrent_handle const& handle, std::string& error) {
+  saveResume(handle);
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  while (pendingSaves_.count(handle) && std::chrono::steady_clock::now() < deadline) {
+    session_->wait_for_alert(50ms);
+    popAlerts();
+  }
+  if (!pendingSaves_.count(handle) && !failedSaves_.count(handle)) {
+    resumeRequestedAt_[torrentHash(handle)] = unixNow();
+    return true;
+  }
+  auto const hash = torrentHash(handle);
+  meta_.erase(hash);
+  pendingSaves_.erase(handle);
+  failedSaves_.erase(handle);
+  torrentIDs_.erase(handle);
+  torrents_.erase(hash);
+  session_->remove_torrent(handle);
+  error = "Could not save this torrent. Check available space and permissions, then add it again.";
+  return false;
+}
+
 bool Engine::saveAllResume() {
   if (!session_) return false;
-  std::size_t pending = 0;
-  for (auto const& [hash, handle] : torrents_) {
-    (void)hash;
-    if (!handle.is_valid()) continue;
-    handle.save_resume_data(lt::torrent_handle::save_info_dict);
-    ++pending;
+  for (auto const& [hash, handle] : torrents_) saveResume(handle);
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  while (!pendingSaves_.empty() && std::chrono::steady_clock::now() < deadline) {
+    session_->wait_for_alert(50ms);
+    popAlerts();
   }
-  auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (pending > 0 && std::chrono::steady_clock::now() < deadline) {
-    std::vector<lt::alert*> alerts;
-    session_->pop_alerts(&alerts);
-    for (auto* alert : alerts) {
-      if (auto* saved = lt::alert_cast<lt::save_resume_data_alert>(alert)) {
-        writeResume(saved->handle, saved->params);
-        if (pending > 0) --pending;
-      } else if (auto* failed = lt::alert_cast<lt::save_resume_data_failed_alert>(alert)) {
-        emitLog("resume save failed " + torrentHash(failed->handle) + ": " + failed->message());
-        if (pending > 0) --pending;
-      }
-    }
-    if (pending > 0) std::this_thread::sleep_for(50ms);
-  }
-  saveConfig();
-  return pending == 0;
+  return saveConfig() && pendingSaves_.empty() && failedSaves_.empty();
 }
 
 void Engine::saveResume(lt::torrent_handle const& handle) {
-  if (!handle.is_valid()) return;
+  if (!handle.is_valid() || !torrentIDs_.count(handle)) return;
   handle.save_resume_data(lt::torrent_handle::save_info_dict);
+  ++pendingSaves_[handle];
 }
 
-void Engine::writeResume(lt::torrent_handle const& handle, lt::add_torrent_params const& atp) {
+void Engine::completeResume(lt::torrent_handle const& handle, bool success) {
+  auto it = pendingSaves_.find(handle);
+  if (it == pendingSaves_.end()) return;
+  if (!--it->second) pendingSaves_.erase(it);
+  if (success) failedSaves_.erase(handle);
+  else {
+    bool const firstFailure = failedSaves_.empty();
+    failedSaves_.insert(handle);
+    if (firstFailure) emitDiagnostic("resume_write_failed");
+  }
+}
+
+bool Engine::writeResume(lt::torrent_handle const& handle, lt::add_torrent_params const& atp) {
   auto hash = torrentHash(handle);
-  if (hash.empty()) return;
+  if (hash.empty()) return false;  // Late completion after removal.
   auto bytes = lt::write_resume_data_buf(atp);
   auto path = resumePath(hash);
   auto tmp = path + ".tmp";
   std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
   if (!out) {
     emitLog("cannot write resume " + hash);
-    emitDiagnostic("resume_write_failed");
-    return;
+    return false;
   }
   out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   out.close();
   if (!out) {
     emitLog("cannot finish writing resume " + hash);
-    emitDiagnostic("resume_write_failed");
-    return;
+    return false;
   }
   std::error_code ec;
   fs::rename(tmp, path, ec);
   if (ec) {
     emitLog("resume rename failed " + hash + ": " + ec.message());
-    emitDiagnostic("resume_write_failed");
-    return;
+    return false;
   }
-  removeResumeAliases(hash, atp.info_hashes);
+  // The canonical checkpoint is already committed. Alias cleanup is
+  // retried on subsequent saves and required before removal.
+  if (!removeResumeAliases(hash, atp.info_hashes)) emitLog("resume alias cleanup failed " + hash);
+  return true;
 }
 
 void Engine::popAlerts() {
@@ -654,14 +693,12 @@ void Engine::popAlerts() {
       continue;
     }
     if (auto* saved = lt::alert_cast<lt::save_resume_data_alert>(alert)) {
-      writeResume(saved->handle, saved->params);
+      completeResume(saved->handle, writeResume(saved->handle, saved->params));
       continue;
     }
     if (auto* failed = lt::alert_cast<lt::save_resume_data_failed_alert>(alert)) {
       emitLog("resume save failed " + torrentHash(failed->handle) + ": " + failed->message());
-      if (failed->error != lt::errors::resume_data_not_modified) {
-        emitDiagnostic("resume_save_failed");
-      }
+      completeResume(failed->handle, failed->error == lt::errors::resume_data_not_modified);
       continue;
     }
     if (auto* error = lt::alert_cast<lt::torrent_error_alert>(alert)) {
@@ -699,7 +736,14 @@ void Engine::popAlerts() {
     }
     if (auto* metadata = lt::alert_cast<lt::metadata_received_alert>(alert)) {
       auto hash = torrentHash(metadata->handle);
+      if (hash.empty()) continue;
       emitLog("metadata received " + hash);
+      auto const info = metadata->handle.torrent_file();
+      if (info && !info->priv()) {
+        for (auto const& tracker : config_.session.defaultTrackers) {
+          if (!tracker.empty()) metadata->handle.add_tracker(lt::announce_entry(tracker));
+        }
+      }
       auto metaIt = meta_.find(hash);
       if (metaIt != meta_.end() && metaIt->second.firstLastPiecePriority) {
         applyFirstLastPiecePriority(metadata->handle, true);
@@ -712,6 +756,7 @@ void Engine::popAlerts() {
     }
     if (auto* finished = lt::alert_cast<lt::torrent_finished_alert>(alert)) {
       auto hash = torrentHash(finished->handle);
+      if (hash.empty()) continue;
       emitLog("torrent finished " + hash);
       applyIncompleteExtension(finished->handle, false);
       auto metaIt = meta_.find(hash);
@@ -754,63 +799,84 @@ void Engine::tick() {
   if (!session_) return;
   popAlerts();
   auto const now = unixNow();
-  if (now - lastStatsPostedAt_ >= 1) {
-    session_->post_session_stats();
-    lastStatsPostedAt_ = now;
+  if (configDirty_ && now != lastConfigAttempt_) {
+    bool const retry = lastConfigAttempt_ != 0;
+    configDirty_ = !saveConfig();
+    lastConfigAttempt_ = configDirty_ ? now : 0;
+    if (configDirty_ && !retry) emitDiagnostic("config_write_failed");
   }
 
+  // Socket traffic (including partial writes) must not drive library scans.
+  auto const clock = std::chrono::steady_clock::now();
+  if (clock < nextSnapshot_) return;
+  auto const statuses = snapshot();
+  bool const active = std::any_of(statuses.begin(), statuses.end(), [](auto const& status) {
+    return !(status.flags & lt::torrent_flags::paused);
+  });
+  nextSnapshot_ = clock + (active ? 250ms : 1s);
+  broadcastState(false, statuses);
+
+  if (now == lastStatsPostedAt_) return;
+  session_->post_session_stats();
+  lastStatsPostedAt_ = now;
   int const resumeInterval = std::max(5, config_.session.resumeSaveInterval);
-  for (auto& [hash, handle] : torrents_) {
-    if (!handle.is_valid()) continue;
+  for (auto const& status : statuses) {
+    auto const& handle = status.handle;
+    auto const hash = torrentHash(handle);
+    if (hash.empty() || pendingSaves_.count(handle)) continue;
     auto& requested = resumeRequestedAt_[hash];
-    auto const status = handle.status(lt::torrent_handle::query_name
-                                      | lt::torrent_handle::query_save_path);
-    if (now - requested >= resumeInterval && status.need_save_resume_data) {
+    if (now - requested >= resumeInterval &&
+        (status.need_save_resume_data || failedSaves_.count(handle))) {
       saveResume(handle);
       requested = now;
     }
   }
-  enforceSeedingLimits(now);
+  enforceSeedingLimits(statuses);
   for (auto it = torrents_.begin(); it != torrents_.end();) {
     if (!it->second.is_valid()) {
+      pendingSaves_.erase(it->second);
+      failedSaves_.erase(it->second);
       torrentIDs_.erase(it->second);
       it = torrents_.erase(it);
     } else {
       ++it;
     }
   }
-  if (configDirty_) {
-    saveConfig();
-    configDirty_ = false;
-  }
-  broadcastState(false);
+}
+
+Engine::Snapshot Engine::snapshot() const {
+  // One call across the libtorrent thread boundary, including rate limits.
+  return session_->get_torrent_status([](auto const&) { return true; },
+      lt::torrent_handle::query_name | lt::torrent_handle::query_save_path
+      | lt::torrent_handle::query_distributed_copies
+      | lt::torrent_handle::query_accurate_download_counters);
 }
 
 void Engine::broadcastState(bool force) {
-  boost::json::object current;
-  std::map<std::string, std::string> currentText;
-  for (auto const& [hash, handle] : torrents_) {
-    if (!handle.is_valid()) continue;
-    auto object = summary(handle);
-    currentText[hash] = boost::json::serialize(object);
-    current[hash] = std::move(object);
-  }
+  broadcastState(force, snapshot());
+}
 
+void Engine::broadcastState(bool force, Snapshot const& statuses) {
   boost::json::object changed;
   boost::json::array removed;
-  for (auto const& [hash, text] : currentText) {
+  for (auto const& status : statuses) {
+    auto const hash = torrentHash(status.handle);
+    if (hash.empty()) continue;
+    auto object = summary(status);
     auto it = lastSummary_.find(hash);
-    if (force || it == lastSummary_.end() || it->second != text) {
-      changed[hash] = current[hash];
+    if (force || it == lastSummary_.end() || it->second != object) {
+      lastSummary_[hash] = object;
+      changed[hash] = std::move(object);
     }
   }
-  for (auto const& [hash, text] : lastSummary_) {
-    (void)text;
-    if (currentText.find(hash) == currentText.end()) removed.push_back(boost::json::value(hash));
-  }
-  lastSummary_ = std::move(currentText);
-  for (auto const& hash : removed) {
-    resumeRequestedAt_.erase(hash.as_string().c_str());
+  for (auto it = lastSummary_.begin(); it != lastSummary_.end();) {
+    if (torrents_.count(it->first)) {
+      ++it;
+    } else {
+      removed.push_back(boost::json::value(it->first));
+      resumeRequestedAt_.erase(it->first);
+      it = lastSummary_.erase(it);
+    }
   }
   if (!force && changed.empty() && removed.empty()) return;
   if (!emit_) return;
@@ -819,16 +885,13 @@ void Engine::broadcastState(bool force) {
   event["rid"] = static_cast<std::int64_t>(++rid_);
   event["torrents"] = std::move(changed);
   if (!removed.empty()) event["torrents_removed"] = std::move(removed);
-  event["stats"] = stats();
+  event["stats"] = stats(statuses);
   emit_(std::move(event));
 }
 
-boost::json::object Engine::summary(lt::torrent_handle const& handle) const {
-  auto const status = handle.status(lt::torrent_handle::query_name
-                                    | lt::torrent_handle::query_save_path
-                                    | lt::torrent_handle::query_accurate_download_counters);
+boost::json::object Engine::summary(lt::torrent_status const& status) const {
   boost::json::object out;
-  auto const hash = torrentHash(handle);
+  auto const hash = torrentHash(status.handle);
   out["id"] = hash;
   auto metaIt = meta_.find(hash);
   out["name"] = (metaIt != meta_.end() && !metaIt->second.displayName.empty())
@@ -836,12 +899,15 @@ boost::json::object Engine::summary(lt::torrent_handle const& handle) const {
                     : status.name;
   out["progress"] = static_cast<double>(status.progress);
   out["size"] = status.total;
-  out["downloadSpeed"] = status.download_payload_rate;
-  out["uploadSpeed"] = status.upload_payload_rate;
+  // Libtorrent's rolling rates can stay positive well after a pause.
+  bool const paused = bool(status.flags & lt::torrent_flags::paused);
+  out["downloadSpeed"] = paused ? 0 : status.download_payload_rate;
+  out["uploadSpeed"] = paused ? 0 : status.upload_payload_rate;
   auto const remaining = status.total_wanted > status.total_wanted_done
                              ? status.total_wanted - status.total_wanted_done
                              : 0;
-  if (status.download_payload_rate > 0 && remaining > 0) {
+  if (!paused && status.state == lt::torrent_status::downloading
+      && status.download_payload_rate > 0 && remaining > 0) {
     out["eta"] = static_cast<double>(remaining) / status.download_payload_rate;
   } else {
     out["eta"] = nullptr;
@@ -855,6 +921,8 @@ boost::json::object Engine::summary(lt::torrent_handle const& handle) const {
   out["peers"] = status.num_peers;
   out["availability"] = static_cast<double>(status.distributed_copies);
   out["downloaded"] = status.all_time_download;
+  out["completedBytes"] = status.total_done;
+  out["remainingBytes"] = remaining;
   out["uploaded"] = status.all_time_upload;
   out["savePath"] = status.save_path;
   out["addedOn"] = static_cast<std::int64_t>(status.added_time);
@@ -863,15 +931,15 @@ boost::json::object Engine::summary(lt::torrent_handle const& handle) const {
       metaIt != meta_.end() && metaIt->second.firstLastPiecePriority;
   out["superSeeding"] = bool(status.flags & lt::torrent_flags::super_seeding);
   out["autoManaged"] = bool(status.flags & lt::torrent_flags::auto_managed);
-  int const dlLimit = handle.download_limit();
-  int const ulLimit = handle.upload_limit();
+  int const dlLimit = status.download_limit;
+  int const ulLimit = status.upload_limit;
   out["downloadLimit"] = dlLimit > 0 ? dlLimit : 0;
   out["uploadLimit"] = ulLimit > 0 ? ulLimit : 0;
 
   std::string state;
   if (status.errc) {
     state = "error";
-  } else if (status.flags & lt::torrent_flags::paused) {
+  } else if (paused) {
     state = "stopped";
   } else if (status.moving_storage) {
     state = "moving";
@@ -914,12 +982,6 @@ boost::json::object Engine::summary(lt::torrent_handle const& handle) const {
   return out;
 }
 
-boost::json::object Engine::summaryForHash(std::string const& hash) const {
-  auto handle = find(hash);
-  if (!handle.is_valid()) return {};
-  return summary(handle);
-}
-
 boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
   auto const status = handle.status();
   auto const hash = torrentHash(handle);
@@ -950,7 +1012,7 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
   general["piecesTotal"] = 0;
   general["piecesHave"] = status.num_pieces;
   general["pieceLength"] = 0;
-  general["isPrivate"] = false;
+  general["isPrivate"] = nullptr;
   general["hashV2"] = handle.info_hashes().has_v2() ? hashHex(handle.info_hashes().v2) : "";
   general["comment"] = "";
   general["createdBy"] = "";
@@ -966,6 +1028,23 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
       general["piecesTotal"] = info->num_pieces();
       general["pieceLength"] = info->piece_length();
       general["isPrivate"] = info->priv();
+      // Bound the details payload even for multi-million piece torrents.
+      // Each range reports its rarest piece, including our own copy.
+      std::vector<int> copies;
+      handle.piece_availability(copies);
+      if (!copies.empty() && copies.size() == static_cast<std::size_t>(status.pieces.size())) {
+        boost::json::array ranges;
+        auto const count = std::min<std::size_t>(copies.size(), 256);
+        for (std::size_t i = 0; i < count; ++i) {
+          int minimum = std::numeric_limits<int>::max();
+          for (auto j = i * copies.size() / count; j < (i + 1) * copies.size() / count; ++j) {
+            bool const have = status.pieces.get_bit(lt::piece_index_t{static_cast<int>(j)});
+            minimum = std::min(minimum, copies[j] + int(have));
+          }
+          ranges.push_back(minimum);
+        }
+        general["pieceAvailability"] = std::move(ranges);
+      }
       general["comment"] = std::string(info->comment());
       general["createdBy"] = std::string(info->creator());
       if (info->creation_date() > 0) {
@@ -1145,6 +1224,16 @@ boost::json::object Engine::add(boost::json::object const& request) {
     error = "missing magnet or torrent";
   }
   if (!ok) return errorResponse("add", error);
+  // Publish the row before the reply. A queued full refresh may arrive
+  // after a dependent command (e.g. starting a boost).
+  if (emit_) {
+    auto const status = find(hash).status();
+    auto row = summary(status);
+    lastSummary_[hash] = row;
+    boost::json::object changes;
+    changes[hash] = std::move(row);
+    emit_({{"op", "state"}, {"rid", ++rid_}, {"torrents", std::move(changes)}});
+  }
   boost::json::object out;
   out["op"] = "add";
   out["ok"] = true;
@@ -1166,12 +1255,28 @@ boost::json::object Engine::remove(boost::json::object const& request) {
   if (auto const* value = request.if_contains("deleteFiles"); value && value->is_bool()) {
     deleteFiles = value->as_bool();
   }
-  boost::json::array removed;
+  boost::json::array removed, failed;
   for (auto const& id : ids) {
     auto it = torrents_.find(id);
     if (it == torrents_.end()) continue;
-    if (it->second.is_valid()) {
-      removeResumeAliases(id, it->second.info_hashes());
+    // Remove aliases before the canonical checkpoint. A failed unlink must
+    // never be followed by a destructive libtorrent removal.
+    auto const handle = it->second;
+    std::error_code ec;
+    bool const aliasesRemoved = !handle.is_valid() || removeResumeAliases(id, handle.info_hashes());
+    if (aliasesRemoved) fs::remove(resumePath(id), ec);
+    if (!aliasesRemoved || ec) {
+      if (handle.is_valid()) {
+        handle.unset_flags(lt::torrent_flags::auto_managed);
+        handle.pause();
+        saveResume(handle);
+      }
+      failed.push_back(boost::json::value(id));
+      continue;
+    }
+    pendingSaves_.erase(handle);
+    failedSaves_.erase(handle);
+    if (handle.is_valid()) {
       session_->remove_torrent(it->second,
                                deleteFiles ? lt::session::delete_files
                                            : lt::remove_flags_t{});
@@ -1180,16 +1285,19 @@ boost::json::object Engine::remove(boost::json::object const& request) {
     torrents_.erase(it);
     meta_.erase(id);
     resumeRequestedAt_.erase(id);
-    std::error_code ec;
-    fs::remove(resumePath(id), ec);
     removed.push_back(boost::json::value(id));
     emitLog("remove " + id + (deleteFiles ? " (files)" : ""));
   }
-  configDirty_ = true;
+  if (!removed.empty()) configDirty_ = true;
   broadcastState(false);
   boost::json::object out;
   out["op"] = "remove";
-  out["ok"] = true;
+  out["ok"] = failed.empty();
+  if (!failed.empty()) {
+    out["message"] = "Could not remove " + std::to_string(failed.size()) +
+        " torrent(s). Check storage permissions and retry. Their files were kept.";
+    out["failed"] = std::move(failed);
+  }
   out["removed"] = std::move(removed);
   return out;
 }
@@ -1208,8 +1316,13 @@ boost::json::object Engine::startStop(boost::json::object const& request, bool s
   for (auto const& id : ids) {
     auto handle = find(id);
     if (!handle.is_valid()) continue;
-    if (start) handle.resume();
-    else handle.pause();
+    if (start) {
+      handle.resume();
+    } else {
+      // The queue manager may immediately resume an auto-managed torrent.
+      handle.unset_flags(lt::torrent_flags::auto_managed);
+      handle.pause();
+    }
     changed.push_back(boost::json::value(id));
     saveResume(handle);
   }
@@ -1223,8 +1336,10 @@ boost::json::object Engine::startStop(boost::json::object const& request, bool s
 
 boost::json::object Engine::list() {
   boost::json::object torrents;
-  for (auto const& [hash, handle] : torrents_) {
-    if (handle.is_valid()) torrents[hash] = summary(handle);
+  auto const statuses = snapshot();
+  for (auto const& status : statuses) {
+    auto const hash = torrentHash(status.handle);
+    if (!hash.empty()) torrents[hash] = summary(status);
   }
   boost::json::object out;
   out["op"] = "list";
@@ -1236,7 +1351,7 @@ boost::json::object Engine::list() {
   out["categories"] = categoryResponse["categories"];
   auto tagResponse = tags();
   out["tags"] = tagResponse["tags"];
-  out["stats"] = stats();
+  out["stats"] = stats(statuses);
   return out;
 }
 
@@ -1354,6 +1469,8 @@ boost::json::object Engine::limits() {
 }
 
 boost::json::object Engine::setLimits(boost::json::object const& request) {
+  auto const previousDownload = config_.downloadLimit;
+  auto const previousUpload = config_.uploadLimit;
   lt::settings_pack pack;
   if (auto const* value = request.if_contains("download"); value && value->is_int64()) {
     pack.set_int(lt::settings_pack::download_rate_limit,
@@ -1365,8 +1482,13 @@ boost::json::object Engine::setLimits(boost::json::object const& request) {
                  static_cast<int>(value->as_int64()));
     config_.uploadLimit = static_cast<int>(value->as_int64());
   }
+  if (!saveConfig()) {
+    config_.downloadLimit = previousDownload;
+    config_.uploadLimit = previousUpload;
+    return errorResponse("set_limits", "Could not save transfer limits. Previous limits remain in effect.");
+  }
+  configDirty_ = false;
   session_->apply_settings(pack);
-  configDirty_ = true;
   return limits();
 }
 
@@ -1626,6 +1748,12 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
     }
 
     auto const hash = registerTorrent(handle, hashHex(handle.info_hashes().get_best()));
+    std::string checkpointError;
+    if (!checkpointNew(handle, checkpointError)) {
+      ++skipped;
+      if (errors.size() < 12) errors.push_back(boost::json::value(checkpointError));
+      return;
+    }
     auto& meta = meta_[hash];
     if (resumeNode.type() == lt::bdecode_node::dict_t) {
       auto const name = resumeNode.dict_find_string_value("qBt-name");
@@ -1653,7 +1781,7 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
       }
     }
     ++imported;
-    saveResume(handle);
+    if (meta.firstLastPiecePriority) saveResume(handle);
     emitLog("imported " + hash + " from qBittorrent");
   };
 
@@ -1680,8 +1808,8 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
     importOne(entry.path(), nullptr);
   }
 
-  configDirty_ = true;
-  saveConfig();
+  configDirty_ = !saveConfig();
+  if (configDirty_) emitDiagnostic("config_write_failed");
   broadcastState(true);
   boost::json::object out;
   out["op"] = "import_qb";
@@ -1693,6 +1821,10 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
 }
 
 boost::json::object Engine::stats() {
+  return stats(snapshot());
+}
+
+boost::json::object Engine::stats(Snapshot const& statuses) {
   std::int64_t received = 0;
   std::int64_t sent = 0;
   std::int64_t receivedAll = 0;
@@ -1706,16 +1838,15 @@ boost::json::object Engine::stats() {
   std::int64_t totalLeeches = 0;
   std::int64_t totalSize = 0;
   std::int64_t totalRemaining = 0;
-  for (auto const& [hash, handle] : torrents_) {
-    (void)hash;
-    if (!handle.is_valid()) continue;
-    auto const status = handle.status();
+  for (auto const& status : statuses) {
     received += status.total_download;
     sent += status.total_upload;
     receivedAll += status.all_time_download;
     sentAll += status.all_time_upload;
-    downSpeed += status.download_payload_rate;
-    upSpeed += status.upload_payload_rate;
+    if (!(status.flags & lt::torrent_flags::paused)) {
+      downSpeed += status.download_payload_rate;
+      upSpeed += status.upload_payload_rate;
+    }
     totalFailed += status.total_failed_bytes;
     totalRedundant += status.total_redundant_bytes;
     wasted += status.total_failed_bytes + status.total_redundant_bytes;
@@ -2248,6 +2379,10 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       out["listenPort"] = listenPort();
       return out;
     }
+    if (name == "checkpoint") {
+      if (!saveAllResume()) return errorResponse(name, "Unable to save all engine state.");
+      return {{"op", name}, {"ok", true}};
+    }
     if (name == "list") return list();
     if (name == "details") {
       auto const* id = request.if_contains("id");
@@ -2356,14 +2491,14 @@ float Engine::progress(std::string const& hash) const {
   return handle.status().progress;
 }
 
-void Engine::shutdown() {
-  if (!session_) return;
-  saveAllResume();
-  saveConfig();
+bool Engine::shutdown() {
+  if (!session_) return true;
+  bool const saved = saveAllResume();
   emitLog("engine stop");
   session_->pause();
   session_.reset();
   initialized_ = false;
+  return saved;
 }
 
 void Engine::initMetricIndices() {
@@ -2574,7 +2709,7 @@ void Engine::applyIncompleteExtension(lt::torrent_handle const& handle, bool add
   }
 }
 
-void Engine::enforceSeedingLimits(std::int64_t now) {
+void Engine::enforceSeedingLimits(Snapshot const& statuses) {
   auto const& s = config_.session;
   if (s.seedingRatioLimit < 0 && s.seedingTimeLimit < 0 && s.inactiveSeedingTimeLimit < 0) return;
 
@@ -2582,10 +2717,10 @@ void Engine::enforceSeedingLimits(std::int64_t now) {
   bool deleteFiles = (s.seedingLimitAction == "removeWithFiles");
   bool removeTorrent = deleteFiles || (s.seedingLimitAction == "remove");
 
-  for (auto const& [hash, handle] : torrents_) {
-    if (!handle.is_valid()) continue;
-    auto const status = handle.status();
-    if (!status.is_seeding || (status.flags & lt::torrent_flags::paused)) continue;
+  for (auto const& status : statuses) {
+    auto const& handle = status.handle;
+    auto const hash = torrentHash(handle);
+    if (hash.empty() || !status.is_seeding || (status.flags & lt::torrent_flags::paused)) continue;
 
     bool exceeded = false;
     if (s.seedingRatioLimit >= 0 && status.all_time_download > 0) {
@@ -2603,7 +2738,6 @@ void Engine::enforceSeedingLimits(std::int64_t now) {
                           .count();
       if (idleSecs >= static_cast<std::int64_t>(s.inactiveSeedingTimeLimit) * 60) exceeded = true;
     }
-    (void)now;
     if (!exceeded) continue;
 
     if (removeTorrent) {
@@ -2616,22 +2750,11 @@ void Engine::enforceSeedingLimits(std::int64_t now) {
     }
   }
 
-  for (auto const& id : toRemove) {
-    auto it = torrents_.find(id);
-    if (it == torrents_.end()) continue;
-    if (it->second.is_valid()) {
-      removeResumeAliases(id, it->second.info_hashes());
-      session_->remove_torrent(
-          it->second, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
-    }
-    torrentIDs_.erase(it->second);
-    torrents_.erase(it);
-    meta_.erase(id);
-    resumeRequestedAt_.erase(id);
-    std::error_code ec;
-    fs::remove(resumePath(id), ec);
-    configDirty_ = true;
-    emitLog("seeding limit reached: removed " + id);
+  if (!toRemove.empty()) {
+    boost::json::array ids;
+    for (auto const& id : toRemove) ids.push_back(boost::json::value(id));
+    auto result = remove({{"ids", std::move(ids)}, {"deleteFiles", deleteFiles}});
+    if (!result.at("ok").as_bool()) emitDiagnostic("resume_write_failed");
   }
 }
 
@@ -2887,8 +3010,9 @@ boost::json::object Engine::setSessionSettings(boost::json::object const& reques
     (void)hash;
     applyTorrentSessionDefaults(handle);
   }
-  configDirty_ = true;
-  saveConfig();
+  configDirty_ = !saveConfig();
+  if (configDirty_) return errorResponse("set_session_settings",
+      "Settings applied but could not be saved. Check storage permissions and retry.");
 
   boost::json::object out;
   out["op"] = "set_session_settings";

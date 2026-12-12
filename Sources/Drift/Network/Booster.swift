@@ -44,6 +44,7 @@ final class DownloadCenter {
             writeProbeLog("[booster] boost needs a connected engine")
             return nil
         }
+        guard real.loadTorrents().contains(where: { $0.id == id && $0.status != .stopped }) else { return nil }
         let existing = boosts.first { $0.hash == id && $0.status != .failed && $0.status != .done }
         if let existing { return existing }
         let task = TorrentBoostTask(
@@ -54,6 +55,10 @@ final class DownloadCenter {
         task.start()
         writeProbeLog("[booster] boost queued id=\(id) name=\(name.prefix(60))")
         return task
+    }
+
+    func allowAutoBoostOnResume(_ ids: [String]) {
+        autoBoostedHashes.subtract(ids)
     }
 
     func cancelBoost(_ task: TorrentBoostTask) {

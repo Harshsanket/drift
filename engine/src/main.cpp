@@ -189,12 +189,13 @@ int main(int argc, char** argv) {
   g_stop = true;
   if (watchdog.joinable()) watchdog.join();
   server.stop();
-  engine.shutdown();
+  bool const saved = engine.shutdown();
+  if (!saved) std::cerr << "drift-engine: incomplete shutdown checkpoint" << std::endl;
   std::cout << "drift-engine stopped" << std::endl;
   std::cout.flush();
   std::cerr.flush();
   // libtorrent's session destructor can block on shutdown of its network
   // threads; the state is already saved, so exit deterministically instead
   // of leaving an orphan engine behind.
-  std::_Exit(0);
+  std::_Exit(saved ? 0 : 74);
 }

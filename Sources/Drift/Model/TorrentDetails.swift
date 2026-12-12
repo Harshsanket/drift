@@ -59,7 +59,8 @@ struct GeneralInfo: Equatable {
     var reannounceIn: TimeInterval = 0
     var totalWanted: Int64 = 0
     var totalWantedDone: Int64 = 0
-    var isPrivate: Bool = false
+    var isPrivate: Bool?
+    var pieceAvailability: [Int] = []
     var hashV2: String = ""
     var seedsConnected: Int = 0
     var seedsTotal: Int = 0

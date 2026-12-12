@@ -35,10 +35,11 @@ struct WindowVisibilityProbe: NSViewRepresentable {
                 forName: NSWindow.didChangeOcclusionStateNotification,
                 object: window,
                 queue: .main
-            ) { [weak self] note in
-                guard let self, let changed = note.object as? NSWindow else { return }
-                let visible = changed.occlusionState.contains(.visible)
-                Task { @MainActor in self.onChange?(visible) }
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, let window = self.window else { return }
+                    self.onChange?(window.occlusionState.contains(.visible))
+                }
             }
             onChange?(window.occlusionState.contains(.visible))
         }

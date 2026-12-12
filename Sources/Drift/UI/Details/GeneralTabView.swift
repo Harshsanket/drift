@@ -10,44 +10,44 @@ struct GeneralTabView: View {
             VStack(alignment: .leading, spacing: 10) {
                 progressStrip
 
-                HStack(alignment: .top, spacing: 12) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 310), spacing: 12, alignment: .top)], spacing: 12) {
                     sectionCard("Transfer") {
+                        row("Download", value: speedLimitText(speed: torrent.downloadSpeed, limit: torrent.downloadLimit))
+                        row("Upload", value: speedLimitText(speed: torrent.uploadSpeed, limit: torrent.uploadLimit))
+                        row("ETA", value: torrent.etaText)
                         row("Time Active", value: timeActiveText)
-                        row("ETA", value: DesignSystem.Format.eta(torrent.eta))
-                        row("Downloaded", value: downloadedText)
+                        if torrent.completedBytes > general.downloaded {
+                            row("Completed", value: DesignSystem.Format.size(torrent.completedBytes))
+                        } else {
+                            row("Downloaded", value: downloadedText)
+                        }
                         row("Uploaded", value: DesignSystem.Format.size(general.uploaded))
-                        row("DL Speed", value: speedLimitText(speed: torrent.downloadSpeed, limitKiB: torrent.downloadLimit))
-                        row("UP Speed", value: speedLimitText(speed: torrent.uploadSpeed, limitKiB: torrent.uploadLimit))
                         row("Share Ratio", value: String(format: "%.2f", general.shareRatio))
-                        row("Connections", value: connectionsText)
-                        row("Reannounce", value: general.reannounceIn > 0 ? DesignSystem.Format.duration(general.reannounceIn) : "—")
-                        row("Last Complete", value: general.lastSeenComplete?.formatted(date: .abbreviated, time: .shortened) ?? "Never")
                     }
 
                     sectionCard("Information") {
                         row("Total Size", value: sizeText)
                         row("Pieces", value: piecesText)
-                        row("Availability", value: String(format: "%.2f", torrent.availability))
+                        row("Connections", value: connectionsText)
                         row("Save Path", value: general.savePath)
-                        row("Info Hash v1", value: general.hash)
-                        if !general.hashV2.isEmpty {
-                            row("Info Hash v2", value: general.hashV2)
-                        }
-                        row("Torrent Type", value: general.isPrivate ? "Private (DHT/PeX disabled)" : "Public")
                         row("Added On", value: general.addedOn.formatted(date: .abbreviated, time: .shortened))
-                        if let completedOn = general.completedOn {
-                            row("Completed On", value: completedOn.formatted(date: .abbreviated, time: .shortened))
-                        }
-                        if let createdOn = general.createdOn {
-                            row("Created On", value: createdOn.formatted(date: .abbreviated, time: .shortened))
-                        }
-                        if !general.createdBy.isEmpty {
-                            row("Created By", value: general.createdBy)
-                        }
-                        if !general.comment.isEmpty {
-                            row("Comment", value: general.comment)
-                        }
+                        row("Reannounce", value: torrent.status != .stopped && general.reannounceIn > 0
+                            ? DesignSystem.Format.duration(general.reannounceIn) : "—")
+                        row("Last Complete", value: general.lastSeenComplete?.formatted(date: .abbreviated, time: .shortened) ?? "Never")
                     }
+                }
+
+                sectionCard("Metadata") {
+                    row("Info Hash v1", value: general.hash)
+                    if !general.hashV2.isEmpty { row("Info Hash v2", value: general.hashV2) }
+                    if let completedOn = general.completedOn {
+                        row("Completed On", value: completedOn.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    if let createdOn = general.createdOn {
+                        row("Created On", value: createdOn.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    if !general.createdBy.isEmpty { row("Created By", value: general.createdBy) }
+                    if !general.comment.isEmpty { row("Comment", value: general.comment) }
                 }
             }
             .padding(.bottom, 4)
@@ -55,45 +55,72 @@ struct GeneralTabView: View {
         .frame(maxHeight: .infinity)
     }
 
+    private var privacyLabel: String {
+        guard general.piecesTotal > 0, let isPrivate = general.isPrivate else { return "Awaiting metadata" }
+        return isPrivate ? "Private" : "Public"
+    }
+
+    private var availabilityLabel: String {
+        if torrent.availability >= 0 { return String(format: "%.3f", torrent.availability) }
+        if general.piecesTotal > 0 && general.piecesHave == general.piecesTotal { return "Complete locally" }
+        return "Unknown"
+    }
+
     private var progressStrip: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Text("Progress")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+            GridRow {
+                Text("Progress").foregroundStyle(.secondary)
                 ProgressView(value: min(1, max(0, torrent.progress)))
                     .progressViewStyle(.linear)
                     .tint(torrent.status.tint)
                 Text(DesignSystem.Format.percent(torrent.progress))
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                Text("·")
-                    .foregroundStyle(.tertiary)
                 Text(torrent.status.label)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(torrent.status.tint)
+            }
+            GridRow {
+                Text("Availability").foregroundStyle(.secondary)
+                availabilityMap
+                Text(availabilityLabel)
+                    .help("Distributed copies across connected peers and local storage")
+                Label(privacyLabel, systemImage: general.isPrivate == true ? "lock.fill" : "info.circle")
+                    .help("Torrent type from the torrent metadata")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
-        )
+        .font(.body.monospacedDigit())
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+    }
+
+    private var availabilityMap: some View {
+        let ranges = general.pieceAvailability
+        return Canvas { context, size in
+            guard !ranges.isEmpty else { return }
+            let width = size.width / CGFloat(ranges.count)
+            for (index, copies) in ranges.enumerated() {
+                let rect = CGRect(x: CGFloat(index) * width, y: 0, width: width, height: size.height)
+                let color: Color = copies == 0 ? .secondary.opacity(0.25) : copies == 1 ? .blue : .green
+                context.fill(Path(rect), with: .color(color))
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 10, maxHeight: 10)
+        .background(.quaternary)
+        .clipShape(Capsule())
+        .accessibilityLabel("Piece availability")
+        .accessibilityValue(availabilityLabel)
+        .help("Rarest piece in each range, including local pieces. Gray means missing, blue means one copy, green means two or more.")
     }
 
     private func sectionCard<Content: View>(
         _ title: String,
         @ViewBuilder rows: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
+                .font(.headline)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 7) {
                 rows()
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -104,11 +131,11 @@ struct GeneralTabView: View {
     private func row(_ label: String, value: String) -> some View {
         GridRow {
             Text(label)
-                .font(.caption)
+                .font(.body)
                 .foregroundStyle(.secondary)
-                .frame(width: 88, alignment: .leading)
+                .frame(width: 98, alignment: .leading)
             Text(value)
-                .font(.caption.monospacedDigit())
+                .font(.body.monospacedDigit())
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
@@ -133,12 +160,12 @@ struct GeneralTabView: View {
         return dl
     }
 
-    private func speedLimitText(speed: Int64, limitKiB: Int) -> String {
+    private func speedLimitText(speed: Int64, limit: Int) -> String {
         let current = DesignSystem.Format.speed(speed)
-        if limitKiB > 0 {
-            return "\(current) (cap \(DesignSystem.Format.speed(Int64(limitKiB) * 1024)))"
+        if limit > 0 {
+            return "\(current) (cap \(DesignSystem.Format.speed(Int64(limit))))"
         }
-        return "\(current) (∞)"
+        return current
     }
 
     private var connectionsText: String {
@@ -155,6 +182,7 @@ struct GeneralTabView: View {
     }
 
     private var piecesText: String {
+        guard general.piecesTotal > 0 else { return "Awaiting metadata" }
         let base = "\(general.piecesHave) / \(general.piecesTotal)"
         if general.pieceLength > 0 {
             return "\(base) (\(DesignSystem.Format.size(general.pieceLength)))"

@@ -218,6 +218,12 @@ void UdsServer::send(boost::json::object const& message) {
 
 void UdsServer::enqueue(Client& client, std::string const& payload) {
   if (client.fd < 0) return;
+  // A stalled reader gets one maximum frame of backlog, then reconnects
+  // for a fresh snapshot. Never queue a frame the Swift client will reject.
+  if (payload.size() > kMaxFrame || client.out.size() > kMaxFrame - payload.size()) {
+    closeClient(client);
+    return;
+  }
   auto const framed = frame(payload);
   client.out.insert(client.out.end(), framed.begin(), framed.end());
   flushClient(client);

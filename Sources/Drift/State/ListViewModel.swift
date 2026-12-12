@@ -163,7 +163,7 @@ final class ListViewModel {
             self?.torrents.filter { $0.status != .stopped && $0.status != .error }.map(\.id) ?? []
         }
         PowerManagementManager.shared.pauseTorrents = { [weak self] ids in
-            self?.stopTorrents(ids)
+            self?.stopTorrents(ids, powerPause: true)
         }
         PowerManagementManager.shared.resumeTorrents = { [weak self] ids in
             self?.startTorrents(ids)
@@ -224,7 +224,7 @@ final class ListViewModel {
     }
 
     var canExpandDetails: Bool {
-        !showSearchPane && !showStatsPane && !showRSSPane
+        !showSearchPane && !showStatsPane && !showRSSPane && selectedTorrent != nil
     }
 
     func toggleDetails() {
@@ -422,7 +422,16 @@ final class ListViewModel {
 
     func refresh() {
         EngineHolder.shared.current = engine
-        let updated = engine?.loadTorrents() ?? []
+        var updated = engine?.loadTorrents() ?? []
+        // HTTP boost pieces are submitted locally, outside libtorrent's peer rates.
+        for boost in DownloadCenter.shared.boosts where boost.status != .done && boost.status != .failed {
+            guard let index = updated.firstIndex(where: { $0.id == boost.hash }),
+                  updated[index].status != .stopped else {
+                boost.cancel()
+                continue
+            }
+            updated[index].includeBoostRate(Int64(boost.liveSpeedBps))
+        }
         if updated != torrents { torrents = updated }
         if let embedded = engine as? EmbeddedEngine {
             PowerManagementManager.shared.noteObservation(active: embedded.transferActivity())
@@ -783,6 +792,7 @@ final class ListViewModel {
 
     func startTorrents(_ ids: [String]) {
         guard !ids.isEmpty, let engine, isConnected else { return }
+        DownloadCenter.shared.allowAutoBoostOnResume(ids)
         engine.start(ids: ids)
         refresh()
         writeProbeLog("[engine] start ids=\(ids.sorted().joined(separator: ","))")
@@ -812,8 +822,13 @@ final class ListViewModel {
         }
     }
 
-    func stopTorrents(_ ids: [String]) {
+    func stopTorrents(_ ids: [String], powerPause: Bool = false) {
         guard !ids.isEmpty, let engine, isConnected else { return }
+        let targets = Set(ids)
+        if !powerPause { PowerManagementManager.shared.cancelAutomaticResume(for: targets) }
+        for boost in DownloadCenter.shared.boosts where targets.contains(boost.hash) {
+            boost.cancel()
+        }
         engine.stop(ids: ids)
         refresh()
         writeProbeLog("[engine] stop ids=\(ids.sorted().joined(separator: ","))")
@@ -941,10 +956,10 @@ final class ListViewModel {
         searchQuery = trimmed
         searchDraft = trimmed
         searchPollTask = Task {
-            guard ExternalSearchSettings.shared.isConfigured else {
+            guard PluginsManager.shared.hasAnySearchSource else {
                 searchRunning = false
-                searchNotice = "Configure Jackett or Prowlarr in Settings → Search Provider, then try again."
-                writeProbeLog("[search] external search not configured")
+                searchNotice = "Enable Built-in Public Search, install a .py plugin, or configure Jackett/Prowlarr in Settings → Plugins."
+                writeProbeLog("[search] no search sources configured")
                 return
             }
             guard let id = await engine.startSearch(pattern: trimmed, category: "all") else {
@@ -1041,7 +1056,7 @@ final class ListViewModel {
     }
 
     func engineVersionInfo() -> (engine: String, version: String, libtorrent: String, listenPort: Int) {
-        engine?.engineVersionInfo() ?? ("drift-engine", "0.1.0", "unknown", 0)
+        engine?.engineVersionInfo() ?? ("drift-engine", "0.2.0", "unknown", 0)
     }
 
     func createTorrent(_ request: CreateTorrentRequest) async throws -> CreateTorrentResult {
@@ -1101,6 +1116,7 @@ final class ListViewModel {
 
     func forceStartTorrents(_ ids: [String]) {
         guard !ids.isEmpty, let engine, isConnected else { return }
+        DownloadCenter.shared.allowAutoBoostOnResume(ids)
         engine.forceStart(ids: ids)
         refresh()
         writeProbeLog("[engine] forceStart ids=\(ids.sorted().joined(separator: ","))")

@@ -10,6 +10,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case bittorrent
     case speed
     case rss
+    case plugins
     case security
     case shortcuts
     case advanced
@@ -25,6 +26,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .bittorrent: "BitTorrent"
         case .speed: "Speed"
         case .rss: "RSS"
+        case .plugins: "Plugins"
         case .security: "Security"
         case .shortcuts: "Shortcuts"
         case .advanced: "Advanced"
@@ -40,6 +42,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .bittorrent: "point.3.connected.trianglepath.dotted"
         case .speed: "gauge.with.needle"
         case .rss: "dot.radiowaves.up.forward"
+        case .plugins: "puzzlepiece.extension"
         case .security: "lock.shield"
         case .shortcuts: "command"
         case .advanced: "slider.horizontal.3"
@@ -56,6 +59,8 @@ struct SettingsView: View {
     @Bindable private var leech = LeechGuard.shared
     @Bindable private var booster = BoosterSettings.shared
     @Bindable private var tunnel = TunnelService.shared
+    @Bindable private var completion = CompletionMonitor.shared
+    @Bindable private var plugins = PluginsManager.shared
     @State private var updates = UpdateService.shared
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -77,7 +82,11 @@ struct SettingsView: View {
     @State private var qbImporting = false
     @State private var qbImportStatus: String?
     @State private var creditHovered = false
-    @State private var showingTools = false
+    @State private var pluginURLInput = ""
+    @State private var pluginFilter = ""
+    @State private var installingPlugin = false
+    @State private var pluginInstallStatus: String?
+    @State private var pluginInstallFailed = false
     @State private var showingPeerRules = false
     @State private var showingBannedIPs = false
     @State private var showingManualProfile = false
@@ -130,7 +139,7 @@ struct SettingsView: View {
             }
 
             ScrollViewReader { proxy in
-                tabContent
+                tabContent(scrollProxy: proxy)
                     .onChange(of: model.setupSettingsDestination, initial: true) { _, destination in
                         guard let destination else { return }
                         selectedTab = destination == .booster ? .speed : .security
@@ -139,8 +148,11 @@ struct SettingsView: View {
                     .onChange(of: model.searchSettingsRequest, initial: true) { _, request in
                         guard request != lastSearchSettingsRequest else { return }
                         lastSearchSettingsRequest = request
-                        selectedTab = .general
-                        proxy.scrollTo("search-provider", anchor: .top)
+                        selectedTab = .plugins
+                        Task { @MainActor in
+                            await Task.yield()
+                            proxy.scrollTo("search-provider", anchor: .top)
+                        }
                     }
                     .onChange(of: model.tunnelSettingsRequest, initial: true) { _, request in
                         guard request != lastTunnelSettingsRequest else { return }
@@ -150,10 +162,10 @@ struct SettingsView: View {
                     }
             }
         }
-        .frame(minWidth: 680, idealWidth: 740, minHeight: 540, idealHeight: 700)
+        .frame(minWidth: 720, idealWidth: 780, minHeight: 540, idealHeight: 700)
         .preferredColorScheme(app.appearance.colorScheme)
         .background {
-            if !showingTools && !showingLicenses && !showingManualProfile && !confirmUninstall && !isRecordingShortcut {
+            if !showingLicenses && !showingManualProfile && !confirmUninstall && !isRecordingShortcut {
                 Button("") {
                     dismissWindow(id: "settings")
                 }
@@ -165,9 +177,6 @@ struct SettingsView: View {
             }
         }
         .onAppear(perform: loadSavedSettings)
-        .sheet(isPresented: $showingTools) {
-            toolsAndPluginsSheet
-        }
         .sheet(isPresented: $showingLicenses) {
             LicensesSheet()
         }
@@ -217,7 +226,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private var tabContent: some View {
+    private func tabContent(scrollProxy: ScrollViewProxy) -> some View {
         if screenshotMode {
             screenshotForm
         } else {
@@ -234,6 +243,8 @@ struct SettingsView: View {
                 SpeedSettingsTab(model: model) { selectedTab = .connection }
             case .rss:
                 RSSSettingsTab(model: model)
+            case .plugins:
+                pluginsForm(scrollProxy: scrollProxy)
             case .security:
                 securityForm
             case .shortcuts:
@@ -271,6 +282,38 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("Notify when a download completes", isOn: $app.completionNotifications)
+                    .onChange(of: app.completionNotifications) { _, enabled in
+                        if enabled {
+                            completion.requestPermission()
+                        }
+                    }
+                if app.completionNotifications {
+                    if completion.authorizationStatus == .denied {
+                        HStack {
+                            Text("Notifications are turned off for Drift in macOS System Settings.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("Open Notification Settings…") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    } else if completion.authorizationStatus == .notDetermined {
+                        HStack {
+                            Text("Allow Drift in macOS Notifications to see completion alerts.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Allow Notifications…") {
+                                completion.requestPermission()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
                 Toggle("Prevent idle sleep while transfers are active", isOn: $app.preventIdleSleep)
                 Text("While enabled and transfers are actively moving data, this Mac will not enter idle sleep automatically. Display sleep, Apple-menu Sleep, and closing your MacBook lid are not affected. This protection exists only while this app is running.")
                     .font(.caption)
@@ -353,22 +396,6 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
             }
 
-            Section("Tools & Plugins") {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Manage Tools & Plugins")
-                        Text(toolsAndPluginsSummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Create Torrent…") {
-                        model.showTorrentCreatorSheet = true
-                    }
-                    Button("Manage") { showingTools = true }
-                }
-            }
-
             Section("Import from qBittorrent Backup (local files)") {
                 HStack {
                     TextField("Backup folder", text: $qbBackupPath)
@@ -401,11 +428,6 @@ struct SettingsView: View {
                 }
             }
             .disabled(qbImporting)
-
-            Section("Search Provider") {
-                searchProviderSection
-            }
-            .id("search-provider")
         }
         .formStyle(.grouped)
         .defaultScrollAnchor(.top)
@@ -501,132 +523,255 @@ struct SettingsView: View {
         externalSearchSaveFailed = false
         writeProbeLog("[settings] shown")
         WindowOpener.openSettings = { openWindow(id: "settings") }
+        completion.refreshAuthorizationStatus()
         Task { engineBans = await leech.engineBans?() ?? [] }
     }
 
     // MARK: - Tools & Plugins
 
-    private var toolsAndPluginsSummary: String {
-        var active: [String] = []
-        if app.statsEnabled { active.append("Statistics") }
-        if app.rssEnabled { active.append("RSS Feeds") }
-        let tools = active.isEmpty ? "Tools off" : active.joined(separator: ", ") + " active"
-        let pluginsCount = PluginsManager.shared.enabledCount
-        return "\(tools) · \(pluginsCount) plugin\(pluginsCount == 1 ? "" : "s") enabled"
+    private var filteredPlugins: [DriftPluginItem] {
+        let query = pluginFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return plugins.plugins }
+        return plugins.plugins.filter {
+            $0.name.localizedCaseInsensitiveContains(query)
+                || $0.summary.localizedCaseInsensitiveContains(query)
+        }
     }
 
-    private var toolsAndPluginsSheet: some View {
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Tools & Plugins")
-                        .font(.title3.weight(.semibold))
-                    Text("Manage built-in tools and third-party plugins.")
+    private func pluginsForm(scrollProxy: ScrollViewProxy) -> some View {
+        Form {
+            Section("Tools") {
+                Toggle(isOn: $app.statsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Statistics")
+                        Text("Show live transfer graphs, speed test, and lifetime totals in Drift’s sidebar.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .help("Show Statistics in Drift’s sidebar.")
+
+                Toggle(isOn: $app.rssEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("RSS Feeds & Auto-Downloader")
+                        Text("Subscribe to RSS/Atom feeds and automate torrent downloads in Drift’s sidebar.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .help("Show RSS Feeds in Drift’s sidebar.")
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Torrent Creator")
+                        Text("Create a .torrent file from a local file or folder.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Create Torrent…") {
+                        model.showTorrentCreatorSheet = true
+                    }
+                    .disabled(!model.isConnected)
+                }
+            }
+
+            Section("Install Plugin") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Install from .py File")
+                        Text("Load a qBittorrent-compatible Python search plugin (.py) from disk.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Choose .py File…", action: choosePythonPluginFile)
+                        .disabled(installingPlugin)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Plugin web link (https://…/plugin.py)", text: $pluginURLInput)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(installingPlugin)
+                        .onSubmit {
+                            installPluginFromWebLink()
+                        }
+                    Button(installingPlugin ? "Installing…" : "Install") {
+                        installPluginFromWebLink()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(installingPlugin || pluginURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if !plugins.isPythonRuntimeAvailable {
+                    Label(
+                        "Python 3 was not found on this Mac. Install Xcode Command Line Tools or Python 3 to run .py plugins.",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
+
+                if let pluginInstallStatus {
+                    Label(
+                        pluginInstallStatus,
+                        systemImage: pluginInstallFailed ? "exclamationmark.circle" : "checkmark.circle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(pluginInstallFailed ? Color.red : Color.secondary)
+                }
+            }
+
+            Section("Installed Plugins") {
+                HStack(spacing: 8) {
+                    TextField("Search plugins", text: $pluginFilter)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Check for Updates") {
+                        Task { await plugins.checkForUpdates(force: true) }
+                    }
+                }
+
+                if filteredPlugins.isEmpty {
+                    Text("No plugins match “\(pluginFilter)”.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 10)
-
-            Form {
-                Section("Tools") {
-                    Toggle(isOn: $app.statsEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Statistics")
-                            Text("Show live transfer graphs, speed test, and lifetime totals in Drift’s sidebar.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .help("Show Statistics in Drift’s sidebar.")
-
-                    Toggle(isOn: $app.rssEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("RSS Feeds & Auto-Downloader")
-                            Text("Subscribe to RSS/Atom feeds and automate torrent downloads in Drift’s sidebar.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .help("Show RSS Feeds in Drift’s sidebar.")
-                }
-
-                Section("Installed Plugins") {
-                    let manager = PluginsManager.shared
-                    ForEach(manager.plugins) { plugin in
-                        HStack(alignment: .center, spacing: 10) {
-                            Toggle("", isOn: Binding(
-                                get: { plugin.enabled },
-                                set: { model.setPluginEnabled($0, id: plugin.id) }
-                            ))
-                            .labelsHidden()
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(plugin.name)
-                                        .fontWeight(.medium)
-                                    Text("v\(plugin.version)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(.quaternary))
-                                    if plugin.updateAvailable {
-                                        Text("Update available")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
-                                    }
-                                }
-                                Text(plugin.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(plugin.statusText)
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            Spacer()
-                            if plugin.id == "external-search" {
-                                Button("Configure") {
-                                    showingTools = false
-                                    model.searchSettingsRequest += 1
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            } else {
-                                let busy = manager.busyPluginIDs.contains(plugin.id)
-                                Button(busy ? "Syncing…" : "Sync Now") {
-                                    Task { await model.runPluginAction(id: plugin.id) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(busy)
-                            }
-                        }
-                        .padding(.vertical, 2)
+                } else {
+                    ForEach(filteredPlugins) { plugin in
+                        pluginRow(plugin, scrollProxy: scrollProxy)
                     }
                 }
             }
-            .formStyle(.grouped)
+
+            Section("Search Provider (Jackett / Prowlarr)") {
+                searchProviderSection
+            }
+            .id("search-provider")
         }
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                Button("Check for Updates") {
-                    Task { await PluginsManager.shared.checkForUpdates(force: true) }
+        .formStyle(.grouped)
+        .defaultScrollAnchor(.top)
+    }
+
+    @ViewBuilder
+    private func pluginRow(_ plugin: DriftPluginItem, scrollProxy: ScrollViewProxy) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Toggle("", isOn: Binding(
+                get: { plugin.enabled },
+                set: { model.setPluginEnabled($0, id: plugin.id) }
+            ))
+            .labelsHidden()
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(plugin.name)
+                        .fontWeight(.medium)
+                    Text("v\(plugin.version)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(.quaternary))
+                    if plugin.kind == .pythonSearch {
+                        Text(".py")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(.quaternary))
+                    }
+                    if plugin.updateAvailable {
+                        Text("Update available")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                    }
                 }
-                Spacer()
-                Button("Done") { showingTools = false }
-                    .keyboardShortcut(.defaultAction)
+                Text(plugin.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Text(plugin.statusText)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
-            .padding()
-            .background(.regularMaterial)
+
+            Spacer()
+
+            if plugin.id == "external-search" {
+                Button("Configure") {
+                    withAnimation {
+                        scrollProxy.scrollTo("search-provider", anchor: .top)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else if plugin.id == "trackers-sync" || plugin.id == "ip-blocklist" {
+                let busy = plugins.busyPluginIDs.contains(plugin.id)
+                Button(busy ? "Syncing…" : "Sync Now") {
+                    Task { await model.runPluginAction(id: plugin.id) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(busy)
+            } else if plugin.kind == .pythonSearch {
+                if plugin.sourceURL != nil {
+                    let busy = plugins.busyPluginIDs.contains(plugin.id)
+                    Button(busy ? "Updating…" : "Update") {
+                        Task { await model.runPluginAction(id: plugin.id) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(busy)
+                }
+                Button(role: .destructive) {
+                    plugins.removePlugin(id: plugin.id)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Remove plugin")
+            }
         }
-        .frame(minWidth: 500, idealWidth: 540, minHeight: 380, idealHeight: 440)
+        .padding(.vertical, 2)
+    }
+
+    private func choosePythonPluginFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "py") ?? .pythonScript]
+        panel.prompt = "Install Plugin"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let installed = try plugins.installPlugin(fromFile: url)
+            pluginInstallStatus = "Installed \(installed.name) (v\(installed.version))."
+            pluginInstallFailed = false
+        } catch {
+            pluginInstallStatus = error.localizedDescription
+            pluginInstallFailed = true
+        }
+    }
+
+    private func installPluginFromWebLink() {
+        let raw = pluginURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !installingPlugin else { return }
+        installingPlugin = true
+        pluginInstallStatus = nil
+        Task {
+            defer { installingPlugin = false }
+            do {
+                let installed = try await plugins.installPlugin(fromURL: raw)
+                pluginURLInput = ""
+                pluginInstallStatus = "Installed \(installed.name) (v\(installed.version))."
+                pluginInstallFailed = false
+            } catch {
+                pluginInstallStatus = error.localizedDescription
+                pluginInstallFailed = true
+            }
+        }
     }
 
     private var boosterEnabledBinding: Binding<Bool> {

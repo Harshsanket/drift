@@ -67,6 +67,10 @@ final class PowerManagementManager {
 
     var isHeld: Bool { assertionID != nil }
 
+    func cancelAutomaticResume(for ids: Set<String>) {
+        autoPausedIDs.removeAll { ids.contains($0) }
+    }
+
     func settingsChanged() {
         writeProbeLog("[power] prevention=\(isEnabled ? "on" : "off")")
         let powerActionActive = AppSettings.shared.batteryAction != .off || AppSettings.shared.lowPowerAction != .off

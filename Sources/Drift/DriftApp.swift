@@ -120,6 +120,8 @@ private struct DriftCommands: Commands {
                 .applyShortcut(shortcuts.binding(for: .openSettings))
         }
         CommandGroup(after: .toolbar) {
+            RowHeightMenu()
+            Divider()
             Button("Pause All Transfers") {
                 model.pauseAll()
             }
@@ -133,12 +135,11 @@ private struct DriftCommands: Commands {
             .disabled(!model.canResumeAll)
 
             Button("Toggle HTTP Tunnel") {
-                let tunnel = TunnelService.shared
-                if !tunnel.enabled, tunnel.storedProfileText() == nil {
-                    model.tunnelSettingsRequest += 1
-                    openWindow(id: "settings")
-                } else {
-                    tunnel.enabled.toggle()
+                Task { @MainActor in
+                    await TunnelService.shared.toggleFromUserAction {
+                        model.tunnelSettingsRequest += 1
+                        openWindow(id: "settings")
+                    }
                 }
             }
             .applyShortcut(shortcuts.binding(for: .toggleTunnel))
@@ -184,6 +185,13 @@ final class DriftAppDelegate: NSObject, NSApplicationDelegate {
 
     private var shuttingDown = false
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        CompletionMonitor.shared.install()
+        if LaunchPresentation.shared.sheet != .welcome, AppSettings.shared.completionNotifications {
+            CompletionMonitor.shared.requestPermission()
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !AppSettings.shared.runInBackground
     }
@@ -205,7 +213,24 @@ final class DriftAppDelegate: NSObject, NSApplicationDelegate {
         // Finish saving engine state before allowing macOS to quit the app.
         shuttingDown = true
         Task { @MainActor in
-            await EmbeddedEngine.shared.stop()
+            do {
+                try await EmbeddedEngine.shared.checkpointBeforeQuit()
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Drift couldn’t save all changes."
+                alert.informativeText = "Cancel to check available space and permissions, then try quitting again. Quitting now may lose recent changes."
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Quit Anyway")
+                guard alert.runModal() == .alertSecondButtonReturn else {
+                    shuttingDown = false
+                    sender.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            }
+            if !(await EmbeddedEngine.shared.stop()) {
+                writeProbeLog("[engine] shutdown checkpoint incomplete")
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
