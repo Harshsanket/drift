@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Darwin
 import Foundation
+import IOKit
+import IOKit.usb
 import Network
 import SystemConfiguration
 
@@ -107,6 +109,59 @@ enum NetworkInterfaces {
             }
             return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
+    }
+
+    static let tetherKitURL = URL(string: "https://github.com/XiaoMiku01/TetherKit")!
+
+    private static let androidUSBVendorIDs: Set<Int> = [
+        0x18d1, // Google / Pixel / Nexus
+        0x04e8, // Samsung
+        0x2a70, // OnePlus
+        0x2717, // Xiaomi
+        0x2970, // Nothing
+        0x22b8, // Motorola
+        0x0fce, // Sony
+        0x1004, // LG
+        0x12d1, // Huawei
+        0x22d9, // Oppo / Realme
+        0x0b05, // Asus
+        0x0e8d, // MediaTek
+    ]
+
+    /// Inspects USB device registry for a connected Android phone so Connection
+    /// Booster can surface the TetherKit driver notice when no tether network
+    /// interface is active.
+    static func connectedAndroidUSBDeviceName() -> String? {
+        guard let matching = IOServiceMatching("IOUSBHostDevice") ?? IOServiceMatching("IOUSBDevice") else {
+            return nil
+        }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iterator)
+            }
+            let vendor = (IORegistryEntryCreateCFProperty(service, "idVendor" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.intValue
+            let product = IORegistryEntryCreateCFProperty(service, "USB Product Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+                ?? (IORegistryEntryCreateCFProperty(service, "kUSBProductString" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String)
+            if let vendor, androidUSBVendorIDs.contains(vendor) {
+                return product ?? "Android USB device"
+            }
+            if let product {
+                let lower = product.lowercased()
+                if lower.contains("android") || lower.contains("pixel") || lower.contains("galaxy")
+                    || lower.contains("oneplus") || lower.contains("xiaomi") || lower.contains("rndis") {
+                    return product
+                }
+            }
+        }
+        return nil
     }
 
     static func findNWInterface(named bsdName: String) async -> NWInterface? {

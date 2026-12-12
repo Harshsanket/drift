@@ -1,63 +1,131 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import CryptoKit
 import Foundation
+import IOKit
 import Security
 
+/// Encrypted local secret store backed by `~/Library/Application Support/Drift/`.
+/// Uses AES-GCM with `0600` file permissions so ad-hoc dev and release builds
+/// never trigger macOS legacy Keychain ACL prompts.
 enum Keychain {
-    private static let service = "com.drift.connection"
+    private static let lock = NSLock()
 
     static func setPassword(_ password: String, account: String) -> OSStatus {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            // Pin the classic file keychain explicitly; the password has to
-            // survive across builds and stay readable by `security`(1) for
-            // diagnostics.
-            kSecUseDataProtectionKeychain as String: false,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let data = Data(password.utf8)
-        let update: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        guard status == errSecItemNotFound else {
-            writeProbeLog("[keychain] update status=\(status)")
-            return status
+        lock.withLock {
+            var map = loadVaultLocked() ?? [:]
+            map[account] = password
+            return saveVaultLocked(map) ? errSecSuccess : errSecIO
         }
-        let addStatus = add(query: query, data: data)
-        writeProbeLog("[keychain] add status=\(addStatus)")
-        return addStatus
-    }
-
-    private static func add(query: [String: Any], data: Data) -> OSStatus {
-        var add = query
-        add[kSecValueData as String] = data
-        return SecItemAdd(add as CFDictionary, nil)
     }
 
     static func deletePassword(account: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecUseDataProtectionKeychain as String: false,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
+        lock.withLock {
+            guard var map = loadVaultLocked(), map.removeValue(forKey: account) != nil else { return }
+            _ = saveVaultLocked(map)
+        }
     }
 
     static func password(account: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecUseDataProtectionKeychain as String: false,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            writeProbeLog("[keychain] read status=\(status)")
+        lock.withLock {
+            loadVaultLocked()?[account]
+        }
+    }
+
+    // MARK: - Encrypted Vault
+
+    private static var supportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("Drift", isDirectory: true)
+    }
+
+    private static var vaultURL: URL {
+        supportDirectory.appendingPathComponent("secrets.vault", isDirectory: false)
+    }
+
+    private static var seedURL: URL {
+        supportDirectory.appendingPathComponent(".vault-key", isDirectory: false)
+    }
+
+    private static func ensureDirectoryLocked() -> Bool {
+        let dir = supportDirectory
+        do {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            return true
+        } catch {
+            writeProbeLog("[vault] mkdir failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private static func symmetricKeyLocked() -> SymmetricKey? {
+        guard ensureDirectoryLocked() else { return nil }
+        let fm = FileManager.default
+        let seed: Data
+        if let existing = try? Data(contentsOf: seedURL), existing.count == 32 {
+            seed = existing
+        } else {
+            var bytes = [UInt8](repeating: 0, count: 32)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+                return nil
+            }
+            seed = Data(bytes)
+            do {
+                try seed.write(to: seedURL, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: seedURL.path)
+            } catch {
+                writeProbeLog("[vault] seed write failed: \(error.localizedDescription)")
+                return nil
+            }
+        }
+
+        let context = "\(machineUUID())|\(getuid())|com.drift.vault.v1"
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: seed),
+            salt: Data("drift-secrets-salt".utf8),
+            info: Data(context.utf8),
+            outputByteCount: 32
+        )
+    }
+
+    private static func loadVaultLocked() -> [String: String]? {
+        guard FileManager.default.fileExists(atPath: vaultURL.path),
+              let combined = try? Data(contentsOf: vaultURL),
+              let key = symmetricKeyLocked(),
+              let box = try? AES.GCM.SealedBox(combined: combined),
+              let plaintext = try? AES.GCM.open(box, using: key),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
             return nil
         }
-        return String(data: data, encoding: .utf8)
+        return decoded
+    }
+
+    private static func saveVaultLocked(_ map: [String: String]) -> Bool {
+        guard let key = symmetricKeyLocked(),
+              let plaintext = try? JSONEncoder().encode(map),
+              let sealed = try? AES.GCM.seal(plaintext, using: key),
+              let combined = sealed.combined else {
+            return false
+        }
+        do {
+            try combined.write(to: vaultURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+            return true
+        } catch {
+            writeProbeLog("[vault] write failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private static func machineUUID() -> String {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard service != 0 else { return "local" }
+        defer { IOObjectRelease(service) }
+        let prop = IORegistryEntryCreateCFProperty(service, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)
+        return (prop?.takeRetainedValue() as? String) ?? "local"
     }
 }

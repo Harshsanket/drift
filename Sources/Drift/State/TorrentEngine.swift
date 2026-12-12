@@ -22,6 +22,7 @@ protocol TorrentEngine: Sendable {
     func toggleFirstLastPiecePriority(ids: [String])
     func setSuperSeeding(ids: [String], enabled: Bool)
     func setAutoManagement(ids: [String], enabled: Bool)
+    func setTorrentLimits(ids: [String], downloadBytesPerSec: Int, uploadBytesPerSec: Int)
 
     // Categories & tags (A2)
     func categories() -> [TorrentCategory]
@@ -89,6 +90,7 @@ extension TorrentEngine {
     func toggleFirstLastPiecePriority(ids: [String]) {}
     func setSuperSeeding(ids: [String], enabled: Bool) {}
     func setAutoManagement(ids: [String], enabled: Bool) {}
+    func setTorrentLimits(ids: [String], downloadBytesPerSec: Int, uploadBytesPerSec: Int) {}
 
     // Categories & tags
     func categories() -> [TorrentCategory] { [] }

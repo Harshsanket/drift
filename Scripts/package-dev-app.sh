@@ -21,6 +21,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses" "$APP/Contents
 cp "$BIN" "$APP/Contents/MacOS/Drift"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp Resources/MenuBarIcon.png "$APP/Contents/Resources/MenuBarIcon.png"
+cp Resources/MenuBarIcon@2x.png "$APP/Contents/Resources/MenuBarIcon@2x.png"
 cp LICENSE "$APP/Contents/Resources/Licenses/LICENSE"
 cp engine/licenses/* "$APP/Contents/Resources/Licenses/" 2>/dev/null || true
 if [[ -f "ThirdParty/partout/LICENSE" ]]; then
@@ -65,6 +67,12 @@ if [[ -d "$SPARKLE" ]]; then
 fi
 
 cp Support/Info.plist "$APP/Contents/Info.plist"
+if [[ -n "${DRIFT_TELEMETRY_URL:-}" ]]; then
+    plutil -insert DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
+fi
+if [[ -n "${DRIFT_SENTRY_DSN:-}" ]]; then
+    plutil -insert DriftSentryDSN -string "$DRIFT_SENTRY_DSN" "$APP/Contents/Info.plist"
+fi
 
 echo "Packaged $APP"
 

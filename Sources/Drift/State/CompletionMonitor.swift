@@ -11,6 +11,8 @@ final class CompletionMonitor {
 
     private var lastStatuses: [String: TorrentStatus] = [:]
     private var lastBadge = -1
+    private var lastDockProgressBucket = -1
+    private var lastDownloadingCount = 0
 
     func requestPermission() {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
@@ -29,19 +31,39 @@ final class CompletionMonitor {
     }
 
     private func updateBadge(_ torrents: [TorrentSummary]) {
-        let active = torrents.count { $0.status == .downloading }
-        guard active != lastBadge else { return }
+        let activeTorrents = torrents.filter { $0.status == .downloading }
+        let active = activeTorrents.count
+        let totalSize = activeTorrents.reduce(Int64(0)) { $0 + max(0, $1.size) }
+        let progress: Double
+        if active == 0 {
+            progress = 0
+        } else if totalSize > 0 {
+            let done = activeTorrents.reduce(0.0) { $0 + Double(max(0, $1.size)) * min(1, max(0, $1.progress)) }
+            progress = min(1, max(0, done / Double(totalSize)))
+        } else {
+            progress = min(1, max(0, activeTorrents.reduce(0.0) { $0 + $1.progress } / Double(active)))
+        }
+        let bucket = active > 0 ? Int((progress * 100).rounded()) : -1
+        guard active != lastBadge || bucket != lastDockProgressBucket else { return }
         lastBadge = active
+        lastDockProgressBucket = bucket
         let app = NSApplication.shared
-        guard let dockTile = app.dockTile as NSDockTile? else { return }
+        let dockTile = app.dockTile
         dockTile.badgeLabel = active > 0 ? String(active) : nil
-        writeProbeLog("[polish] dock badge -> \(active)")
+        if active > 0 {
+            dockTile.contentView = DockProgressIconView(progress: progress)
+        } else {
+            dockTile.contentView = nil
+        }
+        dockTile.display()
+        writeProbeLog("[polish] dock badge -> \(active) progress=\(bucket)%")
     }
 
     private func notifyCompletions(_ torrents: [TorrentSummary]) {
         let notifyEnabled = AppSettings.shared.completionNotifications
         let scriptEnabled = AppSettings.shared.runExternalProgramEnabled
         let scriptCommand = AppSettings.shared.externalProgramCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        var anyCompletedThisTick = false
 
         for torrent in torrents {
             let previous = lastStatuses[torrent.id]
@@ -49,6 +71,7 @@ final class CompletionMonitor {
             let wasIncomplete = previous.map { !$0.isDone } ?? false
             let nowComplete = torrent.status.isDone && torrent.progress >= 1
             guard wasIncomplete, nowComplete else { continue }
+            anyCompletedThisTick = true
             if notifyEnabled {
                 sendCompletion(torrent)
             }
@@ -56,10 +79,36 @@ final class CompletionMonitor {
                 Self.runExternalProgram(command: scriptCommand, torrent: torrent)
             }
         }
+        let downloadingNow = torrents.count { $0.status == .downloading || $0.status == .queued }
+        if anyCompletedThisTick, lastDownloadingCount > 0, downloadingNow == 0 {
+            performAllDownloadsCompleteAction()
+        }
+        lastDownloadingCount = downloadingNow
         // Drop entries for removed torrents.
         if lastStatuses.count > torrents.count + 32 {
             let ids = Set(torrents.map(\.id))
             lastStatuses = lastStatuses.filter { ids.contains($0.key) }
+        }
+    }
+
+    private func performAllDownloadsCompleteAction() {
+        let action = AppSettings.shared.onAllDownloadsComplete
+        guard action != .none else { return }
+        AppSettings.shared.onAllDownloadsComplete = .none
+        switch action {
+        case .none:
+            break
+        case .sleepMac:
+            writeProbeLog("[polish] all downloads complete -> sleep Mac")
+            Task.detached(priority: .utility) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+                proc.arguments = ["sleepnow"]
+                try? proc.run()
+            }
+        case .quitDrift:
+            writeProbeLog("[polish] all downloads complete -> quit Drift")
+            NSApp.terminate(nil)
         }
     }
 
@@ -107,5 +156,46 @@ final class CompletionMonitor {
             }
         }
         writeProbeLog("[polish] completion notify \(torrent.name)")
+    }
+}
+
+private final class DockProgressIconView: NSView {
+    private let progress: Double
+
+    init(progress: Double) {
+        self.progress = progress
+        super.init(frame: NSRect(x: 0, y: 0, width: 128, height: 128))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if let icon = NSApp.applicationIconImage {
+            icon.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+        let barHeight: CGFloat = 14
+        let insetX: CGFloat = 14
+        let barRect = NSRect(x: insetX, y: 12, width: bounds.width - insetX * 2, height: barHeight)
+        let trackPath = NSBezierPath(roundedRect: barRect, xRadius: barHeight / 2, yRadius: barHeight / 2)
+        NSColor.black.withAlphaComponent(0.72).setFill()
+        trackPath.fill()
+
+        NSColor.white.withAlphaComponent(0.28).setStroke()
+        trackPath.lineWidth = 1.5
+        trackPath.stroke()
+
+        let fillInset: CGFloat = 2.5
+        let maxFillWidth = barRect.width - fillInset * 2
+        let fillWidth = max(barHeight - fillInset * 2, maxFillWidth * CGFloat(min(1, max(0, progress))))
+        let fillRect = NSRect(
+            x: barRect.minX + fillInset,
+            y: barRect.minY + fillInset,
+            width: fillWidth,
+            height: barRect.height - fillInset * 2
+        )
+        let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: fillRect.height / 2, yRadius: fillRect.height / 2)
+        NSColor.systemBlue.setFill()
+        fillPath.fill()
     }
 }

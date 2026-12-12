@@ -11,6 +11,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case speed
     case rss
     case security
+    case shortcuts
     case advanced
     case about
 
@@ -25,6 +26,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .speed: "Speed"
         case .rss: "RSS"
         case .security: "Security"
+        case .shortcuts: "Shortcuts"
         case .advanced: "Advanced"
         case .about: "About"
         }
@@ -39,6 +41,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .speed: "gauge.with.needle"
         case .rss: "dot.radiowaves.up.forward"
         case .security: "lock.shield"
+        case .shortcuts: "command"
         case .advanced: "slider.horizontal.3"
         case .about: "info.circle"
         }
@@ -55,6 +58,7 @@ struct SettingsView: View {
     @Bindable private var tunnel = TunnelService.shared
     @State private var updates = UpdateService.shared
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     @State private var leecherText = ""
     @State private var playerText = ""
@@ -77,6 +81,8 @@ struct SettingsView: View {
     @State private var showingPeerRules = false
     @State private var showingBannedIPs = false
     @State private var showingManualProfile = false
+    @State private var confirmUninstall = false
+    @State private var isRecordingShortcut = false
     @State private var showingLicenses = ProcessInfo.processInfo.arguments.contains("--show-licenses")
     @State private var selectedTab: SettingsTab = SettingsView.initialTabFromArguments()
 
@@ -90,7 +96,6 @@ struct SettingsView: View {
     @State private var tunnelProfileFailed = false
     @State private var lastTunnelSettingsRequest = 0
 
-    private static let buyMeACoffeeURL = URL(string: "https://buymeacoffee.com/harshsanket")!
     private static let repositoryURL = URL(string: "https://github.com/Harshsanket/drift")!
     private static let issuesURL = URL(string: "https://github.com/Harshsanket/drift/issues")!
     private static let authorURL = URL(string: "https://github.com/harshsanket")!
@@ -126,6 +131,11 @@ struct SettingsView: View {
 
             ScrollViewReader { proxy in
                 tabContent
+                    .onChange(of: model.setupSettingsDestination, initial: true) { _, destination in
+                        guard let destination else { return }
+                        selectedTab = destination == .booster ? .speed : .security
+                        model.setupSettingsDestination = nil
+                    }
                     .onChange(of: model.searchSettingsRequest, initial: true) { _, request in
                         guard request != lastSearchSettingsRequest else { return }
                         lastSearchSettingsRequest = request
@@ -140,8 +150,20 @@ struct SettingsView: View {
                     }
             }
         }
-        .frame(minWidth: 640, idealWidth: 700, minHeight: 540, idealHeight: 700)
+        .frame(minWidth: 680, idealWidth: 740, minHeight: 540, idealHeight: 700)
         .preferredColorScheme(app.appearance.colorScheme)
+        .background {
+            if !showingTools && !showingLicenses && !showingManualProfile && !confirmUninstall && !isRecordingShortcut {
+                Button("") {
+                    dismissWindow(id: "settings")
+                }
+                .keyboardShortcut(.cancelAction)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
         .onAppear(perform: loadSavedSettings)
         .sheet(isPresented: $showingTools) {
             toolsAndPluginsSheet
@@ -162,34 +184,35 @@ struct SettingsView: View {
     }
 
     private var settingsTabStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(SettingsTab.allCases) { tab in
-                    let active = selectedTab == tab
-                    Button {
-                        selectedTab = tab
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: tab.systemImage)
-                                .font(.system(size: 14, weight: active ? .semibold : .regular))
-                            Text(tab.label)
-                                .font(.caption2.weight(active ? .semibold : .regular))
-                        }
-                        .foregroundStyle(active ? DesignSystem.Palette.accent : Color.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(active ? DesignSystem.Palette.accent.opacity(0.14) : Color.clear)
-                        )
+        HStack(spacing: 4) {
+            ForEach(SettingsTab.allCases) { tab in
+                let active = selectedTab == tab
+                Button {
+                    selectedTab = tab
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tab.systemImage)
+                            .font(.system(size: 18, weight: active ? .semibold : .regular))
+                        Text(tab.label)
+                            .font(.caption.weight(active ? .semibold : .regular))
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+                    .foregroundStyle(active ? DesignSystem.Palette.accent : Color.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(active ? DesignSystem.Palette.accent.opacity(0.14) : Color.clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
         .background(.bar)
     }
 
@@ -213,6 +236,8 @@ struct SettingsView: View {
                 RSSSettingsTab(model: model)
             case .security:
                 securityForm
+            case .shortcuts:
+                shortcutsForm
             case .advanced:
                 AdvancedSettingsTab(model: model)
             case .about:
@@ -245,12 +270,67 @@ struct SettingsView: View {
                 Text("New torrents start in this folder; the Add sheet remembers your last choice.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Toggle("Show menu bar status item", isOn: $app.showMenuBarItem)
                 Toggle("Notify when a download completes", isOn: $app.completionNotifications)
                 Toggle("Prevent idle sleep while transfers are active", isOn: $app.preventIdleSleep)
                 Text("While enabled and transfers are actively moving data, this Mac will not enter idle sleep automatically. Display sleep, Apple-menu Sleep, and closing your MacBook lid are not affected. This protection exists only while this app is running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Picker("On battery power", selection: $app.batteryAction) {
+                    ForEach(PowerSavingAction.allCases) { action in
+                        Text(action.label).tag(action)
+                    }
+                }
+                Picker("In macOS Low Power Mode", selection: $app.lowPowerAction) {
+                    ForEach(PowerSavingAction.allCases) { action in
+                        Text(action.label).tag(action)
+                    }
+                }
+                Text("By default, Drift does not pause or throttle transfers on battery or Low Power Mode.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("When all downloads finish", selection: $app.onAllDownloadsComplete) {
+                    ForEach(AllDownloadsCompleteAction.allCases) { action in
+                        Text(action.label).tag(action)
+                    }
+                }
+                Picker("Speed display unit", selection: $app.speedUnit) {
+                    ForEach(SpeedUnit.allCases) { unit in
+                        Text(unit.label).tag(unit)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settings.speed-unit")
+                Text("Switch all live and peak speeds between bytes per second (kB/s, MB/s) and bits per second (kbps, Mbps).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Background & Menu Bar") {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("Run Drift in background", isOn: $app.runInBackground)
+                    Text("Keep transfers, global shortcuts, and the menu bar active when windows are closed.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("Start automatically in background at login", isOn: Binding(
+                        get: { app.launchAtLogin },
+                        set: { app.setLaunchAtLogin($0) }
+                    ))
+                    Text("Automatically start Drift when your Mac boots or restarts.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let error = app.launchAtLoginError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                Picker("Menu bar behavior", selection: $app.menuBarBehavior) {
+                    ForEach(MenuBarBehavior.allCases) { behavior in
+                        Text(behavior.label).tag(behavior)
+                    }
+                }
             }
 
             Section("Behavior & Confirmations") {
@@ -346,10 +426,22 @@ struct SettingsView: View {
         .defaultScrollAnchor(.top)
     }
 
+    private var shortcutsForm: some View {
+        ShortcutsSettingsView(isRecordingAny: $isRecordingShortcut)
+    }
+
     private var aboutForm: some View {
         Form {
             Section("About") {
                 aboutSection
+            }
+
+            Section("Active Days") {
+                ActivityHeatmapView()
+            }
+
+            Section("Sharing") {
+                TelemetryPreferences()
             }
 
             Section("Engine & Core Dependencies") {
@@ -358,6 +450,29 @@ struct SettingsView: View {
 
             Section("Updates") {
                 updatesSection
+            }
+
+            Section("Uninstall") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Uninstall Drift")
+                        Text("Removes Drift.app, settings, encrypted vault, caches, and resume data. Downloaded files in your Downloads folder are kept.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 12)
+                    Button("Uninstall…", role: .destructive) {
+                        confirmUninstall = true
+                    }
+                }
+            }
+            .alert("Uninstall Drift?", isPresented: $confirmUninstall) {
+                Button("Uninstall & Wipe Data", role: .destructive) {
+                    AppUninstaller.performCompleteWipe()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This permanently deletes all Drift preferences, encrypted secrets, caches, logs, and moves Drift.app to the Trash. Your downloaded files will not be deleted.")
             }
 
             Section {
@@ -459,6 +574,14 @@ struct SettingsView: View {
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
                                         .background(Capsule().fill(.quaternary))
+                                    if plugin.updateAvailable {
+                                        Text("Update available")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                                    }
                                 }
                                 Text(plugin.summary)
                                     .font(.caption)
@@ -493,6 +616,9 @@ struct SettingsView: View {
         }
         .safeAreaInset(edge: .bottom) {
             HStack {
+                Button("Check for Updates") {
+                    Task { await PluginsManager.shared.checkForUpdates(force: true) }
+                }
                 Spacer()
                 Button("Done") { showingTools = false }
                     .keyboardShortcut(.defaultAction)
@@ -838,7 +964,7 @@ struct SettingsView: View {
         do {
             try await tunnel.saveProfile(draft)
             storedTunnelProfile = draft
-            tunnelProfileStatus = "Profile saved in Keychain."
+            tunnelProfileStatus = "Profile saved in encrypted vault."
             tunnelProfileFailed = false
             return true
         } catch {
@@ -976,7 +1102,7 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 10) {
-                aboutButton("Buy Me a Coffee", systemImage: "cup.and.saucer", url: Self.buyMeACoffeeURL)
+                aboutButton("Support", systemImage: "heart", url: DriftSupport.url)
                 aboutButton("Star on GitHub", systemImage: "star", url: Self.repositoryURL)
                 aboutButton("Report an Issue", systemImage: "ladybug", url: Self.issuesURL)
             }
@@ -1003,14 +1129,7 @@ struct SettingsView: View {
                 Text("Tunnel Core")
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("Partout 0.170.0 (WireGuard & OpenVPN)")
-                    .font(.callout.weight(.medium))
-            }
-            HStack {
-                Text("Software Updater")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("Sparkle 2.10.1")
+                Text("Partout 0.170.0")
                     .font(.callout.weight(.medium))
             }
             Divider().opacity(0.4)
@@ -1159,4 +1278,242 @@ struct SettingsView: View {
         }
     }
 
+}
+
+private struct ShortcutsSettingsView: View {
+    @Binding var isRecordingAny: Bool
+    @Bindable private var shortcuts = ShortcutSettings.shared
+    @Bindable private var app = AppSettings.shared
+    @State private var recordingAction: ShortcutAction?
+    @State private var monitor: Any?
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("Use shortcuts globally", isOn: $shortcuts.globalShortcutsEnabled)
+                        .disabled(!app.runInBackground)
+                    Text("Global shortcuts can only be used when Drift is allowed to run in the background (Settings → General → Run Drift in background).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Essential Shortcuts") {
+                ForEach(ShortcutAction.allCases) { action in
+                    HStack(spacing: 12) {
+                        Text(action.label)
+                        Spacer()
+                        let isRecording = recordingAction == action
+                        let binding = shortcuts.binding(for: action)
+                        let tokens = binding?.threeSlotTokens ?? ["", "", ""]
+                        Button {
+                            if isRecording {
+                                stopRecording()
+                            } else {
+                                startRecording(for: action)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isRecording {
+                                    Text("Press shortcut…")
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 136, height: 26)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(Color.accentColor.opacity(0.14))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                                        )
+                                } else {
+                                    ForEach(0..<3, id: \.self) { index in
+                                        if index > 0 {
+                                            Text("+")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(tokens[index])
+                                            .font(.system(.callout, design: .rounded).weight(.medium))
+                                            .foregroundStyle(tokens[index].isEmpty ? .tertiary : .primary)
+                                            .frame(width: 34, height: 26)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    .fill(tokens[index].isEmpty
+                                                          ? Color.secondary.opacity(0.06)
+                                                          : Color.secondary.opacity(0.16))
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    .strokeBorder(Color.secondary.opacity(tokens[index].isEmpty ? 0.16 : 0.3), lineWidth: 1)
+                                            )
+                                    }
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if shortcuts.binding(for: action) != nil {
+                            Button {
+                                if isRecording { stopRecording() }
+                                shortcuts.setBinding(nil, for: action)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Clear shortcut")
+                        }
+                    }
+                }
+            }
+
+            Section {
+                HStack {
+                    Text("Click a shortcut and press 1–2 modifiers + 1 key (3 keys max). Press Esc to cancel.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reset Defaults") {
+                        stopRecording()
+                        shortcuts.resetAll()
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .defaultScrollAnchor(.top)
+        .onDisappear { stopRecording() }
+    }
+
+    private func startRecording(for action: ShortcutAction) {
+        stopRecording()
+        recordingAction = action
+        isRecordingAny = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { // Esc
+                stopRecording()
+                return nil
+            }
+            if event.keyCode == 51 || event.keyCode == 117 { // Delete / Forward Delete
+                shortcuts.setBinding(nil, for: action)
+                stopRecording()
+                return nil
+            }
+            if let binding = KeyBinding(event: event) {
+                shortcuts.setBinding(binding, for: action)
+                stopRecording()
+                return nil
+            }
+            NSSound.beep()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        recordingAction = nil
+        isRecordingAny = false
+    }
+}
+
+private struct ActivityHeatmapView: View {
+    @Bindable private var tracker = ActivityTracker.shared
+    @State private var range: ActivityTracker.HeatmapRange = .year
+    @State private var gridWidth: CGFloat = 0
+
+    var body: some View {
+        let weekCount = ActivityTracker.weekColumnsFit(width: gridWidth, spacing: 2, targetBox: 11)
+        let dayCount = ActivityTracker.dayBoxesFit(width: gridWidth, spacing: 3, targetBox: 16)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("\(tracker.totalActiveDays) active \(tracker.totalActiveDays == 1 ? "day" : "days")")
+                    .font(.headline)
+                Text("· Streak: \(tracker.currentStreak) \(tracker.currentStreak == 1 ? "day" : "days")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("Range", selection: $range) {
+                    ForEach(ActivityTracker.HeatmapRange.allCases) { option in
+                        Text(option.rawValue).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 130)
+            }
+
+            Group {
+                if range == .year {
+                    let columns = tracker.weeks(weekCount: weekCount)
+                    HStack(spacing: 2) {
+                        ForEach(Array(columns.enumerated()), id: \.offset) { _, week in
+                            VStack(spacing: 2) {
+                                ForEach(week) { entry in
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .fill(color(for: entry.level))
+                                        .frame(maxWidth: .infinity)
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .help(tooltip(for: entry))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let days = tracker.monthDays(dayCount: dayCount)
+                    HStack(spacing: 3) {
+                        ForEach(days) { entry in
+                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                .fill(color(for: entry.level))
+                                .frame(maxWidth: .infinity)
+                                .aspectRatio(1, contentMode: .fit)
+                                .help(tooltip(for: entry))
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
+
+            HStack(spacing: 6) {
+                Text("Less").font(.caption2).foregroundStyle(.secondary)
+                ForEach(0..<5, id: \.self) { level in
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(color(for: level))
+                        .frame(width: 10, height: 10)
+                }
+                Text("More").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Text(range == .year ? "Last \(weekCount) weeks" : "Last \(dayCount) days")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func color(for level: Int) -> Color {
+        switch level {
+        case 0: Color.secondary.opacity(0.16)
+        case 1: Color.green.opacity(0.32)
+        case 2: Color.green.opacity(0.54)
+        case 3: Color.green.opacity(0.76)
+        default: Color.green
+        }
+    }
+
+    private func tooltip(for entry: ActivityTracker.DayEntry) -> String {
+        let dateStr = entry.date.formatted(date: .abbreviated, time: .omitted)
+        if entry.seconds == 0 {
+            return "\(dateStr): No activity"
+        }
+        let mins = max(1, entry.seconds / 60)
+        return "\(dateStr): \(mins) min active"
+    }
 }

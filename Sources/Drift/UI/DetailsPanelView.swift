@@ -9,17 +9,27 @@ struct DetailsPanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: DesignSystem.Spacing.sm) {
-                Text(model.selectedTorrent?.name ?? "No selection")
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(model.selectedTorrent == nil ? .tertiary : .primary)
-
-                if model.selectedIDs.count > 1 {
-                    Text("· \(model.selectedIDs.count) selected")
-                        .foregroundStyle(.secondary)
+                if let torrent = model.selectedTorrent {
+                    Circle()
+                        .fill(torrent.status.tint)
+                        .frame(width: 7, height: 7)
                 }
 
-                Spacer()
+                MarqueeTitle(
+                    text: model.selectedTorrent?.name ?? "No selection",
+                    isPlaceholder: model.selectedTorrent == nil
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if model.selectedIDs.count > 1 {
+                    Text("\(model.selectedIDs.count) selected")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(.quaternary))
+                        .fixedSize()
+                }
 
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: DesignSystem.Spacing.xs) {
@@ -44,7 +54,7 @@ struct DetailsPanelView: View {
             }
             .padding(.bottom, DesignSystem.Spacing.sm)
 
-            HStack(spacing: DesignSystem.Spacing.sm) {
+            HStack(spacing: 6) {
                 ForEach(DetailTab.allCases) { tab in
                     pill(tab)
                 }
@@ -62,33 +72,55 @@ struct DetailsPanelView: View {
     private func pill(_ tab: DetailTab) -> some View {
         let active = model.selectedTab == tab
         let enabled = model.selectedTorrent != nil
+        let badgeCount = tabBadgeCount(for: tab)
 
         return Button {
             model.selectedTab = tab
         } label: {
-            Text(tab.label)
-                .font(.callout)
-                .padding(.horizontal, DesignSystem.Spacing.md)
-                .padding(.vertical, DesignSystem.Spacing.xs)
-                .background {
-                    if active {
-                        Capsule(style: .continuous)
-                            .fill(Color.accentColor.opacity(0.16))
-                    } else {
-                        Capsule(style: .continuous)
-                            .fill(.quaternary)
-                    }
+            HStack(spacing: 5) {
+                Image(systemName: tab.systemImage)
+                    .font(.caption)
+                Text(tab.label)
+                    .font(.callout.weight(active ? .semibold : .regular))
+                if let badgeCount {
+                    Text("\(badgeCount)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(active ? AnyShapeStyle(DesignSystem.Palette.accent) : AnyShapeStyle(.tertiary))
                 }
-                .foregroundStyle(
-                    active ? AnyShapeStyle(DesignSystem.Palette.accent) : AnyShapeStyle(.secondary)
-                )
-                .contentShape(Capsule(style: .continuous))
+            }
+            .padding(.horizontal, DesignSystem.Spacing.md)
+            .padding(.vertical, 5)
+            .background {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(active ? DesignSystem.Palette.accent.opacity(0.16) : Color.primary.opacity(0.05))
+            }
+            .overlay {
+                if active {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(DesignSystem.Palette.accent.opacity(0.35), lineWidth: DesignSystem.Metrics.hairline)
+                }
+            }
+            .foregroundStyle(
+                active ? AnyShapeStyle(DesignSystem.Palette.accent) : AnyShapeStyle(.secondary)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .help(tab.label)
         .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func tabBadgeCount(for tab: DetailTab) -> Int? {
+        guard let details = model.selectedDetails else { return nil }
+        switch tab {
+        case .general: return nil
+        case .trackers: return details.trackers.count
+        case .peers: return details.peers.count
+        case .sources: return details.webSeeds.count
+        case .files: return details.files.count
+        }
     }
 
     private var removalMenu: some View {
@@ -132,7 +164,6 @@ struct DetailsPanelView: View {
     private var canBoost: Bool {
         guard model.selectedIDs.count == 1,
               let torrent = model.selectedTorrent,
-              BoosterSettings.shared.enabled,
               model.isConnected,
               boostTask == nil
         else { return false }
@@ -140,17 +171,17 @@ struct DetailsPanelView: View {
     }
 
     private var boostHelp: String {
-        if !BoosterSettings.shared.enabled {
-            return "Connection Booster is off in Settings"
-        }
         guard let torrent = model.selectedTorrent else {
             return "Select a torrent to boost"
         }
         if model.selectedIDs.count > 1 { return "Select a single torrent to boost" }
         if !model.isConnected { return "Not connected" }
         if boostTask != nil { return "Boosting…" }
+        if !BoosterSettings.shared.enabled {
+            return "Connection Booster is off — click to enable and configure"
+        }
         guard let info = downloads.eligibility(for: torrent.id), info.boostable else {
-            return "Boost with Connection Booster (choose a mirror URL)"
+            return "No web seed URL yet — click to enter a mirror URL"
         }
         return "Boost with Connection Booster (\(info.webSeedCount) web seeds)"
     }
@@ -236,6 +267,65 @@ struct DetailsPanelView: View {
         case .files:
             FilesTabView(rows: details.files) { row, priority in
                 model.setFilePriority(file: row, priority: priority)
+            }
+        }
+    }
+}
+
+private struct MarqueeTitle: View {
+    let text: String
+    let isPlaceholder: Bool
+
+    @State private var containerWidth: CGFloat = 0
+    @State private var textWidth: CGFloat = 0
+    @State private var offset: CGFloat = 0
+
+    private var overflow: CGFloat {
+        max(0, textWidth - containerWidth)
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Text(text)
+                    .font(.headline)
+                    .foregroundStyle(isPlaceholder ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(
+                        GeometryReader { textGeo in
+                            Color.clear
+                                .onAppear { textWidth = textGeo.size.width }
+                                .onChange(of: textGeo.size.width) { _, w in textWidth = w }
+                                .onChange(of: text) { _, _ in textWidth = textGeo.size.width }
+                        }
+                    )
+                    .offset(x: offset)
+            }
+            .frame(width: proxy.size.width, alignment: .leading)
+            .clipped()
+            .onAppear { containerWidth = proxy.size.width }
+            .onChange(of: proxy.size.width) { _, w in containerWidth = w }
+        }
+        .frame(height: 20)
+        .help(text)
+        .task(id: "\(text)|\(Int(containerWidth))|\(Int(textWidth))") {
+            offset = 0
+            let travel = overflow
+            guard travel > 4 else { return }
+            let duration = min(8.0, max(2.0, Double(travel) / 40.0))
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1.2))
+                guard !Task.isCancelled else { break }
+                withAnimation(.easeInOut(duration: duration)) {
+                    offset = -travel
+                }
+                try? await Task.sleep(for: .seconds(duration + 1.2))
+                guard !Task.isCancelled else { break }
+                withAnimation(.easeInOut(duration: duration)) {
+                    offset = 0
+                }
+                try? await Task.sleep(for: .seconds(duration))
             }
         }
     }

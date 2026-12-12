@@ -45,6 +45,12 @@ fi
 if [[ -f "Resources/AppIcon.icns" ]]; then
     cp "Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 fi
+if [[ -f "Resources/MenuBarIcon.png" ]]; then
+    cp "Resources/MenuBarIcon.png" "$APP/Contents/Resources/MenuBarIcon.png"
+fi
+if [[ -f "Resources/MenuBarIcon@2x.png" ]]; then
+    cp "Resources/MenuBarIcon@2x.png" "$APP/Contents/Resources/MenuBarIcon@2x.png"
+fi
 cp "$BIN" "$APP/Contents/MacOS/Drift"
 ENGINE="engine/build/drift-engine"
 if [[ -f "$ENGINE" ]]; then

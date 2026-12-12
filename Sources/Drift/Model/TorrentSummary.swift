@@ -28,6 +28,8 @@ struct TorrentSummary: Identifiable, Equatable {
     var firstLastPiecePriority: Bool = false
     var superSeeding: Bool = false
     var autoManaged: Bool = true
+    var downloadLimit: Int = 0
+    var uploadLimit: Int = 0
 
     var etaSortKey: TimeInterval { eta ?? .infinity }
     var categorySortKey: String { category ?? "" }

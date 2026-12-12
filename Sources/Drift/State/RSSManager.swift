@@ -513,6 +513,7 @@ final class RSSManager {
         guard let url = URL(string: feed.url) else {
             feeds[idx].lastError = "Invalid feed URL"
             saveState()
+            DriftTelemetry.shared.diagnostic("rss_invalid_url")
             return
         }
 
@@ -554,6 +555,9 @@ final class RSSManager {
             }
             merged.removeAll()
         } catch {
+            let nsError = error as NSError
+            let metricKey = nsError.domain == "Drift.RSS" ? "http_status" : "error_code"
+            DriftTelemetry.shared.diagnostic("rss_fetch_failed", metrics: [metricKey: Double(nsError.code)])
             if let currentIdx = feeds.firstIndex(where: { $0.id == id }) {
                 feeds[currentIdx].lastError = error.localizedDescription
                 saveState()

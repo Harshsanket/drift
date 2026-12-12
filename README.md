@@ -6,7 +6,7 @@
 </p>
 
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
-![Version 3.0.2](https://img.shields.io/badge/version-3.0.2-blue)
+![Version 3.1.0](https://img.shields.io/badge/version-3.1.0-blue)
 
 ## Screenshots
 
@@ -24,7 +24,7 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-**Status: beta (v3.0.2).** It is in active development; expect rough edges
+**Status: beta (v3.1.0).** It is in active development; expect rough edges
 and please report anything odd via [Issues](https://github.com/Harshsanket/drift/issues).
 
 ## Features
@@ -34,26 +34,35 @@ and please report anything odd via [Issues](https://github.com/Harshsanket/drift
   server, or separate install.
 - **Full engine & protocol settings** — tabbed Settings (`General`,
   `Downloads`, `Connection`, `BitTorrent`, `Speed`, `RSS`, `Security`,
-  `Advanced`, `About`) with live `settings_pack` synchronization: listen and
-  outgoing network interface binding, TCP/uTP protocol mode, UPnP/NAT-PMP,
-  SOCKS4/SOCKS5/HTTP proxy with authentication, IP blocklist filtering,
-  DHT/LSD/PeX, encryption mode, anonymous mode, queueing and seeding
-  ratio/time limits, disk preallocation, incomplete temp folder/extension,
-  and AIO/hashing/buffer tuning.
-- **Torrent list** — live status sidebar (All, Downloading, Seeding,
-  Completed, Stopped, Queued, Stalled, Error) with counts, plus name,
-  status, progress, size and per-torrent speeds; text filter box.
-- **Details dock** — General, Trackers, Peers, Sources and Files tabs in a
-  collapsible bottom dock, with the selected torrent's piece map in the
-  status bar; per-file download priorities; add/edit/remove trackers and
-  web seeds, reannounce; quick Boost, Remove, Delete Files and Finder
+  `Shortcuts`, `Advanced`, `About`; press `Esc` to close) with live
+  `settings_pack` synchronization: listen and outgoing network interface
+  binding, TCP/uTP protocol mode, UPnP/NAT-PMP, SOCKS4/SOCKS5/HTTP proxy
+  with authentication, IP blocklist filtering, DHT/LSD/PeX, encryption
+  mode, anonymous mode, queueing and seeding ratio/time limits, disk
+  preallocation, incomplete temp folder/extension, AIO/hashing/buffer tuning,
+  and Bytes (`kB/s`, `MB/s`) vs Bits (`kbps`, `Mbps`) speed units.
+- **Torrent list** — clean essential default columns with status sidebar
+  (All, Downloading, Seeding, Completed, Stopped, Queued, Stalled, Error),
+  counts, text filter box, per-torrent **schedules**, per-torrent **speed
+  limits**, and corrupted data cleanup options.
+- **Context-aware bottom dock & expanded Details UI** — adaptive floating
+  bottom dock showing cycling active download names and progress, Search
+  `Clear` / RSS `Refresh` controls, conditional Shield indicator,
+  alternative-speed turtle toggle with live limit tooltip, and
+  active-colored upload/download arrows. Expanding the dock opens a
+  marquee-titled inspector with **General** (progress strip + Transfer and
+  Information cards), **Trackers**, **Peers**, **HTTP Sources**, and
+  **Content** sections; per-file download priorities; add/edit/remove
+  trackers and web seeds, reannounce; Boost, Finder reveal, and removal
   actions.
 - **Manage torrents** — start / stop / force start / recheck / queue to
-  top, up, down, bottom; rename; remove (optionally delete files).
+  top, up, down, bottom; rename; remove (optionally delete files or delete
+  corrupted data).
 - **Torrent Creator** — build `.torrent` files from local files or folders
   with custom piece sizes, trackers, web seeds, comments, and private flag.
 - Add via **magnet link, URL or .torrent file** (drag & drop; large file
-  guard), with a configurable default save destination.
+  guard), plus a floating **Quick-Add** popup (via global shortcut) that
+  automatically pastes magnet/URLs from your clipboard.
 - **Watched folders** — monitor local folders for `.torrent` files to
   auto-add with per-folder save path, category, tags, auto-start, and
   delete-after-add options.
@@ -67,13 +76,12 @@ and please report anything odd via [Issues](https://github.com/Harshsanket/drift
 - **Speed control, scheduler & speed test** — global and alternative
   transfer profiles, scheduled speed-limit windows by time and weekday,
   network interface selection, and a built-in speed test.
-- **WireGuard tunnel & Privacy Shield** — optional per-app HTTP tunnel
-  powered by Partout through a privileged helper, with a live header Privacy
-  Shield popover and IP leak check. It covers external search, HTTP torrent
-  adds, Booster downloads, and GitHub release checks. Covered requests fail
-  if the enabled tunnel is unavailable. Local destinations, torrent peers,
-  and DNS use the host network. Signed Sparkle updates are available when
-  the tunnel is off. Paste a WireGuard `.conf` in Settings.
+- **WireGuard tunnel & Privacy Shield** — 1-click ON/OFF Privacy Shield in
+  the top bar (routes HTTP external search, torrent URL adds, Booster
+  downloads, and update checks by default when active), upfront setup and
+  profile prerequisite detection, and fixed helper startup handling. Local
+  destinations, torrent peers, and DNS use the host network. Paste or import
+  a WireGuard `.conf` in Settings.
 - **Peer Protection** — qBEE-style anti-leech: flags known leecher
   clients (Xunlei, Thunder, QQ, Baidu, Xfplay, DLBT, offline downloaders…),
   media players parked in the swarm, and peers that connect but never move
@@ -83,26 +91,32 @@ and please report anything odd via [Issues](https://github.com/Harshsanket/drift
   the embedded engine.
 - **Connection Booster & mirror discovery** — fetches missing pieces over
   parallel HTTP byte ranges for BitTorrent v1 and hybrid torrents with
-  pieces up to 16 MiB. Drift verifies each piece before handing it to
-  libtorrent for storage, while the torrent keeps its existing run state.
-  Drift can use BEP 19 web seeds, automatically discovered HTTP mirrors, or
-  a user-supplied HTTP(S) mirror. Boost tasks and direct downloads live in
-  the Downloads window.
-- **Search & plugins** — queries **Jackett or Prowlarr** natively (base URL
-  + Keychain API key) and feeds results straight into the built-in engine,
-  alongside a built-in plugin manager for tracker sync, IP blocklist
-  updates, and external indexer bridging.
-- **Statistics pane**, **dock badge** for active downloads, **independent
-  internet reachability monitoring**, and **notifications when a download
-  completes**.
-- **Menu bar status item** with quick peek and controls, optional.
-- **Power conscious** — optional "prevent idle sleep while transfers are
-  active" toggle; the app is designed to stay out of the way when hidden.
-- **Appearances** — System, Light and Dark themes with refined window
-  transparency.
-- **In-app updates** with Sparkle. Use **Settings → About → Check for Updates**
-  to download, verify, install, and relaunch from within Drift. You can also
-  enable automatic checks.
+  pieces up to 16 MiB. Clicking **Boost** prompts for a web seed / mirror
+  URL or guides enabling Booster if requirements aren't met, with USB phone
+  tether and Android **TetherKit** guidance. Boost tasks and direct
+  downloads live in the Downloads window.
+- **Search & live-synced plugins** — queries **Jackett or Prowlarr**
+  natively (with proper `+` and source URI query encoding) and feeds
+  results straight into the engine, alongside a built-in plugin manager for
+  trackers sync and IP blocklist updates with periodic GitHub update checks
+  and in-app sync notifications.
+- **Statistics & Activity heatmaps** — equal-sized Network & Protocol and
+  Internet Speed Test cards, live transfer speed chart, Transfer totals,
+  Torrents & Disk I/O, and GitHub-style **Active Days** and **Download
+  Activity** heatmaps with uncapped layout-fit **Month / Year** toggles.
+- **Background mode, Menu Bar & Global Shortcuts** — optional run in
+  background and launch at login, 3-state Menu Bar item behavior with
+  dedicated transparent icon and per-file controls, customizable up-to-3-key
+  keyboard shortcuts (with optional global hotkey mode), and explicit
+  opt-in **Battery / Low Power Mode** policies.
+- **Encrypted local vault & privacy-first opt-in telemetry** — stores local
+  secrets in an app-folder encrypted vault (`DriftVault`) without repeated
+  macOS Keychain prompts; separate opt-in toggles in **Setup** and
+  **Settings → About → Sharing** for anonymous usage metrics (session
+  duration & transfer totals) and crash/diagnostic reports (Sentry, Apple
+  MetricKit, engine stability, and tunnel failures), with full **Uninstall &
+  Wipe Data** in About.
+- **In-app updates** with Sparkle (`Settings → About → Check for Updates`).
 
 ## How it works
 
@@ -129,16 +143,20 @@ and please report anything odd via [Issues](https://github.com/Harshsanket/drift
 - **TunnelService** drives `drift-tunnel-helper`, a root daemon that owns
   the utun and exposes a loopback-only HTTP relay; Partout handles WireGuard,
   and **InternetReachability** monitors host connectivity independently.
-- The WireGuard profile and search API key are stored in the **macOS
-  keychain**.
+- **GlobalHotkeyManager**, **ShortcutSettings**, **TorrentScheduleStore**,
+  **ActivityTracker**, and **AppUninstaller** manage global/in-app
+  shortcuts, torrent active windows, local heatmaps, and full app removal.
+- Sensitive profiles and search keys live in Drift's encrypted local vault
+  (`DriftVault`), with opt-in anonymous telemetry routed via **DriftTelemetry**
+  and **Sentry** (`sentry-cocoa`).
 - `UpdateChecker` polls the repository's GitHub releases; Sparkle-backed
   `UpdateService` verifies EdDSA signatures when an appcast feed is
   configured.
 
 ## Third-party packages
 
-Both dependencies are pinned exactly in `Package.swift` for reproducible
-release builds and refreshed with `swift package update`.
+All three dependencies are pinned in `Package.swift` and `Package.resolved`
+for reproducible release builds and refreshed with `swift package update`.
 
 - **[Partout](https://github.com/partout-io/partout)** (GPL-3.0, `0.170.0`) — the
   WireGuard tunnel core and the prebuilt `PartoutNative` framework used by
@@ -146,16 +164,18 @@ release builds and refreshed with `swift package update`.
 - **[Sparkle](https://github.com/sparkle-project/Sparkle)** (MIT, `2.10.1`) —
   Shows the update prompt and verifies the download with EdDSA before
   installing it and relaunching Drift.
+- **[Sentry Cocoa](https://github.com/getsentry/sentry-cocoa)** (MIT, `9.37.0`) —
+  Powers optional opt-in crash diagnostics and MetricKit forwarding (with
+  path/PII scrubbing enabled).
 
 The embedded engine also uses **libtorrent 2.1.3** (BSD-3-Clause),
 **Boost** (BSL-1.0) and **OpenSSL 3** (Apache-2.0); attribution ships in
 `engine/licenses/` and inside the app bundle. The Drift app itself uses
-Foundation, SwiftUI, AppKit, URLSession and the two packages above.
+Foundation, SwiftUI, AppKit, URLSession, MetricKit, and the packages above.
 
 ## Requirements
 
 - macOS 26 (Tahoe) or later, Apple Silicon (ARM64)
-- Nothing else — the engine is in the app.
 - For the optional tunnel: a WireGuard profile and admin approval to start
   the privileged helper
 
@@ -163,7 +183,7 @@ Foundation, SwiftUI, AppKit, URLSession and the two packages above.
 
 ### 1. Grab a release build (embedded mode)
 
-`Drift-3.0.2-arm64.dmg` or the matching `Drift-3.0.2-arm64.zip` is available from
+`Drift-3.1.0-arm64.dmg` or the matching `Drift-3.1.0-arm64.zip` is available from
 the [Releases](https://github.com/Harshsanket/drift/releases) page. Open
 the DMG and drag Drift to Applications (or unzip and move `Drift.app`).
 
@@ -172,8 +192,10 @@ block it: open **System Settings → Privacy & Security → Open Anyway**, or
 run `xattr -dr com.apple.quarantine /Applications/Drift.app`. Only do this
 for a DMG from Drift's official Releases page.
 
-That is the whole setup for embedded mode. Downloads live in
-`~/Downloads` or the destination you pick in the Add sheet.
+Drift opens with a multi-step Setup Guide for your download folder, appearance,
+macOS permissions & background options, optional Connection Booster,
+recommended plugins, and separated opt-in sharing preferences. Downloads
+default to `~/Downloads`. Reopen the guide from **Help → Setup Guide**.
 
 ### Update an existing installation
 
@@ -181,8 +203,7 @@ In Drift 3.0.2 or later, go to **Settings → About → Check for Updates**.
 When Sparkle offers an update, choose **Install Update**, then **Install and
 Relaunch**. If Drift's HTTP tunnel is enabled, turn it off before checking.
 
-For 3.0.1, use the **Update Now** option on the signed update prompt when it
-appears, or install the latest DMG from the Releases page.
+For earlier versions, install the latest DMG from the Releases page.
 
 ### 2. Build from source
 
@@ -200,10 +221,20 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.0.2-arm64.dmg
-# → dist/Drift-3.0.2-arm64.zip
+# → dist/Drift-3.1.0-arm64.dmg
+# → dist/Drift-3.1.0-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
+
+Set `DRIFT_TELEMETRY_URL` and/or `DRIFT_SENTRY_DSN` when running
+`package-dmg.sh` or `package-dev-app.sh` to enable opt-in telemetry endpoints.
+Usage details and crash diagnostics are each opt-in under **Settings →
+About → Sharing** (with full disclosure under **About Telemetry & Privacy…**).
+**Help → Report a Bug** can export a report locally or send feedback when
+configured. Release packaging keeps matching debug symbols under
+`dist/symbols/<version>-<build>/`.
+
+For usage analytics deployment, see [the telemetry relay](telemetry/README.md).
 
 Run the unit suite with `swift test --arch arm64`.
 
@@ -249,6 +280,7 @@ The embedded engine in `engine/` is licensed separately under
 - **OpenSSL 3** — Apache License 2.0
 - **Partout** — GPL-3.0 (tunnel helper)
 - **Sparkle** — MIT
+- **Sentry Cocoa** — MIT
 
 Full engine license texts ship in [`engine/licenses/`](engine/licenses) and
 inside the app at `Drift.app/Contents/Resources/ThirdPartyLicenses/`. Source:

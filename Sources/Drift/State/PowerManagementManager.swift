@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
+import IOKit.ps
 import IOKit.pwr_mgt
 import os
 
@@ -37,6 +38,14 @@ final class PowerManagementManager {
     private var lastActiveObservation: Date?
     private var lastObservation: Date?
     private var watchTask: Task<Void, Never>?
+    private var autoPausedIDs: [String] = []
+    private var isPowerPaused = false
+    private var isPowerThrottled = false
+
+    var activeTorrentIDs: (() -> [String])?
+    var pauseTorrents: (([String]) -> Void)?
+    var resumeTorrents: (([String]) -> Void)?
+    var setThrottle: ((Bool) -> Void)?
 
     static let acquireThreshold = 2
     static let inactivityRelease: TimeInterval = 30
@@ -45,6 +54,13 @@ final class PowerManagementManager {
 
     init(assertion: IOPMAssertionManaging = SystemIOPMAssertion()) {
         self.assertion = assertion
+        NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.evaluatePowerAction() }
+        }
     }
 
     var isEnabled: Bool { AppSettings.shared.preventIdleSleep }
@@ -53,11 +69,14 @@ final class PowerManagementManager {
 
     func settingsChanged() {
         writeProbeLog("[power] prevention=\(isEnabled ? "on" : "off")")
-        if isEnabled {
+        let powerActionActive = AppSettings.shared.batteryAction != .off || AppSettings.shared.lowPowerAction != .off
+        if isEnabled || powerActionActive {
             startWatch()
         } else {
             watchTask?.cancel()
             watchTask = nil
+        }
+        if !isEnabled {
             release(reason: "disabled")
             armed = false
             consecutiveActive = 0
@@ -65,6 +84,7 @@ final class PowerManagementManager {
             lastObservation = nil
         }
         evaluate()
+        evaluatePowerAction()
     }
 
     func noteObservation(active: Bool, now: Date = .now) {
@@ -125,7 +145,61 @@ final class PowerManagementManager {
                 try? await Task.sleep(for: .seconds(Self.watchInterval))
                 if Task.isCancelled { return }
                 self?.evaluate()
+                self?.evaluatePowerAction()
             }
         }
+    }
+
+    func evaluatePowerAction() {
+        let batteryMode = Self.isOnBatteryPower() ? AppSettings.shared.batteryAction : .off
+        let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled ? AppSettings.shared.lowPowerAction : .off
+        let effective: PowerSavingAction
+        if batteryMode == .pause || lowPowerMode == .pause {
+            effective = .pause
+        } else if batteryMode == .throttle || lowPowerMode == .throttle {
+            effective = .throttle
+        } else {
+            effective = .off
+        }
+
+        // Handle throttle state
+        let wantsThrottle = (effective == .throttle)
+        if wantsThrottle && !isPowerThrottled {
+            isPowerThrottled = true
+            setThrottle?(true)
+            writeProbeLog("[power] auto-throttled")
+        } else if !wantsThrottle && isPowerThrottled {
+            isPowerThrottled = false
+            setThrottle?(false)
+            writeProbeLog("[power] auto-unthrottled")
+        }
+
+        // Handle pause state
+        let wantsPause = (effective == .pause)
+        if wantsPause && !isPowerPaused {
+            let ids = activeTorrentIDs?() ?? []
+            isPowerPaused = true
+            if !ids.isEmpty {
+                autoPausedIDs = ids
+                pauseTorrents?(ids)
+                writeProbeLog("[power] auto-paused \(ids.count) torrents")
+            }
+        } else if !wantsPause && isPowerPaused {
+            isPowerPaused = false
+            let toResume = autoPausedIDs
+            autoPausedIDs = []
+            if !toResume.isEmpty {
+                resumeTorrents?(toResume)
+                writeProbeLog("[power] auto-resumed \(toResume.count) torrents")
+            }
+        }
+    }
+
+    private static func isOnBatteryPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sourceType = IOPSGetProvidingPowerSourceType(info)?.takeRetainedValue() as String? else {
+            return false
+        }
+        return sourceType == kIOPSBatteryPowerValue
     }
 }

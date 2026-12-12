@@ -46,7 +46,7 @@ final class ExternalSearchSettings {
             switch self {
             case .invalidURL: "Enter a valid HTTP or HTTPS provider URL."
             case .missingKey: "Enter the provider’s API key."
-            case .credentialStore: "Couldn’t save the API key to Keychain. Your saved connection was kept."
+            case .credentialStore: "Couldn’t save the API key to the encrypted vault. Your saved connection was kept."
             }
         }
     }

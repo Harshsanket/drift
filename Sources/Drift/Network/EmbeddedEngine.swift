@@ -262,7 +262,9 @@ final class EmbeddedStore: @unchecked Sendable {
             sequential: bool(json["sequential"]),
             firstLastPiecePriority: bool(json["firstLastPiecePriority"]),
             superSeeding: bool(json["superSeeding"]),
-            autoManaged: bool(json["autoManaged"])
+            autoManaged: bool(json["autoManaged"]),
+            downloadLimit: Int(int(json["downloadLimit"])),
+            uploadLimit: Int(int(json["uploadLimit"]))
         )
     }
 
@@ -270,6 +272,7 @@ final class EmbeddedStore: @unchecked Sendable {
         let generalJSON = raw["general"] as? [String: Any] ?? [:]
         let completed = double(generalJSON["completedOn"])
         let created = double(generalJSON["createdOn"])
+        let lastSeen = double(generalJSON["lastSeenComplete"])
         let general = GeneralInfo(
             hash: string(generalJSON["hash"]) ?? fallback?.id ?? "",
             savePath: string(generalJSON["savePath"]) ?? fallback?.savePath ?? "",
@@ -283,7 +286,19 @@ final class EmbeddedStore: @unchecked Sendable {
             wasted: int(generalJSON["wasted"]),
             connections: Int(int(generalJSON["connections"])),
             createdBy: string(generalJSON["createdBy"]) ?? "",
-            createdOn: created > 0 ? Date(timeIntervalSince1970: created) : nil
+            createdOn: created > 0 ? Date(timeIntervalSince1970: created) : nil,
+            pieceLength: int(generalJSON["pieceLength"]),
+            seedingTime: double(generalJSON["seedingTime"]),
+            lastSeenComplete: lastSeen > 0 ? Date(timeIntervalSince1970: lastSeen) : nil,
+            reannounceIn: double(generalJSON["reannounceIn"]),
+            totalWanted: int(generalJSON["totalWanted"]),
+            totalWantedDone: int(generalJSON["totalWantedDone"]),
+            isPrivate: bool(generalJSON["isPrivate"]),
+            hashV2: string(generalJSON["hashV2"]) ?? "",
+            seedsConnected: Int(int(generalJSON["seedsConnected"])),
+            seedsTotal: Int(int(generalJSON["seedsTotal"])),
+            peersConnected: Int(int(generalJSON["peersConnected"])),
+            peersTotal: Int(int(generalJSON["peersTotal"]))
         )
 
         let trackers = (raw["trackers"] as? [[String: Any]] ?? []).map { row in
@@ -630,6 +645,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     private var connection: EmbeddedConnection?
     private var process: Process?
     private var stopping = false
+    private var disconnectedAt: ContinuousClock.Instant?
     private var connected = false
     private var version = "embedded"
     private var reportedEngineVersion = "0.1.0"
@@ -697,6 +713,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     func stop() async {
         let current = stateLock.withLock {
             stopping = true
+            disconnectedAt = nil
             let snapshot = (task: supervisorTask, connection: self.connection, process: self.process)
             supervisorTask = nil
             self.connection = nil
@@ -825,10 +842,21 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         reportedLibtorrentVersion = libtorrent
         reportedListenPort = listenPort
         startError = nil
+        let recoveryStart = disconnectedAt
+        disconnectedAt = nil
         let waiters = readyWaiters
         readyWaiters.removeAll()
         stateLock.unlock()
         writeProbeLog("[embedded] connected engine=\(engineVersion) libtorrent=\(libtorrent) port=\(listenPort)")
+        Task { @MainActor in
+            DriftTelemetry.shared.stage("engine_ready")
+            if let recoveryStart {
+                let duration = recoveryStart.duration(to: .now).components
+                DriftTelemetry.shared.timing("engine_recovery_seconds",
+                    seconds: Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
+                DriftTelemetry.shared.diagnostic("engine_recovered", failure: false)
+            }
+        }
         for waiter in waiters { waiter.resume(returning: version) }
         notifyUpdate()
     }
@@ -846,6 +874,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         connected = false
         let waiters = readyWaiters
         readyWaiters.removeAll()
+        if wasConnected && !stopping { disconnectedAt = .now }
         if !wasConnected, let error {
             startError = error
         }
@@ -858,6 +887,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             let message = error?.localizedDescription ?? "The torrent service stopped responding."
             writeProbeLog("[embedded] disconnected: \(message)")
             notifyConnectionLost(message)
+            Task { @MainActor in DriftTelemetry.shared.diagnostic("engine_ipc_disconnected") }
         }
     }
 
@@ -866,9 +896,34 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         Task { @MainActor in onUpdate() }
     }
 
+    private static let allowedEngineDiagnostics: Set<String> = [
+        "resume_write_failed",
+        "resume_save_failed",
+        "torrent_error",
+        "metadata_failed",
+        "file_error",
+        "file_rename_failed",
+        "storage_move_failed",
+        "listen_failed",
+        "engine_ipc_exception",
+        "engine_unknown_op",
+    ]
+
     private func notifyCommandError(_ error: Error) {
         let message = error.localizedDescription
         writeProbeLog("[embedded] command failed: \(message)")
+        let code: String = switch error as? EmbeddedEngineError {
+        case .commandRejected: "engine_command_rejected"
+        case .timeout: "engine_command_timeout"
+        case .notRunning: "engine_not_running"
+        case .protocolError: "engine_protocol_error"
+        case .metadataTooLarge: "engine_metadata_too_large"
+        case .shortRead: "engine_short_read"
+        case .connectionClosed: "engine_connection_closed"
+        case .binaryMissing, .launchFailed, .protocolVersion: "engine_protocol_error"
+        case .none: "metadata_download_failed"
+        }
+        Task { @MainActor in DriftTelemetry.shared.diagnostic(code) }
         guard let onCommandError else { return }
         Task { @MainActor in onCommandError(message) }
     }
@@ -894,6 +949,10 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         case "alert":
             if (event["level"] as? String) == "error", let message = event["message"] as? String {
                 writeProbeLog("[embedded] alert \(message)")
+            }
+        case "diagnostic":
+            if let code = event["code"] as? String, Self.allowedEngineDiagnostics.contains(code) {
+                Task { @MainActor in DriftTelemetry.shared.diagnostic(code) }
             }
         case "log":
             if let message = event["message"] as? String {
@@ -997,6 +1056,12 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         child.currentDirectoryURL = stateDir
         child.standardOutput = FileHandle.nullDevice
         child.standardError = FileHandle.nullDevice
+        child.terminationHandler = { [weak self] process in
+            guard self?.isStopping() == false else { return }
+            let code = process.terminationReason == .uncaughtSignal ? "engine_terminated_by_signal" : "engine_unexpected_exit"
+            let status = process.terminationStatus
+            Task { @MainActor in DriftTelemetry.shared.diagnostic(code, exitStatus: status) }
+        }
 
         try stateLock.withLock {
             guard !stopping else { throw EmbeddedEngineError.notRunning }
@@ -1349,6 +1414,16 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         mutate(["op": "set_flags", "ids": ids, "superSeeding": enabled])
     }
 
+    func setTorrentLimits(ids: [String], downloadBytesPerSec: Int, uploadBytesPerSec: Int) {
+        guard !ids.isEmpty else { return }
+        mutate([
+            "op": "set_torrent_limits",
+            "ids": ids,
+            "downloadLimit": downloadBytesPerSec,
+            "uploadLimit": uploadBytesPerSec,
+        ], refresh: true)
+    }
+
     func setAutoManagement(ids: [String], enabled: Bool) {
         guard !ids.isEmpty else { return }
         mutate(["op": "set_flags", "ids": ids, "autoManaged": enabled])
@@ -1595,6 +1670,15 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             )
             finishSearch(id, with: SearchSnapshot(status: "Stopped", results: results))
         } catch {
+            var metrics: [String: Double] = [:]
+            if case ExternalSearchError.badStatus(let status) = error {
+                metrics["http_status"] = Double(status)
+            } else {
+                metrics["error_code"] = Double((error as NSError).code)
+            }
+            Task { @MainActor in
+                DriftTelemetry.shared.diagnostic("search_failed", metrics: metrics)
+            }
             finishSearch(id, with: SearchSnapshot(status: "Stopped", errorMessage: error.localizedDescription))
         }
     }

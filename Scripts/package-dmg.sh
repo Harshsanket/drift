@@ -85,11 +85,15 @@ cp "$BIN" "$APP/Contents/MacOS/Drift"
 cp "$HELPER" "$APP/Contents/MacOS/drift-tunnel-helper"
 cp "$ENGINE" "$APP/Contents/MacOS/drift-engine"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp Resources/MenuBarIcon.png "$APP/Contents/Resources/MenuBarIcon.png"
+cp Resources/MenuBarIcon@2x.png "$APP/Contents/Resources/MenuBarIcon@2x.png"
 cp Resources/EULA.txt "$APP/Contents/Resources/EULA.txt"
 mkdir -p "$APP/Contents/Resources/ThirdPartyLicenses"
 cp engine/licenses/* "$APP/Contents/Resources/ThirdPartyLicenses/"
 [[ -f ThirdParty/partout/LICENSE ]] && cp ThirdParty/partout/LICENSE \
     "$APP/Contents/Resources/ThirdPartyLicenses/partout-LICENSE"
+[[ -f .build/checkouts/sentry-cocoa/LICENSE.md ]] && cp .build/checkouts/sentry-cocoa/LICENSE.md \
+    "$APP/Contents/Resources/ThirdPartyLicenses/sentry-cocoa-LICENSE"
 [[ -f .build/checkouts/Sparkle/LICENSE ]] && cp .build/checkouts/Sparkle/LICENSE \
     "$APP/Contents/Resources/ThirdPartyLicenses/sparkle-LICENSE"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -102,9 +106,27 @@ for EXE in "$APP/Contents/MacOS/Drift" "$APP/Contents/MacOS/drift-tunnel-helper"
 done
 
 cp Support/Info.plist "$APP/Contents/Info.plist"
+if [[ -n "${DRIFT_TELEMETRY_URL:-}" ]]; then
+    plutil -insert DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
+fi
+if [[ -n "${DRIFT_SENTRY_DSN:-}" ]]; then
+    plutil -insert DriftSentryDSN -string "$DRIFT_SENTRY_DSN" "$APP/Contents/Info.plist"
+fi
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
 plutil -insert SUPublicEDKey -string "$PUBLIC_BASE64" "$APP/Contents/Info.plist"
+
+SYMBOLS_DIR="$DIST_DIR/symbols/$VERSION-$BUILD"
+mkdir -p "$SYMBOLS_DIR"
+for NAME in Drift drift-engine drift-tunnel-helper; do
+    EXE="$APP/Contents/MacOS/$NAME"
+    DSYM="$SYMBOLS_DIR/$NAME.dSYM"
+    xcrun dsymutil "$EXE" -o "$DSYM"
+    if [[ "$(xcrun dwarfdump --uuid "$EXE" | awk '{print $2}')" != "$(xcrun dwarfdump --uuid "$DSYM" | awk '{print $2}')" ]]; then
+        echo "error: dSYM does not match $NAME" >&2
+        exit 1
+    fi
+done
 
 echo "== signing (ad-hoc, hardened runtime, no sandbox) =="
 for fw in "$APP/Contents/Frameworks/"*.framework; do
@@ -226,8 +248,11 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Fixed an engine shutdown race that could leave Drift showing **Engine Unavailable** after an update.
-- **Check for Updates** now opens Sparkle's signed in-app installer from **Settings → About**.
+- **Context-aware Bottom Dock & Expanded Details UI**: Redesigned expanded details panel with a smooth marquee header, section counts (\`General\`, \`Trackers\`, \`Peers\`, \`HTTP Sources\`, \`Content\`), full qBittorrent-style Transfer and Information cards, cycling active downloads in the dock, pane-specific Search \`Clear\` / RSS \`Refresh\` controls, and active-colored transfer arrows.
+- **Direct Privacy Shield Tunnel Toggle**: Shield button now toggles tunnel ON/OFF directly when configured (routing Drift traffic by default), shows explicit setup guidance when unconfigured, and fixes the helper daemon idle startup race.
+- **Background Mode, Menu Bar & Global Shortcuts**: Added run-in-background and login launch options, dedicated transparent menu bar status item with per-torrent quick controls, customizable up-to-3-key global shortcuts, and Quick-Add popup with automatic clipboard magnet/URL paste.
+- **Connection Booster, Schedules & Controls**: Added Boost mirror/requirement prompts, Android USB TetherKit guidance, per-torrent schedules and speed limits, Bytes (\`kB/s, MB/s\`) vs Bits (\`kbps, Mbps\`) speed display toggle, corrupted data cleanup, and full app Uninstall in Settings → About.
+- **Statistics, Heatmaps & Local Vault**: Reordered equal-height Statistics cards, added uncapped Month/Year layout-fit toggles for Active Days and Download Activity heatmaps, Esc-to-close Settings, automatic GitHub plugin sync checks, encrypted local credential vault (\`DriftVault\`), separated opt-in usage/diagnostic telemetry, and \`+\`/URI query encoding fixes for external search.
 
 ## Install
 
@@ -255,7 +280,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION fixes the torrent engine after an update and installs signed updates directly from Settings.]]></description>
+      <description><![CDATA[Drift $VERSION brings a context-aware bottom dock and full qBittorrent-style details panel, 1-click Privacy Shield tunnel toggle, menu bar quick controls, global shortcuts with Quick-Add, Bytes/Bits speed units, redesigned Setup & Statistics heatmaps, and separated opt-in diagnostics.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

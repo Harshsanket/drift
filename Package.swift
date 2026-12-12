@@ -11,7 +11,8 @@ let package = Package(
         // Pinned exact tag: reproducible release builds.
         .package(url: "https://github.com/partout-io/partout.git", exact: "0.170.0"),
         // Sparkle presents updates, verifies the signed archive, and relaunches Drift.
-        .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.1")
+        .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.1"),
+        .package(url: "https://github.com/getsentry/sentry-cocoa.git", exact: "9.37.0")
     ],
     targets: [
         .executableTarget(
@@ -19,7 +20,8 @@ let package = Package(
             dependencies: [
                 .product(name: "partout", package: "partout"),
                 .byName(name: "PartoutNative"),
-                .product(name: "Sparkle", package: "Sparkle")
+                .product(name: "Sparkle", package: "Sparkle"),
+                .product(name: "Sentry", package: "sentry-cocoa")
             ],
             path: "Sources/Drift",
             linkerSettings: [

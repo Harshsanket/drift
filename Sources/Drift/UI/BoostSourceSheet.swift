@@ -5,10 +5,18 @@ import SwiftUI
 /// invent bytes; the user must point it at a direct HTTP(S) mirror.
 struct BoostSourceSheet: View {
     @Bindable var model: ListViewModel
+    @Bindable private var booster = BoosterSettings.shared
     @FocusState private var mirrorFocused: Bool
+    @State private var tether: NetworkInterfaceChoice?
+    @State private var androidDeviceName: String?
 
     private var mirrorText: String {
         model.boostMirrorText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasExistingWebSeeds: Bool {
+        guard let id = model.boostTarget?.id else { return false }
+        return DownloadCenter.shared.eligibility(for: id)?.boostable == true
     }
 
     private var mirrorIsValid: Bool {
@@ -19,21 +27,42 @@ struct BoostSourceSheet: View {
         return url.host != nil
     }
 
+    private var canConfirm: Bool {
+        mirrorIsValid || (hasExistingWebSeeds && mirrorText.isEmpty)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Boost \(model.boostTarget?.name ?? "torrent")")
                 .font(.headline)
                 .lineLimit(2)
                 .truncationMode(.middle)
-            Text("Enter a direct HTTP(S) file URL or a web seed directory URL ending in /. Drift verifies each piece before the torrent engine writes it.")
+
+            if !booster.enabled {
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.slash")
+                        .foregroundStyle(.orange)
+                    Text("Connection Booster is currently off. Confirming Boost will turn it on.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            Text(hasExistingWebSeeds
+                 ? "This torrent already has web seeds configured. Click Boost to start, or add another HTTP(S) mirror URL."
+                 : "No web seed URL is attached yet. Enter a direct HTTP(S) file URL or a web seed directory URL ending in / to boost this download.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            TextField("Mirror URL", text: $model.boostMirrorText,
+            TextField("Web seed or mirror URL", text: $model.boostMirrorText,
                       prompt: Text("https://mirror.example/file.iso"))
                 .textFieldStyle(.roundedBorder)
                 .focused($mirrorFocused)
-                .onSubmit { if mirrorIsValid { model.confirmBoostMirror() } }
+                .onSubmit { if canConfirm { model.confirmBoostMirror() } }
             if !mirrorText.isEmpty && !mirrorIsValid {
                 Label("Enter a valid HTTP or HTTPS mirror URL.", systemImage: "exclamationmark.circle")
                     .font(.caption)
@@ -43,18 +72,42 @@ struct BoostSourceSheet: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
+            Label(
+                tether.map { "Tether ready: \($0.displayName)" } ?? "No active phone tether detected (will use your Mac's current route).",
+                systemImage: tether == nil ? "iphone.slash" : "iphone"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            if let androidDeviceName, tether == nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "candybarphone")
+                        .foregroundStyle(.orange)
+                    Text("\(androidDeviceName) detected over USB. Install TetherKit if Android USB tethering isn't showing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Link("Get TetherKit…", destination: NetworkInterfaces.tetherKitURL)
+                        .font(.caption)
+                }
+                .padding(8)
+                .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { model.cancelBoostMirror() }
                     .keyboardShortcut(.cancelAction)
-                Button("Boost") { model.confirmBoostMirror() }
+                Button(!booster.enabled ? "Enable & Boost" : "Boost") { model.confirmBoostMirror() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(!mirrorIsValid)
+                    .disabled(!canConfirm)
             }
         }
         .padding(20)
         .frame(width: 480)
         .onAppear { mirrorFocused = true }
+        .task {
+            tether = await NetworkInterfaces.activeChoices().first(where: \.isTetherOrCellular)
+            androidDeviceName = tether == nil ? NetworkInterfaces.connectedAndroidUSBDeviceName() : nil
+        }
     }
 }

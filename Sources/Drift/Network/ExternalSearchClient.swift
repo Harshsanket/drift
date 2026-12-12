@@ -73,15 +73,14 @@ final class ExternalSearchClient {
             return try JSONDecoder().decode([InstalledIndexer].self, from: data)
         }
 
-        var components = URLComponents(url: base.appendingPathComponent("api/v2.0/indexers/all/results/torznab/api"),
-                                       resolvingAgainstBaseURL: false)
-        // Jackett's Torznab endpoint requires the key in the query.
-        components?.queryItems = [
-            URLQueryItem(name: "apikey", value: apiKey),
-            URLQueryItem(name: "t", value: "indexers"),
-            URLQueryItem(name: "configured", value: "true"),
-        ]
-        guard let url = components?.url else { throw ExternalSearchError.invalidURL }
+        guard let url = Self.url(
+            base.appendingPathComponent("api/v2.0/indexers/all/results/torznab/api"),
+            queryItems: [
+                ("apikey", apiKey),
+                ("t", "indexers"),
+                ("configured", "true"),
+            ]
+        ) else { throw ExternalSearchError.invalidURL }
         let document = try XMLDocument(data: await fetch(url), options: [.nodeLoadExternalEntitiesNever])
         guard let root = document.rootElement(), root.name == "indexers" else {
             throw ExternalSearchError.invalidResponse
@@ -123,15 +122,13 @@ final class ExternalSearchClient {
         category: String
     ) async throws -> [SearchResult] {
         if provider == "Prowlarr" {
-            var components = URLComponents(
-                url: base.appendingPathComponent("api/v1/search"),
-                resolvingAgainstBaseURL: false
-            )
-            components?.queryItems = [
-                URLQueryItem(name: "query", value: query),
-                URLQueryItem(name: "type", value: "search"),
-            ]
-            guard let url = components?.url else { throw ExternalSearchError.invalidURL }
+            guard let url = Self.url(
+                base.appendingPathComponent("api/v1/search"),
+                queryItems: [
+                    ("query", query),
+                    ("type", "search"),
+                ]
+            ) else { throw ExternalSearchError.invalidURL }
             let data = try await fetch(url, apiKey: configuration.apiKey)
             return try parseProwlarr(data, configuration: configuration)
         }
@@ -140,19 +137,16 @@ final class ExternalSearchClient {
         // accepted by some versions and used as a fallback.
         let paths = ["api/v2.0/indexers/all/results", "api/v2.0/all/results"]
         for path in paths {
-            var components = URLComponents(
-                url: base.appendingPathComponent(path),
-                resolvingAgainstBaseURL: false
-            )
-            var items = [
-                URLQueryItem(name: "apikey", value: configuration.apiKey),
-                URLQueryItem(name: "Query", value: query),
+            var items: [(String, String)] = [
+                ("apikey", configuration.apiKey),
+                ("Query", query),
             ]
             if category != "all", !category.isEmpty {
-                items.append(URLQueryItem(name: "Category", value: category))
+                items.append(("Category", category))
             }
-            components?.queryItems = items
-            guard let url = components?.url else { throw ExternalSearchError.invalidURL }
+            guard let url = Self.url(base.appendingPathComponent(path), queryItems: items) else {
+                throw ExternalSearchError.invalidURL
+            }
             do {
                 let data = try await fetch(url)
                 return try parseJackett(data, configuration: configuration)
@@ -264,8 +258,22 @@ final class ExternalSearchClient {
         }
     }
 
+    private static func encodeQueryComponent(_ value: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=#")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    private static func url(_ base: URL, queryItems: [(String, String)]) -> URL? {
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        components.percentEncodedQuery = queryItems
+            .map { "\(encodeQueryComponent($0.0))=\(encodeQueryComponent($0.1))" }
+            .joined(separator: "&")
+        return components.url
+    }
+
     /// Prowlarr/Jackett download URLs usually carry the API key already; add
-    /// it for same-host URLs that do not.
+    /// it for same-host URLs that do not without altering existing encoding.
     private func authorized(
         _ raw: String,
         configuration: ExternalSearchConfiguration
@@ -274,11 +282,16 @@ final class ExternalSearchClient {
         if url.scheme?.lowercased() == "magnet" { return raw }
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return raw }
         let baseHost = URL(string: configuration.normalizedBaseURL)?.host
-        if components.host == baseHost,
-           !(components.queryItems ?? []).contains(where: { $0.name == "apikey" }) {
-            var items = components.queryItems ?? []
-            items.append(URLQueryItem(name: "apikey", value: configuration.apiKey))
-            components.queryItems = items
+        guard components.host == baseHost,
+              !(components.queryItems ?? []).contains(where: { $0.name.lowercased() == "apikey" })
+        else {
+            return raw
+        }
+        let pair = "apikey=\(Self.encodeQueryComponent(configuration.apiKey))"
+        if let existing = components.percentEncodedQuery, !existing.isEmpty {
+            components.percentEncodedQuery = "\(existing)&\(pair)"
+        } else {
+            components.percentEncodedQuery = pair
         }
         return components.url?.absoluteString ?? raw
     }

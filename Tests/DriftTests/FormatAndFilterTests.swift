@@ -3,14 +3,20 @@ import Testing
 
 @Suite("DesignSystem.Format")
 struct FormatTests {
-    @Test func zeroSpeedIsStable() {
-        #expect(DesignSystem.Format.speed(0) == "0 B/s")
+    @MainActor @Test func zeroSpeedIsStable() {
+        #expect(DesignSystem.Format.speed(0, unit: .bytes) == "0 B/s")
+        #expect(DesignSystem.Format.speed(0, unit: .bits) == "0 bps")
     }
 
-    @Test func positiveSpeedsArePerSecond() {
-        let text = DesignSystem.Format.speed(2_100_000)
-        #expect(text.hasSuffix("/s"))
-        #expect(text != "0 B/s")
+    @MainActor @Test func positiveSpeedsArePerSecond() {
+        let byteText = DesignSystem.Format.speed(2_100_000, unit: .bytes)
+        #expect(byteText.hasSuffix("/s"))
+        #expect(byteText != "0 B/s")
+
+        #expect(DesignSystem.Format.speed(100, unit: .bits) == "800 bps")
+        #expect(DesignSystem.Format.speed(25_000, unit: .bits) == "200 kbps")
+        #expect(DesignSystem.Format.speed(2_000_000, unit: .bits) == "16.0 Mbps")
+        #expect(DesignSystem.Format.speed(250_000_000, unit: .bits) == "2.00 Gbps")
     }
 
     @Test func etaFallbacks() {

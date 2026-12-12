@@ -190,6 +190,35 @@ final class ExternalSearchTests: XCTestCase {
         XCTAssertTrue(redacted.contains("REDACTED"))
         XCTAssertTrue(redacted.contains("id=7"))
     }
+
+    func testPlusSignsAndDownloadURLPercentEncodingPreserved() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/api/v1/search")
+            XCTAssertTrue(
+                URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                    .percentEncodedQuery?.contains("query=C%2B%2B%2020") == true
+            )
+            let body = """
+            [{"title":"C++ Book","size":1024,"seeders":5,"leechers":1,
+              "downloadUrl":"http://127.0.0.1:9696/download?file=C%2B%2B+Guide.torrent",
+              "infoUrl":"https://example.test/cpp",
+              "indexer":"ExampleIndexer"}]
+            """
+            return (200, Data(body.utf8))
+        }
+        let client = ExternalSearchClient(session: session)
+        let results = try await client.search(
+            configuration: ExternalSearchConfiguration(
+                baseURL: "http://127.0.0.1:9696/",
+                apiKey: "KEY+1"
+            ),
+            query: "C++ 20",
+            category: "all"
+        )
+        XCTAssertEqual(results.count, 1)
+        XCTAssertTrue(results[0].fileURL.contains("file=C%2B%2B+Guide.torrent"))
+        XCTAssertTrue(results[0].fileURL.contains("apikey=KEY%2B1"))
+    }
 }
 
 /// URLSession stub for deterministic external-search tests.

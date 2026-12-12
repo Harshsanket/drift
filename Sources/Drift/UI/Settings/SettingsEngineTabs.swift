@@ -474,6 +474,7 @@ struct ConnectionBoosterSectionView: View {
     let showConnectionTab: () -> Void
     @Bindable private var booster = BoosterSettings.shared
     @State private var tether: NetworkInterfaceChoice?
+    @State private var androidDeviceName: String?
     @State private var showingSetup = false
 
     private var boosterEnabledBinding: Binding<Bool> {
@@ -496,9 +497,24 @@ struct ConnectionBoosterSectionView: View {
         .task {
             while !Task.isCancelled {
                 tether = await NetworkInterfaces.activeChoices().first(where: \.isTetherOrCellular)
+                androidDeviceName = tether == nil ? NetworkInterfaces.connectedAndroidUSBDeviceName() : nil
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }
             }
+        }
+        if let androidDeviceName, tether == nil {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "candybarphone")
+                    .foregroundStyle(.orange)
+                Text("\(androidDeviceName) detected over USB. Install TetherKit to enable Android USB tethering on macOS.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Link("Get TetherKit…", destination: NetworkInterfaces.tetherKitURL)
+                    .font(.caption)
+            }
+            .padding(8)
+            .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
         }
         Picker("Streams", selection: $booster.mode) {
             ForEach(BoosterSettings.StreamMode.allCases) { mode in
@@ -533,6 +549,14 @@ struct ConnectionBoosterSectionView: View {
             .onChange(of: booster.slowModeMbps) { booster.save() }
             .onChange(of: booster.allowCellular) { booster.save() }
             .onChange(of: booster.autoBoostWebSeeds) { booster.save() }
+        HStack {
+            Text("Using an Android phone via USB? Some Android devices require TetherKit drivers on macOS.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Link("TetherKit…", destination: NetworkInterfaces.tetherKitURL)
+                .font(.caption)
+        }
 
     }
 
@@ -552,9 +576,9 @@ struct ConnectionBoosterSectionView: View {
             tetherStatus
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("1. Connect your iPhone by USB. Turn on Personal Hotspot, tap **Trust** if prompted, and leave your Mac connected to Wi-Fi.")
-                Text("2. On your Mac, open **System Settings → Network → iPhone USB → Details**. Turn off **Disable Unless Needed** and wait for iPhone USB to show **Connected**.")
-                Text("3. In Drift, open **Connection → Outgoing peer networks**, select **Wi-Fi** and **iPhone USB**, then click **Apply Engine Settings**.")
+                Text("1. Connect your iPhone or Android phone by USB. Turn on Personal Hotspot / USB Tethering, tap **Trust** if prompted, and leave your Mac connected to Wi-Fi.")
+                Text("2. On iPhone: open **System Settings → Network → iPhone USB → Details**, turn off **Disable Unless Needed**, and wait for **Connected**. On Android: if macOS doesn't show a USB tether network, install **TetherKit** (github.com/XiaoMiku01/TetherKit).")
+                Text("3. In Drift, open **Connection → Outgoing peer networks**, select **Wi-Fi** and your USB tether interface, then click **Apply Engine Settings**.")
             }
             Text("This applies to new TCP torrent peers. In the Peers tab, check the Local IP column to see which route each peer uses. HTTP web-seed boosts follow the Mac’s selected route.")
                 .font(.caption)
@@ -796,7 +820,10 @@ struct AdvancedSettingsTab: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
                     TextField("", text: $searchQuery, prompt: Text("Filter advanced libtorrent settings…"))
+                        .labelsHidden()
                         .textFieldStyle(.plain)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if !searchQuery.isEmpty {
                         Button {
                             searchQuery = ""

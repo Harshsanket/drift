@@ -134,10 +134,12 @@ final class ControlDriver: @unchecked Sendable {
             }
             do {
                 try onStart(data, directSetup)
+                let rawState = String(describing: TunnelDaemon.snapshot.state)
+                let reportedState = rawState == "idle" ? "starting" : rawState
                 response = .init(
                     ok: true, message: "starting",
                     socksPort: socksPort, pid: Int(getpid()),
-                    state: String(describing: TunnelDaemon.snapshot.state),
+                    state: reportedState,
                     device: TunnelDaemon.snapshot.device?.name,
                     error: TunnelDaemon.snapshot.lastError
                 )

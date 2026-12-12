@@ -15,8 +15,18 @@ enum DetailTab: String, CaseIterable, Identifiable {
         case .general: "General"
         case .trackers: "Trackers"
         case .peers: "Peers"
-        case .sources: "Sources"
-        case .files: "Files"
+        case .sources: "HTTP Sources"
+        case .files: "Content"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: "info.circle"
+        case .trackers: "antenna.radiowaves.left.and.right"
+        case .peers: "person.2"
+        case .sources: "link"
+        case .files: "folder"
         }
     }
 }
@@ -43,6 +53,18 @@ struct GeneralInfo: Equatable {
     var connections: Int = 0
     var createdBy: String = ""
     var createdOn: Date?
+    var pieceLength: Int64 = 0
+    var seedingTime: TimeInterval = 0
+    var lastSeenComplete: Date? = nil
+    var reannounceIn: TimeInterval = 0
+    var totalWanted: Int64 = 0
+    var totalWantedDone: Int64 = 0
+    var isPrivate: Bool = false
+    var hashV2: String = ""
+    var seedsConnected: Int = 0
+    var seedsTotal: Int = 0
+    var peersConnected: Int = 0
+    var peersTotal: Int = 0
 
     var shareRatio: Double {
         guard downloaded > 0 else { return 0 }

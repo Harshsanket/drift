@@ -8,11 +8,16 @@ struct DriftApp: App {
     @State private var model: ListViewModel
 
     init() {
-        Self.cleanupLegacyServerMode()
+        LaunchPresentation.shared.presentOnLaunch()
+        DriftTelemetry.shared.start()
+        if LaunchPresentation.shared.didUpdate {
+            DriftTelemetry.shared.diagnostic("update_installed", failure: false)
+        }
         let model = ListViewModel()
         _model = State(initialValue: model)
         appDelegate.model = model
         StatusItemController.shared.install(model: model)
+        GlobalHotkeyManager.shared.install(model: model)
         Task { await model.connectEngine() }
         // The embedded engine is a child process; stop it explicitly on the
         // normal quit path (its own watchdog reaps it after a crash).
@@ -21,6 +26,7 @@ struct DriftApp: App {
             object: nil,
             queue: .main
         ) { _ in
+            MainActor.assumeIsolated { DriftTelemetry.shared.markCleanExit() }
             EmbeddedEngine.shared.terminateNow()
         }
         // Supply-chain self-check: when a release manifest is embedded,
@@ -63,57 +69,111 @@ struct DriftApp: App {
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 470, height: 400)
-    }
-    /// One-time removal of the deleted qBittorrent-server mode's stored
-    /// credentials and defaults. Embedded search and tunnel secrets stay.
-    private static func cleanupLegacyServerMode() {
-        let defaults = UserDefaults.standard
-        for key in [
-            "connection.baseUrl", "connection.username", "connection.lastVersion",
-            "engine.mode", "rss.sidebarEnabled"
-        ] {
-            defaults.removeObject(forKey: key)
-        }
-        // Delete the old qBittorrent password only once, off the launch path:
-        // a legacy-keychain ACL prompt must never freeze the first window.
-        let cleanupKey = "legacy.qbCredentialCleanupDone"
-        if !defaults.bool(forKey: cleanupKey) {
-            defaults.set(true, forKey: cleanupKey)
-            Task.detached(priority: .utility) {
-                Keychain.deletePassword(account: "password")
-            }
-        }
-    }
 
+        Window("Add Torrent", id: "quick-add") {
+            QuickAddHost(model: model)
+        }
+        .windowResizability(.contentSize)
+        .defaultSize(width: 520, height: 420)
+    }
+}
+
+private struct QuickAddHost: View {
+    @Bindable var model: ListViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        AddTorrentSheet(model: model, closesOnComplete: true)
+            .preferredColorScheme(AppSettings.shared.appearance.colorScheme)
+            .onAppear {
+                WindowOpener.openQuickAdd = { openWindow(id: "quick-add") }
+            }
+    }
 }
 
 private struct DriftCommands: Commands {
     let model: ListViewModel
+    @Bindable private var shortcuts = ShortcutSettings.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
             Button("Add Torrent…") {
-                openWindow(id: "main")
-                model.showAddSheet = true
+                if let openQuickAdd = WindowOpener.openQuickAdd {
+                    openQuickAdd()
+                } else {
+                    openWindow(id: "quick-add")
+                }
             }
-            .keyboardShortcut("o")
+            .applyShortcut(shortcuts.binding(for: .addTorrent))
             .disabled(!model.isConnected)
 
             Button("Create Torrent…") {
                 openWindow(id: "main")
                 model.showTorrentCreatorSheet = true
             }
-            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .applyShortcut(shortcuts.binding(for: .createTorrent))
             .disabled(!model.isConnected)
         }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { openWindow(id: "settings") }
-                .keyboardShortcut(",")
+                .applyShortcut(shortcuts.binding(for: .openSettings))
+        }
+        CommandGroup(after: .toolbar) {
+            Button("Pause All Transfers") {
+                model.pauseAll()
+            }
+            .applyShortcut(shortcuts.binding(for: .pauseAll))
+            .disabled(!model.canPauseAll)
+
+            Button("Resume All Transfers") {
+                model.resumeAll()
+            }
+            .applyShortcut(shortcuts.binding(for: .resumeAll))
+            .disabled(!model.canResumeAll)
+
+            Button("Toggle HTTP Tunnel") {
+                let tunnel = TunnelService.shared
+                if !tunnel.enabled, tunnel.storedProfileText() == nil {
+                    model.tunnelSettingsRequest += 1
+                    openWindow(id: "settings")
+                } else {
+                    tunnel.enabled.toggle()
+                }
+            }
+            .applyShortcut(shortcuts.binding(for: .toggleTunnel))
+
+            Button("Toggle Alternative Speed") {
+                model.toggleAlternativeSpeed()
+            }
+            .applyShortcut(shortcuts.binding(for: .toggleAltSpeed))
+        }
+        CommandGroup(replacing: .help) {
+            Button("Setup Guide…") {
+                openWindow(id: "main")
+                if LaunchPresentation.shared.sheet == nil { LaunchPresentation.shared.sheet = .welcome }
+            }
+            Button("Report a Bug…") {
+                openWindow(id: "main")
+                if LaunchPresentation.shared.sheet == nil { LaunchPresentation.shared.sheet = .bugReport }
+            }
         }
         CommandGroup(after: .windowArrangement) {
+            Button("Open Drift Window") { openWindow(id: "main") }
+                .applyShortcut(shortcuts.binding(for: .openDrift))
             Button("Downloads…") { openWindow(id: "downloads") }
-                .keyboardShortcut("d")
+                .applyShortcut(shortcuts.binding(for: .openDownloads))
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func applyShortcut(_ binding: KeyBinding?) -> some View {
+        if let binding, let eq = binding.keyEquivalent {
+            self.keyboardShortcut(eq, modifiers: binding.eventModifiers)
+        } else {
+            self
         }
     }
 }
@@ -123,6 +183,10 @@ final class DriftAppDelegate: NSObject, NSApplicationDelegate {
     weak var model: ListViewModel?
 
     private var shuttingDown = false
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !AppSettings.shared.runInBackground
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !shuttingDown else { return .terminateLater }

@@ -11,6 +11,7 @@ enum WindowOpener {
     static var openMain: (() -> Void)?
     static var openSettings: (() -> Void)?
     static var openDownloads: (() -> Void)?
+    static var openQuickAdd: (() -> Void)?
 }
 
 extension Notification.Name {
@@ -21,23 +22,12 @@ extension Notification.Name {
 }
 
 /// AppKit `NSStatusItem` replacement for `MenuBarExtra`.
-///
-/// Why AppKit: SwiftUI's `MenuBarExtra` label does not re-evaluate on
-/// `@Observable` changes (label is painted once), scene-level conditionals
-/// are unavailable in `SceneBuilder`, and a self-updating label
-/// (`TimelineView`) prevented the item from rendering at all. An
-/// `NSStatusItem` gives deterministic visibility control (`isVisible`
-/// respects both the app setting and the system "Allow in Menu Bar"
-/// toggle) at negligible cost.
 @MainActor
-final class StatusItemController: NSObject {
+final class StatusItemController: NSObject, NSMenuDelegate {
     static let shared = StatusItemController()
 
     private var statusItem: NSStatusItem?
-    private var statsItem: NSMenuItem?
-    private var countsItem: NSMenuItem?
-    private var pauseItem: NSMenuItem?
-    private var resumeItem: NSMenuItem?
+    private var menu = NSMenu()
     private weak var model: ListViewModel?
     private var installed = false
     private var hiddenLogged = false
@@ -52,51 +42,31 @@ final class StatusItemController: NSObject {
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = NSImage(
-                systemSymbolName: "arrow.down.arrow.up",
-                accessibilityDescription: "Drift transfer speeds"
-            )
-            button.imagePosition = .imageLeading
-            button.title = DesignSystem.Format.speed(0)
+            button.image = Self.menuBarAppIcon()
+            button.imagePosition = .imageOnly
+            button.title = ""
+            button.setAccessibilityLabel("Drift")
+
+            let dropView = StatusBarDropView(frame: button.bounds)
+            dropView.autoresizingMask = [.width, .height]
+            dropView.onDrop = { [weak self] source in
+                Task { @MainActor in
+                    NSApp.activate(ignoringOtherApps: true)
+                    self?.model?.handleOSHandoff(source)
+                    if let openQuickAdd = WindowOpener.openQuickAdd {
+                        openQuickAdd()
+                    } else {
+                        WindowOpener.openMain?()
+                    }
+                }
+            }
+            button.addSubview(dropView)
         }
 
-        let menu = NSMenu()
         menu.autoenablesItems = false
-
-        let stats = NSMenuItem(title: "↓ 0 B/s   ↑ 0 B/s", action: nil, keyEquivalent: "")
-        stats.isEnabled = false
-        let counts = NSMenuItem(title: "No torrents", action: nil, keyEquivalent: "")
-        counts.isEnabled = false
-        let open = NSMenuItem(title: "Open Drift", action: #selector(openMainAction), keyEquivalent: "o")
-        open.target = self
-        let pause = NSMenuItem(title: "Pause All", action: #selector(pauseAllAction), keyEquivalent: "")
-        pause.target = self
-        let resume = NSMenuItem(title: "Resume All", action: #selector(resumeAllAction), keyEquivalent: "")
-        resume.target = self
-        let downloads = NSMenuItem(title: "Downloads…", action: #selector(openDownloadsAction), keyEquivalent: "d")
-        downloads.target = self
-        let settings = NSMenuItem(title: "Settings…", action: #selector(openSettingsAction), keyEquivalent: ",")
-        settings.target = self
-        let quit = NSMenuItem(title: "Quit Drift", action: #selector(quitAction), keyEquivalent: "q")
-        quit.target = self
-
-        menu.addItem(stats)
-        menu.addItem(counts)
-        menu.addItem(.separator())
-        menu.addItem(open)
-        menu.addItem(pause)
-        menu.addItem(resume)
-        menu.addItem(downloads)
-        menu.addItem(settings)
-        menu.addItem(.separator())
-        menu.addItem(quit)
+        menu.delegate = self
         item.menu = menu
-
         statusItem = item
-        statsItem = stats
-        countsItem = counts
-        pauseItem = pause
-        resumeItem = resume
 
         NotificationCenter.default.addObserver(
             forName: .driftRefreshed, object: nil, queue: .main
@@ -115,14 +85,42 @@ final class StatusItemController: NSObject {
         ) { [weak self] _ in
             Task { @MainActor in self?.applyVisibility() }
         }
+        NotificationCenter.default.addObserver(
+            forName: .driftShortcutsChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.rebuildMenu() }
+        }
 
         applyVisibility()
-        update()
+        rebuildMenu()
+    }
+
+    private static func menuBarAppIcon() -> NSImage? {
+        if let template = Bundle.main.image(forResource: "MenuBarIcon") {
+            template.size = NSSize(width: 28, height: 18)
+            template.isTemplate = true
+            return template
+        }
+        let base = SettingsView.appIcon ?? NSApp.applicationIconImage
+        guard let copy = base?.copy() as? NSImage else {
+            return NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Drift")
+        }
+        copy.size = NSSize(width: 18, height: 18)
+        copy.isTemplate = false
+        return copy
     }
 
     private func applyVisibility() {
         guard let statusItem else { return }
-        let shouldShow = AppSettings.shared.showMenuBarItem
+        let shouldShow: Bool
+        switch AppSettings.shared.menuBarBehavior {
+        case .always:
+            shouldShow = true
+        case .whenInBackground:
+            shouldShow = AppSettings.shared.runInBackground && !(model?.windowVisible ?? true)
+        case .never:
+            shouldShow = false
+        }
         guard statusItem.isVisible != shouldShow else { return }
         statusItem.isVisible = shouldShow
         if !hiddenLogged && !shouldShow {
@@ -134,38 +132,138 @@ final class StatusItemController: NSObject {
         }
     }
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuildMenu()
+    }
+
     private func update() {
         guard let statusItem, let model else { return }
-        let down = model.globalDownloadSpeed
-        let up = model.globalUploadSpeed
-        let stats = model.transferStats()
+        let down = DesignSystem.Format.speed(model.globalDownloadSpeed)
+        let up = DesignSystem.Format.speed(model.globalUploadSpeed)
+        statusItem.button?.setAccessibilityLabel("Drift. Download \(down). Upload \(up).")
+        rebuildMenu()
+    }
 
-        let downText = DesignSystem.Format.speed(down)
-        if statusItem.button?.title != downText {
-            statusItem.button?.title = downText
-        }
-        let statsText = "↓ \(downText)   ↑ \(DesignSystem.Format.speed(up))"
-        if statsItem?.title != statsText {
-            statsItem?.title = statsText
-            statusItem.button?.setAccessibilityLabel(
-                "Drift. Download \(downText). Upload \(DesignSystem.Format.speed(up))."
-            )
-        }
-        let percent = Int((stats.progress * 100).rounded())
-        let countsText: String
-        if stats.downloading == 0 && stats.seeding == 0 {
-            countsText = model.torrents.isEmpty
-                ? "No torrents"
-                : "\(model.torrents.count) torrents · \(percent)% complete"
+    private func rebuildMenu() {
+        menu.removeAllItems()
+
+        let down = model.map { DesignSystem.Format.speed($0.globalDownloadSpeed) } ?? DesignSystem.Format.speed(0)
+        let up = model.map { DesignSystem.Format.speed($0.globalUploadSpeed) } ?? DesignSystem.Format.speed(0)
+        let statsItem = NSMenuItem(title: "↓ \(down)   ↑ \(up)", action: nil, keyEquivalent: "")
+        statsItem.isEnabled = false
+        menu.addItem(statsItem)
+        menu.addItem(.separator())
+
+        let downloading = (model?.torrents ?? [])
+            .filter { $0.progress < 1.0 && $0.status != .completed && $0.status != .seeding }
+            .sorted { lhs, rhs in
+                if lhs.status == .downloading, rhs.status != .downloading { return true }
+                if lhs.status != .downloading, rhs.status == .downloading { return false }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+
+        if downloading.isEmpty {
+            let emptyItem = NSMenuItem(title: "No downloading files", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
         } else {
-            countsText =
-                "\(stats.downloading) downloading · \(stats.seeding) seeding · \(percent)% complete"
+            for torrent in downloading {
+                let shortName = Self.shortName(torrent.name)
+                let pct = Int((torrent.progress * 100).rounded())
+                let suffix = torrent.status == .stopped ? "Paused · \(pct)%" : "\(pct)%"
+                let fileItem = NSMenuItem(title: "\(shortName) (\(suffix))", action: nil, keyEquivalent: "")
+
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+
+                let pause = NSMenuItem(title: "Pause", action: #selector(pauseTorrentAction(_:)), keyEquivalent: "")
+                pause.target = self
+                pause.representedObject = torrent.id
+                pause.isEnabled = torrent.status != .stopped && torrent.status != .error
+
+                let stop = NSMenuItem(title: "Stop", action: #selector(stopTorrentAction(_:)), keyEquivalent: "")
+                stop.target = self
+                stop.representedObject = torrent.id
+                stop.isEnabled = torrent.status != .stopped
+
+                let resume = NSMenuItem(title: "Resume", action: #selector(resumeTorrentAction(_:)), keyEquivalent: "")
+                resume.target = self
+                resume.representedObject = torrent.id
+                resume.isEnabled = torrent.status == .stopped || torrent.status == .error
+
+                sub.addItem(pause)
+                sub.addItem(stop)
+                sub.addItem(resume)
+                fileItem.submenu = sub
+                menu.addItem(fileItem)
+            }
         }
-        if countsItem?.title != countsText {
-            countsItem?.title = countsText
+
+        menu.addItem(.separator())
+
+        let pauseAll = makeActionItem("Pause All", action: #selector(pauseAllAction), shortcut: .pauseAll)
+        pauseAll.isEnabled = model?.canPauseAll ?? false
+        menu.addItem(pauseAll)
+
+        let resumeAll = makeActionItem("Resume All", action: #selector(resumeAllAction), shortcut: .resumeAll)
+        resumeAll.isEnabled = model?.canResumeAll ?? false
+        menu.addItem(resumeAll)
+
+        menu.addItem(.separator())
+
+        menu.addItem(makeActionItem("Open Drift", action: #selector(openMainAction), shortcut: .openDrift))
+
+        let tunnelEnabled = TunnelService.shared.enabled
+        let tunnelItem = makeActionItem(
+            tunnelEnabled ? "Tunnel: On" : "Tunnel: Off",
+            action: #selector(toggleTunnelAction),
+            shortcut: .toggleTunnel
+        )
+        tunnelItem.state = tunnelEnabled ? .on : .off
+        menu.addItem(tunnelItem)
+
+        menu.addItem(makeActionItem("Settings…", action: #selector(openSettingsAction), shortcut: .openSettings))
+
+        menu.addItem(.separator())
+
+        let quit = NSMenuItem(title: "Quit Drift", action: #selector(quitAction), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    private func makeActionItem(_ title: String, action: Selector, shortcut: ShortcutAction) -> NSMenuItem {
+        let binding = ShortcutSettings.shared.binding(for: shortcut)
+        let item = NSMenuItem(
+            title: title,
+            action: action,
+            keyEquivalent: binding?.key ?? ""
+        )
+        if let binding {
+            item.keyEquivalentModifierMask = binding.cocoaModifiers
         }
-        pauseItem?.isEnabled = model.canPauseAll
-        resumeItem?.isEnabled = model.canResumeAll
+        item.target = self
+        return item
+    }
+
+    private static func shortName(_ name: String, limit: Int = 26) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else { return trimmed }
+        return String(trimmed.prefix(limit - 1)) + "…"
+    }
+
+    @objc private func pauseTorrentAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        model?.stopTorrents([id])
+    }
+
+    @objc private func stopTorrentAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        model?.stopTorrents([id])
+    }
+
+    @objc private func resumeTorrentAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        model?.startTorrents([id])
     }
 
     @objc private func openMainAction() {
@@ -177,6 +275,18 @@ final class StatusItemController: NSObject {
         }
     }
 
+    @objc private func toggleTunnelAction() {
+        let tunnel = TunnelService.shared
+        if !tunnel.enabled, tunnel.storedProfileText() == nil {
+            NSApp.activate()
+            model?.tunnelSettingsRequest += 1
+            WindowOpener.openSettings?()
+            return
+        }
+        tunnel.enabled.toggle()
+        rebuildMenu()
+    }
+
     @objc private func openSettingsAction() {
         NSApp.activate()
         if let action = WindowOpener.openSettings {
@@ -186,26 +296,61 @@ final class StatusItemController: NSObject {
         }
     }
 
-    @objc private func openDownloadsAction() {
-        NSApp.activate()
-        if let action = WindowOpener.openDownloads {
-            action()
-        } else {
-            writeProbeLog("[menubar] downloads action unavailable")
-        }
-    }
-
     @objc private func pauseAllAction() {
-        NSApp.activate()
         model?.pauseAll()
     }
 
     @objc private func resumeAllAction() {
-        NSApp.activate()
         model?.resumeAll()
     }
 
     @objc private func quitAction() {
         NSApp.terminate(nil)
+    }
+}
+
+private final class StatusBarDropView: NSView {
+    var onDrop: ((AddSource) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL, .URL, .string])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func mouseDown(with event: NSEvent) {
+        (superview as? NSControl)?.mouseDown(with: event) ?? super.mouseDown(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        (superview as? NSControl)?.rightMouseDown(with: event) ?? super.rightMouseDown(with: event)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        extractSource(from: sender.draggingPasteboard) != nil ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard let source = extractSource(from: sender.draggingPasteboard) else { return false }
+        onDrop?(source)
+        return true
+    }
+
+    private func extractSource(from pasteboard: NSPasteboard) -> AddSource? {
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL] {
+            for url in urls {
+                if let handoff = ContentView.handoff(for: url) {
+                    return handoff
+                }
+            }
+        }
+        if let text = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = URL(string: text),
+           let handoff = ContentView.handoff(for: url) {
+            return handoff
+        }
+        return nil
     }
 }

@@ -40,6 +40,9 @@ final class AppStats {
     private(set) var transferSeconds: TimeInterval
     private(set) var firstConnectedAt: Date?
     private(set) var boosterReceivedBytes: Int64
+    private(set) var sessionReceivedBytes: Int64 = 0
+    private(set) var sessionSentBytes: Int64 = 0
+    private(set) var sessionBoosterBytes: Int64 = 0
 
     /// In-memory ring buffer feeding the Statistics speed graph. Not
     /// persisted: the graph describes the current run only.
@@ -76,11 +79,16 @@ final class AppStats {
             defaults.set(now.timeIntervalSince1970, forKey: Keys.firstConnected)
         }
         if let last = lastReceived, receivedSession >= last {
-            totalReceivedBytes += receivedSession - last
+            let delta = receivedSession - last
+            totalReceivedBytes += delta
+            sessionReceivedBytes += delta
+            if delta > 0 { ActivityTracker.shared.recordDownloadBytes(delta, now: now) }
         }
         lastReceived = receivedSession
         if let last = lastSent, sentSession >= last {
-            totalSentBytes += sentSession - last
+            let delta = sentSession - last
+            totalSentBytes += delta
+            sessionSentBytes += delta
         }
         lastSent = sentSession
         assertPeak(speed: downloadSpeed, at: now, isDownload: true)
@@ -116,6 +124,8 @@ final class AppStats {
         if let delta = Int64(exactly: total - last), delta > 0 {
             boosterReceivedBytes += delta
             totalReceivedBytes += delta
+            sessionBoosterBytes += delta
+            ActivityTracker.shared.recordDownloadBytes(delta)
         }
         lastBoosterBytes = total
         persistCore()
@@ -155,6 +165,9 @@ final class AppStats {
         transferSeconds = 0
         firstConnectedAt = nil
         boosterReceivedBytes = 0
+        sessionReceivedBytes = 0
+        sessionSentBytes = 0
+        sessionBoosterBytes = 0
         lastReceived = nil
         lastSent = nil
         lastTickAt = nil
@@ -164,5 +177,6 @@ final class AppStats {
         for key in [Keys.peakDownload, Keys.peakDownloadAt, Keys.peakUpload, Keys.peakUploadAt, Keys.received, Keys.sent, Keys.transferSeconds, Keys.firstConnected, Keys.boosterBytes] {
             defaults.removeObject(forKey: key)
         }
+        ActivityTracker.shared.resetDownloadHistory()
     }
 }

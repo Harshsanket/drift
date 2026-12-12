@@ -31,6 +31,10 @@ set(OPENSSL_USE_STATIC_LIBS TRUE)
 find_package(Boost 1.70 REQUIRED COMPONENTS json)
 find_package(OpenSSL REQUIRED)
 
+if(APPLE)
+  add_compile_options($<$<CONFIG:Release>:-g>)
+endif()
+
 add_subdirectory(third_party/libtorrent EXCLUDE_FROM_ALL)
 
 add_executable(drift-engine

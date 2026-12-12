@@ -4,12 +4,14 @@ import UniformTypeIdentifiers
 
 struct AddTorrentSheet: View {
     @Bindable var model: ListViewModel
+    var closesOnComplete = false
     @Environment(\.dismiss) private var dismiss
     @FocusState private var sourceFocused: Bool
 
     @State private var sourceText = ""
     @State private var sourceFile: URL?
     @AppStorage("addTorrent.destination") private var destination = "~/Downloads"
+    @AppStorage("addTorrent.trashSourceFile") private var trashSourceFile = false
     @State private var showFileImporter = false
     @State private var showDestinationImporter = false
 
@@ -57,6 +59,16 @@ struct AddTorrentSheet: View {
         NSString(string: destination).expandingTildeInPath
     }
 
+    private var availableFreeSpaceText: String? {
+        let url = URL(fileURLWithPath: destinationDisplay)
+        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+              let bytes = values.volumeAvailableCapacityForImportantUsage,
+              bytes > 0 else {
+            return nil
+        }
+        return DesignSystem.Format.size(bytes) + " free"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Add Torrent")
@@ -96,7 +108,18 @@ struct AddTorrentSheet: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
+                if let free = availableFreeSpaceText {
+                    Text(free)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
                 Button("Choose Folder…") { showDestinationImporter = true }
+            }
+
+            if sourceFile != nil {
+                Toggle("Move .torrent file to Trash after adding", isOn: $trashSourceFile)
+                    .font(.caption)
             }
 
             Text("Torrent options")
@@ -125,6 +148,7 @@ struct AddTorrentSheet: View {
                         .split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespaces) }
                         .filter { !$0.isEmpty }
+                    let fileToTrash = trashSourceFile ? sourceFile : nil
                     model.confirmAdd(
                         source: source,
                         options: AddOptions(
@@ -138,6 +162,12 @@ struct AddTorrentSheet: View {
                             autoManaged: autoManaged
                         )
                     )
+                    if let fileToTrash {
+                        try? FileManager.default.trashItem(at: fileToTrash, resultingItemURL: nil)
+                    }
+                    if closesOnComplete {
+                        dismiss()
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
@@ -155,6 +185,8 @@ struct AddTorrentSheet: View {
                     sourceFile = url
                 }
                 model.pendingAddHandoff = nil
+            } else {
+                populateFromClipboardIfNeeded()
             }
             sourceFocused = sourceFile == nil
         }
@@ -229,6 +261,38 @@ struct AddTorrentSheet: View {
                     Toggle("First & last piece priority", isOn: $firstLastPiecePriority)
                 }
             }
+        }
+    }
+
+    private func populateFromClipboardIfNeeded() {
+        guard sourceFile == nil, sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL],
+           let torrentFile = urls.first(where: { $0.isFileURL && $0.pathExtension.lowercased() == "torrent" }) {
+            sourceFile = torrentFile
+            return
+        }
+        guard let raw = pasteboard.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.contains(where: \.isNewline) else {
+            return
+        }
+        if raw.lowercased().hasSuffix(".torrent"),
+           FileManager.default.fileExists(atPath: raw) {
+            sourceFile = URL(fileURLWithPath: raw)
+            return
+        }
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased() else { return }
+        if scheme == "magnet" {
+            let hasXT = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains {
+                $0.name.lowercased() == "xt" && $0.value?.isEmpty == false
+            } == true
+            if hasXT { sourceText = raw }
+        } else if (scheme == "http" || scheme == "https"), url.host?.isEmpty == false {
+            sourceText = raw
         }
     }
 }

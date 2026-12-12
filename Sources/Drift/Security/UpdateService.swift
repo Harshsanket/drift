@@ -136,15 +136,22 @@ final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDe
         writeProbeLog("[update] found version=\(item.displayVersionString)")
     }
 
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        UserDefaults.standard.set(item.versionString, forKey: "launch.pendingUpdateBuild")
+        DriftTelemetry.shared.diagnostic("update_install_started")
+    }
+
     func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
         state = .none
     }
 
     func updater(_ updater: SPUUpdater, failedToUpdateAfterInstall error: Error) {
+        DriftTelemetry.shared.diagnostic("update_install_failed")
         state = .error(describe(error))
     }
 
     func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) {
+        DriftTelemetry.shared.diagnostic("update_download_failed")
         state = .error(describe(error))
     }
 

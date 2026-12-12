@@ -249,16 +249,23 @@ private struct PrivacyShield: View {
     @Bindable private var tunnel = TunnelService.shared
     @Environment(\.openWindow) private var openWindow
     @State private var isChecking = false
-    @State private var showsStatus = false
-    @State private var hasProfile = true
+    @State private var showsSetupPopover = false
+    @State private var hasProfile = false
+    @State private var prerequisiteFailure: TunnelService.PrerequisiteFailure?
     @State private var actionError: String?
+
+    private var notSetUp: Bool {
+        tunnel.phase != .up && (!hasProfile || prerequisiteFailure == .missingProfile)
+    }
+
+    private var isActiveOrStarting: Bool {
+        tunnel.phase == .up || tunnel.phase == .starting || tunnel.isStarting
+    }
 
     var body: some View {
         let state = IPLeakProbe.shared.state
         let busy = isChecking || tunnel.isStarting || tunnel.phase == .starting
-        Button {
-            showsStatus.toggle()
-        } label: {
+        Button(action: handleShieldTap) {
             ZStack {
                 Image(systemName: shieldIcon(for: state))
                     .foregroundStyle(shieldColor(for: state))
@@ -269,108 +276,135 @@ private struct PrivacyShield: View {
             }
         }
         .buttonStyle(CapsuleIconButtonStyle())
-        .help("\(tunnel.phase.label) — \(state.detail)")
-        .accessibilityLabel("Tunnel status")
-        .accessibilityValue(busy ? "Working" : state.shortLabel)
+        .help(shieldHelp(for: state))
+        .accessibilityLabel("Tunnel toggle")
+        .accessibilityValue(busy ? "Working" : (notSetUp ? "Not set up" : tunnel.phase.label))
         .accessibilityIdentifier("header.tunnel-privacy")
-        .popover(isPresented: $showsStatus) {
+        .task {
+            await refreshPrerequisites()
+        }
+        .onChange(of: tunnel.phase) { _, _ in
+            Task { await refreshPrerequisites() }
+        }
+        .popover(isPresented: $showsSetupPopover) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: shieldIcon(for: state))
                         .foregroundStyle(shieldColor(for: state))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(isChecking ? "Checking tunnel…" : tunnel.phase.label)
+                        Text(popoverTitle)
                             .font(.headline)
-                        Text(state.shortLabel)
+                        Text(notSetUp ? "Setup required" : tunnel.phase.label)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Text(state.detail)
+                Text(popoverDetail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if tunnel.phase == .up {
-                    HStack(spacing: 6) {
-                        Text(tunnel.deviceName ?? "utun")
-                        Text("·")
-                        Text("↓\(Self.formatBytes(tunnel.receivedBytes)) ↑\(Self.formatBytes(tunnel.sentBytes))")
-                    }
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                }
-
-                Divider()
-
-                Toggle("Route Drift traffic through tunnel", isOn: $tunnel.enabled)
-                    .font(.callout)
 
                 if let actionError {
                     Label(actionError, systemImage: "exclamationmark.circle")
                         .font(.caption)
                         .foregroundStyle(.red)
-                }
-
-                if !hasProfile && tunnel.phase != .up {
-                    Text("No WireGuard profile saved yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack(spacing: 8) {
-                    if tunnel.phase == .up {
-                        Button("Stop Tunnel") {
-                            actionError = nil
-                            tunnel.stopTunnel()
-                        }
-                        .buttonStyle(.bordered)
+                    Button(notSetUp ? "Set Up Tunnel…" : "Open Tunnel Settings…") {
+                        showsSetupPopover = false
+                        model.tunnelSettingsRequest += 1
+                        openWindow(id: "settings")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if !notSetUp {
                         Spacer()
-                        Button("Check Again", action: runCheck)
-                            .disabled(isChecking)
-                    } else if tunnel.isStarting || tunnel.phase == .starting {
-                        ProgressView("Starting…")
-                            .controlSize(.small)
-                        Spacer()
-                        Button("Stop") {
-                            tunnel.stopTunnel()
-                        }
-                    } else if !hasProfile {
-                        Button("Open Tunnel Settings…") {
-                            showsStatus = false
-                            model.tunnelSettingsRequest += 1
-                            openWindow(id: "settings")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    } else {
-                        Button("Start Tunnel…") {
+                        Button("Retry") {
+                            showsSetupPopover = false
                             startTunnel()
                         }
-                        .buttonStyle(.borderedProminent)
-                        Spacer()
-                        Button("Settings…") {
-                            showsStatus = false
-                            model.tunnelSettingsRequest += 1
-                            openWindow(id: "settings")
-                        }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
             .padding()
             .frame(width: 295, alignment: .leading)
-            .task(id: showsStatus) {
-                guard showsStatus else { return }
-                actionError = nil
-                hasProfile = await tunnel.hasStoredProfile()
-                if tunnel.phase == .up {
-                    runCheck()
-                }
+            .task(id: showsSetupPopover) {
+                guard showsSetupPopover else { return }
+                await refreshPrerequisites()
             }
         }
     }
 
+    private func handleShieldTap() {
+        actionError = nil
+        if isActiveOrStarting {
+            tunnel.disableAndStop()
+            return
+        }
+        Task {
+            await refreshPrerequisites()
+            if prerequisiteFailure != nil {
+                showsSetupPopover = true
+                return
+            }
+            startTunnel()
+        }
+    }
+
+    private func shieldHelp(for state: IPLeakProbe.PrivacyState) -> String {
+        if notSetUp {
+            return "Tunnel not set up — Click to configure a WireGuard profile"
+        }
+        if let prerequisiteFailure {
+            return prerequisiteFailure.userMessage
+        }
+        switch tunnel.phase {
+        case .up:
+            let traffic = "↓\(Self.formatBytes(tunnel.receivedBytes)) ↑\(Self.formatBytes(tunnel.sentBytes))"
+            return "Tunnel ON (\(state.shortLabel) · \(traffic)) — Click to turn off"
+        case .starting:
+            return "Tunnel starting… — Click to stop"
+        case .down(let reason):
+            return "Tunnel down (\(reason)) — Click to retry"
+        case .disabled, .needsElevation:
+            return "Tunnel OFF — Click to start and route Drift traffic"
+        }
+    }
+
+    private var popoverTitle: String {
+        if notSetUp { return "Tunnel Not Set Up" }
+        if case .helperMissing = prerequisiteFailure { return "Tunnel Unavailable" }
+        if case .invalidProfile = prerequisiteFailure { return "Invalid Profile" }
+        return "Tunnel Failed to Start"
+    }
+
+    private var popoverDetail: String {
+        if let prerequisiteFailure, tunnel.phase != .up {
+            return prerequisiteFailure.userMessage
+        }
+        if let actionError {
+            return actionError
+        }
+        return "Check your WireGuard profile and admin elevation permissions in Tunnel Settings."
+    }
+
+    private func refreshPrerequisites() async {
+        let failure = await tunnel.checkPrerequisites()
+        prerequisiteFailure = failure
+        hasProfile = failure != .missingProfile
+    }
+
     private func shieldIcon(for state: IPLeakProbe.PrivacyState) -> String {
+        if notSetUp {
+            return "shield.slash"
+        }
+        if prerequisiteFailure != nil && tunnel.phase != .up {
+            return "exclamationmark.shield.fill"
+        }
         switch tunnel.phase {
         case .up:
             switch state {
@@ -380,11 +414,17 @@ private struct PrivacyShield: View {
         case .down:
             return "exclamationmark.shield.fill"
         case .disabled, .needsElevation, .starting:
-            return tunnel.enabled ? "shield" : "shield.slash"
+            return "shield"
         }
     }
 
     private func shieldColor(for state: IPLeakProbe.PrivacyState) -> Color {
+        if notSetUp {
+            return .gray
+        }
+        if prerequisiteFailure != nil && tunnel.phase != .up {
+            return .orange
+        }
         switch tunnel.phase {
         case .up:
             switch state {
@@ -396,10 +436,8 @@ private struct PrivacyShield: View {
             return .orange
         case .starting:
             return .blue
-        case .needsElevation:
-            return .blue
-        case .disabled:
-            return .gray
+        case .needsElevation, .disabled:
+            return .secondary
         }
     }
 
@@ -407,15 +445,17 @@ private struct PrivacyShield: View {
         actionError = nil
         Task {
             let outcome = await tunnel.startFromSavedProfile()
+            await refreshPrerequisites()
             switch outcome {
             case .started:
                 hasProfile = true
                 if tunnel.phase == .up { runCheck() }
             case .missingProfile:
                 hasProfile = false
-                actionError = "Add a WireGuard profile in Settings first."
+                showsSetupPopover = true
             case .failed(let reason):
                 actionError = reason
+                showsSetupPopover = true
             }
         }
     }
@@ -517,17 +557,13 @@ private struct MoreOptionsMenu: View {
                 Toggle("DL", isOn: columnVisibility("downloadSpeed"))
                 Toggle("UP", isOn: columnVisibility("uploadSpeed"))
                 Toggle("ETA", isOn: columnVisibility("eta"))
-                Toggle("Time", isOn: columnVisibility("timeActive"))
-                Toggle("Category", isOn: columnVisibility("category"))
-                Toggle("Tags", isOn: columnVisibility("tags"))
-                Toggle("Ratio", isOn: columnVisibility("ratio"))
-                Toggle("Added", isOn: columnVisibility("addedOn"))
+                Divider()
                 Toggle("Seeds", isOn: columnVisibility("seeds"))
                 Toggle("Peers", isOn: columnVisibility("peers"))
-                Toggle("Availability", isOn: columnVisibility("availability"))
-                Toggle("Downloaded", isOn: columnVisibility("downloaded"))
-                Toggle("Uploaded", isOn: columnVisibility("uploaded"))
-                Toggle("Save Path", isOn: columnVisibility("savePath"))
+                Toggle("Ratio", isOn: columnVisibility("ratio"))
+                Toggle("Added", isOn: columnVisibility("addedOn"))
+                Toggle("Category", isOn: columnVisibility("category"))
+                Toggle("Tags", isOn: columnVisibility("tags"))
             }
 
             Divider()

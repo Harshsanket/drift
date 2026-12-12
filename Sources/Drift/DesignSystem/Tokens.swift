@@ -32,7 +32,7 @@ enum DesignSystem {
         static let trafficLightCenterFromTop: CGFloat = headerHeight / 2
         static let statusBarHeight: CGFloat = 32
         /// Natural height of the details panel above the status bar.
-        static let detailsPanelHeight: CGFloat = 265
+        static let detailsPanelHeight: CGFloat = 305
         /// Torrent table geometry: SwiftUI's table cell hosting adds 8pt of
         /// style padding to cell content, so 4 + 18 + 4 (+ 8) = 34pt rows.
         static let tableRowHeight: CGFloat = 34
@@ -75,9 +75,34 @@ enum DesignSystem {
             bytes.formatted(.byteCount(style: .memory))
         }
 
-        static func speed(_ bytesPerSecond: Int64) -> String {
-            guard bytesPerSecond > 0 else { return "0 B/s" }
-            return bytesPerSecond.formatted(.byteCount(style: .memory)) + "/s"
+        @MainActor
+        static func speed(_ bytesPerSecond: Int64, unit: SpeedUnit? = nil) -> String {
+            let activeUnit: SpeedUnit
+            if let unit {
+                activeUnit = unit
+            } else {
+                activeUnit = AppSettings.shared.speedUnit
+            }
+            switch activeUnit {
+            case .bytes:
+                guard bytesPerSecond > 0 else { return "0 B/s" }
+                return bytesPerSecond.formatted(.byteCount(style: .memory)) + "/s"
+            case .bits:
+                guard bytesPerSecond > 0 else { return "0 bps" }
+                let bitsPerSecond = Double(bytesPerSecond) * 8.0
+                if bitsPerSecond < 1_000 {
+                    return "\(Int(bitsPerSecond.rounded())) bps"
+                } else if bitsPerSecond < 1_000_000 {
+                    let value = (bitsPerSecond / 1_000).formatted(.number.precision(.fractionLength(0...1)))
+                    return "\(value) kbps"
+                } else if bitsPerSecond < 1_000_000_000 {
+                    let value = (bitsPerSecond / 1_000_000).formatted(.number.precision(.fractionLength(1)))
+                    return "\(value) Mbps"
+                } else {
+                    let value = (bitsPerSecond / 1_000_000_000).formatted(.number.precision(.fractionLength(2)))
+                    return "\(value) Gbps"
+                }
+            }
         }
 
         static func eta(_ seconds: TimeInterval?) -> String {

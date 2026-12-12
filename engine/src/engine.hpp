@@ -215,6 +215,7 @@ class Engine {
   boost::json::object boostPiece(boost::json::object const& request, bool submit);
   boost::json::object limits();
   boost::json::object setLimits(boost::json::object const& request);
+  boost::json::object setTorrentLimits(boost::json::object const& request);
   boost::json::object setFlags(boost::json::object const& request);
   boost::json::object recheck(boost::json::object const& request);
   boost::json::object queue(boost::json::object const& request);
@@ -254,6 +255,7 @@ class Engine {
   void loadResumeFiles();
   void broadcastState(bool force);
   void emitLog(std::string const& message);
+  void emitDiagnostic(char const* code);
   void loadConfig();
   void saveConfig() const;
   std::string resumePath(std::string const& hash) const;

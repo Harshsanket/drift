@@ -334,6 +334,14 @@ void Engine::emitLog(std::string const& message) {
   }
 }
 
+void Engine::emitDiagnostic(char const* code) {
+  if (!emit_) return;
+  boost::json::object event;
+  event["op"] = "diagnostic";
+  event["code"] = code;
+  emit_(std::move(event));
+}
+
 std::string Engine::resumePath(std::string const& hash) const {
   return (fs::path(stateDir_) / "resume" / (hash + ".fastresume")).string();
 }
@@ -617,18 +625,21 @@ void Engine::writeResume(lt::torrent_handle const& handle, lt::add_torrent_param
   std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
   if (!out) {
     emitLog("cannot write resume " + hash);
+    emitDiagnostic("resume_write_failed");
     return;
   }
   out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   out.close();
   if (!out) {
     emitLog("cannot finish writing resume " + hash);
+    emitDiagnostic("resume_write_failed");
     return;
   }
   std::error_code ec;
   fs::rename(tmp, path, ec);
   if (ec) {
     emitLog("resume rename failed " + hash + ": " + ec.message());
+    emitDiagnostic("resume_write_failed");
     return;
   }
   removeResumeAliases(hash, atp.info_hashes);
@@ -648,10 +659,14 @@ void Engine::popAlerts() {
     }
     if (auto* failed = lt::alert_cast<lt::save_resume_data_failed_alert>(alert)) {
       emitLog("resume save failed " + torrentHash(failed->handle) + ": " + failed->message());
+      if (failed->error != lt::errors::resume_data_not_modified) {
+        emitDiagnostic("resume_save_failed");
+      }
       continue;
     }
     if (auto* error = lt::alert_cast<lt::torrent_error_alert>(alert)) {
       emitLog("torrent error " + torrentHash(error->handle) + ": " + error->message());
+      emitDiagnostic("torrent_error");
       if (emit_) {
         boost::json::object event;
         event["op"] = "alert";
@@ -660,6 +675,26 @@ void Engine::popAlerts() {
         event["message"] = error->message();
         emit_(std::move(event));
       }
+      continue;
+    }
+    if (auto* failed = lt::alert_cast<lt::metadata_failed_alert>(alert)) {
+      emitLog("metadata failed " + torrentHash(failed->handle) + ": " + failed->error.message());
+      emitDiagnostic("metadata_failed");
+      continue;
+    }
+    if (auto* fileErr = lt::alert_cast<lt::file_error_alert>(alert)) {
+      emitLog("file error " + torrentHash(fileErr->handle) + ": " + fileErr->error.message());
+      emitDiagnostic("file_error");
+      continue;
+    }
+    if (auto* renameErr = lt::alert_cast<lt::file_rename_failed_alert>(alert)) {
+      emitLog("file rename failed " + torrentHash(renameErr->handle) + ": " + renameErr->error.message());
+      emitDiagnostic("file_rename_failed");
+      continue;
+    }
+    if (auto* moveErr = lt::alert_cast<lt::storage_moved_failed_alert>(alert)) {
+      emitLog("storage move failed " + torrentHash(moveErr->handle) + ": " + moveErr->error.message());
+      emitDiagnostic("storage_move_failed");
       continue;
     }
     if (auto* metadata = lt::alert_cast<lt::metadata_received_alert>(alert)) {
@@ -706,6 +741,7 @@ void Engine::popAlerts() {
     }
     if (auto* listen = lt::alert_cast<lt::listen_failed_alert>(alert)) {
       emitLog("listen failed: " + listen->message());
+      emitDiagnostic("listen_failed");
       continue;
     }
     if (alert->category() & lt::alert_category::error) {
@@ -827,6 +863,10 @@ boost::json::object Engine::summary(lt::torrent_handle const& handle) const {
       metaIt != meta_.end() && metaIt->second.firstLastPiecePriority;
   out["superSeeding"] = bool(status.flags & lt::torrent_flags::super_seeding);
   out["autoManaged"] = bool(status.flags & lt::torrent_flags::auto_managed);
+  int const dlLimit = handle.download_limit();
+  int const ulLimit = handle.upload_limit();
+  out["downloadLimit"] = dlLimit > 0 ? dlLimit : 0;
+  out["uploadLimit"] = ulLimit > 0 ? ulLimit : 0;
 
   std::string state;
   if (status.errc) {
@@ -893,8 +933,25 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
   general["uploaded"] = status.all_time_upload;
   general["wasted"] = status.total_failed_bytes + status.total_redundant_bytes;
   general["connections"] = status.num_peers;
+  general["seedsConnected"] = status.num_seeds;
+  general["seedsTotal"] = status.list_seeds;
+  general["peersConnected"] = std::max(0, status.num_peers - status.num_seeds);
+  general["peersTotal"] = status.list_peers;
+  general["seedingTime"] = static_cast<std::int64_t>(status.seeding_duration.count());
+  if (status.last_seen_complete > 0) {
+    general["lastSeenComplete"] = static_cast<std::int64_t>(status.last_seen_complete);
+  } else {
+    general["lastSeenComplete"] = nullptr;
+  }
+  general["reannounceIn"] = static_cast<std::int64_t>(
+      std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(status.next_announce).count()));
+  general["totalWanted"] = status.total_wanted;
+  general["totalWantedDone"] = status.total_wanted_done;
   general["piecesTotal"] = 0;
   general["piecesHave"] = status.num_pieces;
+  general["pieceLength"] = 0;
+  general["isPrivate"] = false;
+  general["hashV2"] = handle.info_hashes().has_v2() ? hashHex(handle.info_hashes().v2) : "";
   general["comment"] = "";
   general["createdBy"] = "";
   general["createdOn"] = nullptr;
@@ -907,6 +964,8 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
     auto const info = handle.torrent_file();
     if (info) {
       general["piecesTotal"] = info->num_pieces();
+      general["pieceLength"] = info->piece_length();
+      general["isPrivate"] = info->priv();
       general["comment"] = std::string(info->comment());
       general["createdBy"] = std::string(info->creator());
       if (info->creation_date() > 0) {
@@ -1855,6 +1914,24 @@ boost::json::object Engine::setLocation(boost::json::object const& request) {
   return out;
 }
 
+boost::json::object Engine::setTorrentLimits(boost::json::object const& request) {
+  auto const* dl = request.if_contains("downloadLimit");
+  auto const* ul = request.if_contains("uploadLimit");
+  int const dlVal = (dl && dl->is_int64() && dl->as_int64() > 0) ? static_cast<int>(dl->as_int64()) : -1;
+  int const ulVal = (ul && ul->is_int64() && ul->as_int64() > 0) ? static_cast<int>(ul->as_int64()) : -1;
+  for (auto const& id : idsFrom(request)) {
+    auto handle = find(id);
+    if (!handle.is_valid()) continue;
+    if (dl && dl->is_int64()) handle.set_download_limit(dlVal);
+    if (ul && ul->is_int64()) handle.set_upload_limit(ulVal);
+    saveResume(handle);
+  }
+  boost::json::object out;
+  out["op"] = "set_torrent_limits";
+  out["ok"] = true;
+  return out;
+}
+
 boost::json::object Engine::setFilePriority(boost::json::object const& request) {
   auto const* id = request.if_contains("id");
   auto const* index = request.if_contains("fileIndex");
@@ -2217,6 +2294,7 @@ boost::json::object Engine::handle(boost::json::object const& request) {
     if (name == "queue") return queue(request);
     if (name == "rename") return rename(request);
     if (name == "set_location") return setLocation(request);
+    if (name == "set_torrent_limits") return setTorrentLimits(request);
     if (name == "file_priority") return setFilePriority(request);
     if (name == "categories") return categories();
     if (name == "create_category") return createCategory(request);
@@ -2256,8 +2334,10 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       out["ok"] = true;
       return out;
     }
+    emitDiagnostic("engine_unknown_op");
     return errorResponse(name, "unknown op");
   } catch (std::exception const& e) {
+    emitDiagnostic("engine_ipc_exception");
     return errorResponse("", e.what());
   }
 }

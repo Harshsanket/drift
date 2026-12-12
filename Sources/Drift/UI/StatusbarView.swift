@@ -1,45 +1,81 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
 
-/// The content of the floating status bar: internet status on the left,
-/// global transfer speeds on the right, in a single balanced row. The
-/// surrounding Liquid Glass surface is supplied by the expanding footer in
-/// `ContentView`.
+/// The content of the floating status bar: left-aligned control icons and
+/// dynamic context info on the left, global transfer speeds on the right.
 struct StatusbarView: View {
     let model: ListViewModel
-    @State private var reachability = InternetReachability()
+    @Bindable private var tunnel = TunnelService.shared
+    @Environment(\.openWindow) private var openWindow
+    @State private var downloadCycleIndex = 0
+    @State private var hoveringTurtle = false
+
+    private var activeDownloads: [TorrentSummary] {
+        model.torrents.filter { $0.status == .downloading }
+    }
 
     var body: some View {
+        let activeIDs = activeDownloads.map(\.id)
         HStack(spacing: DesignSystem.Spacing.lg) {
             HStack(spacing: DesignSystem.Spacing.sm) {
-                internetIndicator
-                    .help(reachability.status.label)
-                    .accessibilityLabel(reachability.status.label)
-                    .accessibilityIdentifier("dock.internet-status")
                 alternativeSpeedButton
+                if tunnel.enabled || tunnel.phase != .disabled {
+                    shieldDockButton
+                }
                 contextSection
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: DesignSystem.Spacing.md)
-
-            HStack(spacing: DesignSystem.Spacing.lg) {
-                speed(
-                    "Download speed", systemImage: "arrow.down",
-                    value: model.globalDownloadSpeed,
-                    tint: DesignSystem.Palette.downloading
-                )
-                speed(
-                    "Upload speed", systemImage: "arrow.up",
-                    value: model.globalUploadSpeed,
-                    tint: DesignSystem.Palette.seeding
-                )
+            if model.showSearchPane {
+                Button("Clear") {
+                    model.clearSearchResults()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.searchResults.isEmpty && !model.searchRunning)
+                .accessibilityIdentifier("dock.search-clear")
+                .fixedSize(horizontal: true, vertical: false)
+            } else if model.showRSSPane {
+                let rss = RSSManager.shared
+                Button("Refresh") {
+                    Task { await rss.refreshAllFeeds() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(rss.refreshing || rss.feeds.isEmpty)
+                .accessibilityIdentifier("dock.rss-refresh")
+                .fixedSize(horizontal: true, vertical: false)
+            } else {
+                HStack(spacing: DesignSystem.Spacing.sm) {
+                    speed(
+                        "Download speed", systemImage: "arrow.down",
+                        value: model.globalDownloadSpeed,
+                        tint: DesignSystem.Palette.downloading
+                    )
+                    speed(
+                        "Upload speed", systemImage: "arrow.up",
+                        value: model.globalUploadSpeed,
+                        tint: DesignSystem.Palette.seeding
+                    )
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .font(.system(size: 12))
         .lineLimit(1)
         .padding(.horizontal, DesignSystem.Spacing.lg)
         .frame(maxWidth: .infinity, minHeight: DesignSystem.Metrics.statusBarHeight)
-        .task { await reachability.monitorConnection() }
+        .task(id: activeIDs) {
+            if downloadCycleIndex >= activeDownloads.count {
+                downloadCycleIndex = 0
+            }
+            guard activeDownloads.count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3.5))
+                guard !Task.isCancelled, !activeDownloads.isEmpty else { break }
+                downloadCycleIndex = (downloadCycleIndex + 1) % activeDownloads.count
+            }
+        }
     }
 
     @ViewBuilder
@@ -48,15 +84,13 @@ struct StatusbarView: View {
             searchContextControls
         } else if model.showRSSPane {
             rssContextControls
-        } else if model.showStatsPane {
-            statsContextControls
         } else {
             torrentListContextControls
         }
     }
 
     private var searchContextControls: some View {
-        HStack(spacing: DesignSystem.Spacing.sm) {
+        Label {
             Text(
                 "\(model.searchResults.count) result\(model.searchResults.count == 1 ? "" : "s")"
                     + (model.searchRunning ? " · searching" : "")
@@ -64,66 +98,83 @@ struct StatusbarView: View {
             .foregroundStyle(.secondary)
             .monospacedDigit()
             .accessibilityIdentifier("dock.search-count")
-
-            Button("Clear") {
-                model.clearSearchResults()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .disabled(model.searchResults.isEmpty && !model.searchRunning)
-            .accessibilityIdentifier("dock.search-clear")
+        } icon: {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
         }
     }
 
     private var rssContextControls: some View {
         let rss = RSSManager.shared
-        return HStack(spacing: DesignSystem.Spacing.sm) {
+        return Label {
             Text("\(rss.feeds.count) feed\(rss.feeds.count == 1 ? "" : "s") · \(rss.totalUnreadCount) unread")
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
-
-            Button("Refresh") {
-                Task { await rss.refreshAllFeeds() }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .disabled(rss.refreshing || rss.feeds.isEmpty)
-        }
-    }
-
-    private var statsContextControls: some View {
-        HStack(spacing: DesignSystem.Spacing.sm) {
-            Text("\(model.torrents.count) torrent\(model.torrents.count == 1 ? "" : "s") · \(model.count(for: .downloading)) DL · \(model.count(for: .seeding)) UP")
+        } icon: {
+            Image(systemName: "dot.radiowaves.up.forward")
                 .foregroundStyle(.secondary)
-                .monospacedDigit()
-
-            if model.isConnected, let stats = model.statistics, stats.freeSpaceOnDisk > 0 {
-                Text("· " + DesignSystem.Format.size(stats.freeSpaceOnDisk) + " free")
-                    .foregroundStyle(.tertiary)
-                    .monospacedDigit()
-            }
         }
     }
 
     @ViewBuilder
     private var torrentListContextControls: some View {
-        if !model.detailsCollapsed,
-           let general = model.selectedDetails?.general,
-           general.piecesTotal > 0 {
+        let downloading = activeDownloads
+        if !downloading.isEmpty {
+            let safeIndex = downloadCycleIndex % downloading.count
+            let active = downloading[safeIndex]
+            activeDownloadRow(active, index: safeIndex, total: downloading.count)
+            transientChips
+        } else if !model.detailsCollapsed,
+                  let general = model.selectedDetails?.general,
+                  general.piecesTotal > 0 {
             pieces(general)
-        } else if model.isConnected,
-                  let stats = model.statistics,
-                  stats.freeSpaceOnDisk > 0 {
-            Text(DesignSystem.Format.size(stats.freeSpaceOnDisk) + " free")
-                .foregroundStyle(.tertiary)
-                .monospacedDigit()
+            transientChips
+        } else {
+            transientChips
+            if model.isConnected,
+               let stats = model.statistics,
+               stats.freeSpaceOnDisk > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "internaldrive")
+                        .foregroundStyle(.tertiary)
+                    Text(DesignSystem.Format.size(stats.freeSpaceOnDisk) + " free")
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
                 .help("Free space on disk")
+            }
         }
-        transientChips
+    }
+
+    private func activeDownloadRow(_ torrent: TorrentSummary, index: Int, total: Int) -> some View {
+        let shortName = Self.truncatedName(torrent.name, maxChars: 28)
+        let downloaded = DesignSystem.Format.size(max(0, torrent.downloaded))
+        let progressText = torrent.size > 0
+            ? "\(downloaded) / \(DesignSystem.Format.size(torrent.size))"
+            : downloaded
+        return HStack(spacing: 6) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(DesignSystem.Palette.downloading)
+            Text(shortName)
+                .fontWeight(.medium)
+                .foregroundStyle(.primary)
+            Text("· \(progressText)")
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            if total > 1 {
+                Text("(\(index + 1)/\(total))")
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
+        }
+        .help("\(torrent.name) — \(progressText) downloaded")
+        .accessibilityIdentifier("dock.active-download")
     }
 
     private func pieces(_ general: GeneralInfo) -> some View {
         HStack(spacing: DesignSystem.Spacing.sm) {
+            Image(systemName: "square.grid.3x3")
+                .foregroundStyle(.secondary)
             Text("Pieces")
                 .foregroundStyle(.secondary)
             ProgressView(
@@ -161,8 +212,6 @@ struct StatusbarView: View {
                     ))
             }
         }
-        // Keyed on the counts, not the whole torrent churn: chips grow in and
-        // dissolve out only when the states start/end.
         .animation(.spring(duration: 0.45, bounce: 0.25), value: [checking, moving])
     }
 
@@ -173,60 +222,102 @@ struct StatusbarView: View {
                 Image(systemName: status.systemImage)
                 Text(status.label)
                     .fontWeight(.medium)
-                Text(name)
+                Text(Self.truncatedName(name, maxChars: 24))
                     .foregroundStyle(.secondary)
-                    .truncationMode(.middle)
             }
             .foregroundStyle(status.tint)
-            .frame(maxWidth: 320, alignment: .leading)
+            .frame(maxWidth: 300, alignment: .leading)
             .help("\(count) torrent\(count == 1 ? "" : "s") \(status.label.lowercased()) in the engine right now")
         }
     }
 
-    @ViewBuilder
-    private var internetIndicator: some View {
-        switch reachability.status {
-        case .online:
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(DesignSystem.Palette.seeding)
-        case .checking:
-            Image(systemName: "circle.dotted")
-                .foregroundStyle(.secondary)
-        case .offline:
-            Image(systemName: "wifi.slash")
-                .foregroundStyle(.secondary)
+    private var shieldDockButton: some View {
+        let icon: String
+        let color: Color
+        let label: String
+        switch tunnel.phase {
+        case .up:
+            let leakState = IPLeakProbe.shared.state
+            if case .verifiedProtected = leakState {
+                icon = "shield.fill"
+                color = DesignSystem.Palette.seeding
+                label = "Tunnel protected"
+            } else {
+                icon = "shield.fill"
+                color = DesignSystem.Palette.accent
+                label = "Tunnel connected"
+            }
+        case .starting:
+            icon = "shield"
+            color = DesignSystem.Palette.accent
+            label = "Tunnel starting"
+        case .down:
+            icon = "exclamationmark.shield.fill"
+            color = .orange
+            label = tunnel.phase.label
+        case .needsElevation, .disabled:
+            icon = "shield"
+            color = .secondary
+            label = "Tunnel enabled (not connected)"
         }
+        return Button {
+            model.tunnelSettingsRequest += 1
+            openWindow(id: "settings")
+        } label: {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("dock.tunnel-shield")
     }
 
     private var alternativeSpeedButton: some View {
         let speed = SpeedSettings.shared
-        let title = speed.alternativeEnabled ? "Use standard speed limits" : "Use alternative speed limits"
+        let altDL = DesignSystem.Format.speed(speed.alternativeDownloadLimit * 1024)
+        let altUL = DesignSystem.Format.speed(speed.alternativeUploadLimit * 1024)
+        let stateLabel = speed.alternativeEnabled
+            ? "Alternative speed limits ON (↓ \(altDL) · ↑ \(altUL)) — Click for standard limits"
+            : "Alternative speed limits OFF (Alt: ↓ \(altDL) · ↑ \(altUL)) — Click to limit speeds"
         return Button(action: model.toggleAlternativeSpeed) {
             Image(systemName: speed.alternativeEnabled ? "tortoise.fill" : "tortoise")
-                .foregroundStyle(speed.alternativeEnabled ? DesignSystem.Palette.accent : .secondary)
+                .foregroundStyle(speed.alternativeEnabled ? DesignSystem.Palette.accent : (hoveringTurtle ? .primary : .secondary))
                 .frame(width: 26, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(hoveringTurtle ? Color.primary.opacity(0.08) : Color.clear)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hoveringTurtle = $0 }
         .disabled(!speed.loaded)
-        .help(speed.errorMessage ?? title)
-        .accessibilityLabel(title)
+        .help(speed.errorMessage ?? stateLabel)
+        .accessibilityLabel(stateLabel)
         .accessibilityAddTraits(speed.alternativeEnabled ? .isSelected : [])
         .accessibilityIdentifier("dock.alternative-speed")
     }
 
     private func speed(_ title: String, systemImage: String, value: Int64, tint: Color) -> some View {
-        let style: AnyShapeStyle = value > 0 ? AnyShapeStyle(tint) : AnyShapeStyle(.secondary)
-        return HStack(spacing: DesignSystem.Spacing.xs) {
+        let activeStyle: AnyShapeStyle = value > 0 ? AnyShapeStyle(tint) : AnyShapeStyle(.secondary)
+        return HStack(spacing: 2) {
             Image(systemName: systemImage)
-                .foregroundStyle(style)
+                .foregroundStyle(activeStyle)
             Text(DesignSystem.Format.speed(value))
                 .monospacedDigit()
-                .foregroundStyle(style)
+                .foregroundStyle(activeStyle)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(DesignSystem.Format.speed(value))
         .help(title)
+    }
+
+    private static func truncatedName(_ name: String, maxChars: Int) -> String {
+        guard name.count > maxChars else { return name }
+        return String(name.prefix(max(1, maxChars - 1))) + "…"
     }
 }

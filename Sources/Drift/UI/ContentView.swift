@@ -4,9 +4,12 @@ import AppKit
 
 struct ContentView: View {
     @Bindable var model: ListViewModel
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openWindow) private var openWindow
     @FocusState private var filterFocused: Bool
+    @Bindable private var launchPresentation = LaunchPresentation.shared
+    @Bindable private var plugins = PluginsManager.shared
     @State private var detailTopInset: CGFloat = DesignSystem.Metrics.titlebarBand
 
     private var footerRadius: CGFloat {
@@ -15,7 +18,7 @@ struct ContentView: View {
     }
 
     private var dockClearance: CGFloat {
-        let reserveDetails = !model.detailsCollapsed || model.detailsProgress > 0
+        let reserveDetails = model.canExpandDetails && (!model.detailsCollapsed || model.detailsProgress > 0)
         let detailsHeight = reserveDetails ? DesignSystem.Metrics.detailsPanelHeight : 0
         return detailsHeight + DesignSystem.Metrics.statusBarHeight
             + DesignSystem.Metrics.statusBarBottomMargin + DesignSystem.Metrics.dockGap
@@ -43,17 +46,69 @@ struct ContentView: View {
     }
 
     var body: some View {
+        mainContent
+            .onChange(of: reduceMotion, initial: true) { _, value in
+                model.reduceDetailsMotion = value
+            }
+            .background(TransparentWindowAttachment())
+            .background(WindowVisibilityProbe { model.setWindowVisible($0) })
+            .sheet(item: $launchPresentation.sheet) { sheet in
+                switch sheet {
+                case .welcome: WelcomeSheet(model: model, finish: launchPresentation.finish)
+                case .updated: UpdatedSheet(finish: launchPresentation.finish)
+                case .bugReport: BugReportSheet()
+                }
+            }
+            .onChange(of: launchPresentation.sheet) { old, new in
+                if old == .welcome, new == nil, AppSettings.shared.completionNotifications {
+                    CompletionMonitor.shared.requestPermission()
+                }
+            }
+            .sheet(isPresented: $model.showAddSheet) {
+                AddTorrentSheet(model: model)
+            }
+            .sheet(isPresented: $model.showTorrentCreatorSheet) {
+                TorrentCreatorSheet(model: model)
+            }
+            .sheet(isPresented: $model.showBoostSheet) {
+                BoostSourceSheet(model: model)
+            }
+            .modifier(ContentAlertsModifier(model: model))
+            .onOpenURL { url in
+                if let handoff = Self.handoff(for: url) {
+                    model.handleOSHandoff(handoff)
+                }
+            }
+            .dropDestination(for: URL.self) { urls, _ in
+                for url in urls {
+                    if let handoff = Self.handoff(for: url) {
+                        model.handleOSHandoff(handoff)
+                        return true
+                    }
+                }
+                return false
+            }
+            .preferredColorScheme(AppSettings.shared.appearance.colorScheme)
+            .onAppear {
+                DriftTelemetry.shared.stage("window_visible")
+                writeProbeLog("[nav] content appear")
+                if launchPresentation.sheet != .welcome, AppSettings.shared.completionNotifications {
+                    CompletionMonitor.shared.requestPermission()
+                }
+                WindowOpener.openMain = { openWindow(id: "main") }
+                WindowOpener.openSettings = { openWindow(id: "settings") }
+                WindowOpener.openQuickAdd = { openWindow(id: "quick-add") }
+                VerificationHooks.runIfNeeded(model: model) { openWindow(id: $0) }
+            }
+    }
+
+    private var mainContent: some View {
         ZStack(alignment: .top) {
             HStack(spacing: 0) {
                 SidebarView(model: model, onNavigate: { filterFocused = false })
                     .padding(.top, headerOverflow + DesignSystem.Spacing.xs)
                     .frame(width: DesignSystem.Metrics.sidebarWidth)
-                    .background {
-                        FrostedBackground()
-                            .overlay { Color(nsColor: .windowBackgroundColor).opacity(0.18) }
-                            .ignoresSafeArea(edges: .vertical)
-                            .allowsHitTesting(false)
-                    }
+                    .background(sidebarBackground)
 
                 detailPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -76,56 +131,20 @@ struct ContentView: View {
             }
             .tint(DesignSystem.Palette.accent)
             .onChange(of: model.selectedIDs) { _, ids in
-                writeProbeLog("[model] selection count=\(ids.count) first=\(ids.first?.prefix(8) ?? "-")")
+                let firstID = ids.first.map { String($0.prefix(8)) } ?? "-"
+                writeProbeLog("[model] selection count=\(ids.count) first=\(firstID)")
             }
 
             header.ignoresSafeArea(.container, edges: .top)
         }
         .navigationTitle("Drift")
-        .onChange(of: reduceMotion, initial: true) { _, value in
-            model.reduceDetailsMotion = value
-        }
-        .background(TransparentWindowAttachment())
-        .background(WindowVisibilityProbe { model.setWindowVisible($0) })
-        .sheet(isPresented: $model.showAddSheet) {
-            AddTorrentSheet(model: model)
-        }
-        .sheet(isPresented: $model.showTorrentCreatorSheet) {
-            TorrentCreatorSheet(model: model)
-        }
-        .sheet(isPresented: $model.showBoostSheet) {
-            BoostSourceSheet(model: model)
-        }
-        .alert("Torrent operation failed", isPresented: Binding(
-            get: { model.commandError != nil },
-            set: { if !$0 { model.commandError = nil } }
-        )) {
-            Button("OK", role: .cancel) { model.commandError = nil }
-        } message: {
-            Text(model.commandError ?? "")
-        }
-        .onOpenURL { url in
-            if let handoff = Self.handoff(for: url) {
-                model.handleOSHandoff(handoff)
-            }
-        }
-        .dropDestination(for: URL.self) { urls, _ in
-            for url in urls {
-                if let handoff = Self.handoff(for: url) {
-                    model.handleOSHandoff(handoff)
-                    return true
-                }
-            }
-            return false
-        }
-        .preferredColorScheme(AppSettings.shared.appearance.colorScheme)
-        .onAppear {
-            writeProbeLog("[nav] content appear")
-            CompletionMonitor.shared.requestPermission()
-            WindowOpener.openMain = { openWindow(id: "main") }
-            WindowOpener.openSettings = { openWindow(id: "settings") }
-            VerificationHooks.runIfNeeded(model: model) { openWindow(id: $0) }
-        }
+    }
+
+    private var sidebarBackground: some View {
+        FrostedBackground()
+            .overlay { Color(nsColor: .windowBackgroundColor).opacity(0.18) }
+            .ignoresSafeArea(edges: .vertical)
+            .allowsHitTesting(false)
     }
 
     private var header: some View {
@@ -146,10 +165,17 @@ struct ContentView: View {
             HStack(spacing: 0) {
                 // The sidebar’s frosted surface already extends behind this area.
                 Color.clear.frame(width: DesignSystem.Metrics.sidebarWidth)
-                DesignSystem.Palette.windowSurface
+                headerSurface
             }
             .allowsHitTesting(false)
         }
+    }
+
+    private var headerSurface: Color {
+        if model.showSearchPane || model.showStatsPane || model.showRSSPane {
+            return DesignSystem.Palette.windowSurface
+        }
+        return Color(nsColor: TableZebraView.stripeColors(isDarkAppearance: colorScheme == .dark).even)
     }
 
     /// Reports the detail column's system top safe-area inset (titlebar band
@@ -181,8 +207,10 @@ struct ContentView: View {
     }
 
     private var footer: some View {
-        let shape = RoundedRectangle(cornerRadius: footerRadius, style: .continuous)
-        let expanded = model.detailsProgress > 0
+        let canExpand = model.canExpandDetails
+        let expanded = canExpand && model.detailsProgress > 0
+        let shape = RoundedRectangle(cornerRadius: canExpand ? footerRadius : DesignSystem.Metrics.statusBarHeight / 2,
+                                     style: .continuous)
         return VStack(spacing: 0) {
             if expanded {
                 DetailsPanelView(model: model)
@@ -201,20 +229,46 @@ struct ContentView: View {
                 model.dockInteractionView = view
             }
         }
-        .background {
-            if expanded {
-                shape.fill(DesignSystem.Palette.windowSurface)
-                    .overlay { shape.strokeBorder(.primary.opacity(0.12), lineWidth: 1) }
-            }
-        }
-        .glassEffect(expanded ? .identity : .regular, in: shape)
+        .glassEffect(.regular, in: shape)
         .contentShape(shape)
         .onTapGesture(count: 2) {
+            guard canExpand else { return }
             writeProbeLog("[ui] footer double tap")
             model.toggleDetails()
         }
-        .help(model.detailsCollapsed ? "Double-click to show details" : "Double-click to hide details")
         .padding(.horizontal, DesignSystem.Metrics.statusBarSideMargin)
         .padding(.bottom, DesignSystem.Metrics.statusBarBottomMargin)
+    }
+}
+
+private struct ContentAlertsModifier: ViewModifier {
+    @Bindable var model: ListViewModel
+    @Bindable private var plugins = PluginsManager.shared
+
+    private var pluginUpdateMessage: String {
+        let names = plugins.pluginsWithUpdates.map(\.name).joined(separator: ", ")
+        return "A new version is available to sync for: \(names)."
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Torrent operation failed", isPresented: Binding(
+                get: { model.commandError != nil },
+                set: { if !$0 { model.commandError = nil } }
+            )) {
+                Button("OK", role: .cancel) { model.commandError = nil }
+            } message: {
+                Text(model.commandError ?? "")
+            }
+            .alert("New Plugin Version Available", isPresented: $plugins.pendingUpdatePrompt) {
+                Button("Sync Now") {
+                    Task { await model.syncPluginUpdates() }
+                }
+                Button("Later", role: .cancel) {
+                    plugins.dismissUpdatePrompt()
+                }
+            } message: {
+                Text(pluginUpdateMessage)
+            }
     }
 }

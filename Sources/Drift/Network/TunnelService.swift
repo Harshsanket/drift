@@ -54,6 +54,24 @@ final class TunnelService {
     private(set) var isStarting = false
 
     private var pollTask: Task<Void, Never>?
+    private var startupGraceDeadline: Date?
+
+    enum PrerequisiteFailure: Equatable, Sendable {
+        case helperMissing
+        case missingProfile
+        case invalidProfile(String)
+
+        var userMessage: String {
+            switch self {
+            case .helperMissing:
+                "Drift’s tunnel helper binary is missing from the app bundle."
+            case .missingProfile:
+                "No WireGuard profile is configured yet. Add one in Settings."
+            case .invalidProfile(let reason):
+                "Saved WireGuard profile is invalid: \(reason)"
+            }
+        }
+    }
 
     // MARK: - Persistence
 
@@ -120,10 +138,43 @@ final class TunnelService {
         return !(saved?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
-    /// Enables tunnel routing if needed and starts from the saved Keychain profile.
-    func startFromSavedProfile() async -> StartOutcome {
-        guard await hasStoredProfile() else {
+    func checkPrerequisites() async -> PrerequisiteFailure? {
+        guard let helper = HelperLauncher.helperPath(),
+              FileManager.default.isExecutableFile(atPath: helper) else {
+            return .helperMissing
+        }
+        let saved = await Task.detached(priority: .userInitiated) { [self] in
+            self.storedProfileText()
+        }.value
+        let trimmed = saved?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else {
             return .missingProfile
+        }
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try CProfileImport.wireguardPayload(text: trimmed)
+            }.value
+            return nil
+        } catch {
+            return .invalidProfile(error.localizedDescription)
+        }
+    }
+
+    /// Enables tunnel routing by default and starts from the saved Keychain profile.
+    func startFromSavedProfile() async -> StartOutcome {
+        if let missing = await checkPrerequisites() {
+            switch missing {
+            case .missingProfile:
+                return .missingProfile
+            case .helperMissing:
+                DriftTelemetry.shared.diagnostic("tunnel_helper_missing")
+                setPhase(.down(missing.userMessage))
+                return .failed(missing.userMessage)
+            case .invalidProfile:
+                DriftTelemetry.shared.diagnostic("tunnel_profile_invalid")
+                setPhase(.down(missing.userMessage))
+                return .failed(missing.userMessage)
+            }
         }
         if !enabled {
             enabled = true
@@ -139,21 +190,49 @@ final class TunnelService {
         }
     }
 
-    /// User gesture path: elevate once, wait for ctl, start the tunnel.
+    /// Turns off tunnel routing and tears down the active tunnel.
+    func disableAndStop() {
+        if enabled {
+            enabled = false
+        } else {
+            stopTunnel()
+        }
+    }
+
+    /// User gesture path: verify prerequisites, elevate once, wait for ctl, start the tunnel.
     func startWithElevation() async {
         guard enabled, !isStarting else { return }
+        if let missing = await checkPrerequisites() {
+            switch missing {
+            case .missingProfile:
+                return
+            case .helperMissing:
+                DriftTelemetry.shared.diagnostic("tunnel_helper_missing")
+                setPhase(.down(missing.userMessage))
+                return
+            case .invalidProfile:
+                DriftTelemetry.shared.diagnostic("tunnel_profile_invalid")
+                setPhase(.down(missing.userMessage))
+                return
+            }
+        }
         isStarting = true
         defer { isStarting = false }
+        startupGraceDeadline = Date().addingTimeInterval(15)
         setPhase(.starting)
         do {
             if CtlClient.ping() == nil {
                 let launched = try await HelperLauncher.elevate()
                 guard launched else {
+                    startupGraceDeadline = nil
+                    DriftTelemetry.shared.diagnostic("tunnel_elevation_declined")
                     setPhase(.down("helper declined"))
                     return
                 }
             }
             guard let ping = await waitForCtl(timeout: 10) else {
+                startupGraceDeadline = nil
+                DriftTelemetry.shared.diagnostic("tunnel_helper_unreachable")
                 setPhase(.down("helper not reachable"))
                 return
             }
@@ -162,11 +241,14 @@ final class TunnelService {
             TunnelProxy.publish(port: ping.socksPort, active: false)
             try await startTunnel()
         } catch {
+            startupGraceDeadline = nil
+            DriftTelemetry.shared.diagnostic("tunnel_start_rejected")
             setPhase(.down("\(error)"))
         }
     }
 
     func stopTunnel() {
+        startupGraceDeadline = nil
         CtlClient.send(op: "stop", profile: nil)
         TunnelProxy.publish(port: 0, active: false)
         // Cache hygiene: nothing fetched over the tunnel may linger for a
@@ -193,12 +275,15 @@ final class TunnelService {
             while let self, self.enabled, !Task.isCancelled {
                 if let response = CtlClient.status() {
                     self.absorb(response)
-                } else if self.phase == .up || self.phase == .starting {
+                } else if self.phase == .up || (self.phase == .starting && self.startupGraceDeadline.map({ Date() >= $0 }) ?? true) {
+                    self.startupGraceDeadline = nil
                     TunnelProxy.publish(port: 0, active: false)
+                    DriftTelemetry.shared.diagnostic("tunnel_helper_exited")
                     self.setPhase(.down("helper exited"))
                     self.deviceName = nil
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                let intervalNs: UInt64 = self.phase == .starting ? 750_000_000 : 3_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
     }
@@ -217,6 +302,19 @@ final class TunnelService {
             sentBytes = response.sentBytes
             let active = parsed == "connected" && response.deviceName != nil
             TunnelProxy.publish(port: response.socksPort, active: active)
+            if active {
+                startupGraceDeadline = nil
+            }
+            if parsed == "idle",
+               phase == .starting,
+               let deadline = startupGraceDeadline {
+                if Date() < deadline {
+                    setPhase(.starting)
+                    return
+                }
+                startupGraceDeadline = nil
+                DriftTelemetry.shared.diagnostic("tunnel_daemon_idle_timeout")
+            }
             let uiPhase = TunnelPhaseParser.uiPhase(raw, device: response.deviceName)
             setPhase(uiPhase)
         }
@@ -224,7 +322,16 @@ final class TunnelService {
 
     private func setPhase(_ phase: Phase) {
         guard self.phase != phase else { return }
+        let previous = self.phase
         self.phase = phase
+        switch (previous, phase) {
+        case (.starting, .down):
+            DriftTelemetry.shared.diagnostic("tunnel_start_failed")
+        case (.up, .down):
+            DriftTelemetry.shared.diagnostic("tunnel_interrupted")
+        default:
+            break
+        }
         IPLeakProbe.shared.observePhase(phase)
     }
 
@@ -259,6 +366,7 @@ final class TunnelService {
             )
         }
         writeProbeLog("[tunnel] start accepted (port \(response.socksPort))")
+        startupGraceDeadline = Date().addingTimeInterval(15)
         absorb(response)
         startPolling()
     }
@@ -275,7 +383,7 @@ enum TunnelError: LocalizedError, CustomStringConvertible {
     var description: String {
         switch self {
         case .noProfile: "Enter or choose a WireGuard profile."
-        case .profileSaveFailed: "Couldn’t save the profile to Keychain. Your saved profile was kept."
+        case .profileSaveFailed: "Couldn’t save the profile to the encrypted vault. Your saved profile was kept."
         case .invalidProfileFile: "Choose a readable WireGuard .conf file up to 1 MB."
         case .helperRejected(let message): "helper rejected: \(message)"
         }

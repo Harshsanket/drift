@@ -54,6 +54,8 @@ cp "$BIN" "$APP/Contents/MacOS/Drift"
 cp "$HELPER" "$APP/Contents/MacOS/drift-tunnel-helper"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp Resources/MenuBarIcon.png "$APP/Contents/Resources/MenuBarIcon.png"
+cp Resources/MenuBarIcon@2x.png "$APP/Contents/Resources/MenuBarIcon@2x.png"
 
 # Frameworks: PartoutNative (tunnel core) and, when linked, Sparkle
 # (update chain). Both embedded + sealed before the app itself.

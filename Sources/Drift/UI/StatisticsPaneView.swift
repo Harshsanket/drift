@@ -33,6 +33,8 @@ struct StatisticsPaneView: View {
     @State private var availableInterfaces: [NetworkInterfaceChoice] = []
     @State private var selectedInterfaceID: String = ""
     @State private var activeTestInterfaceID: String?
+    @State private var downloadHeatmapRange: ActivityTracker.HeatmapRange = .year
+    @State private var heatmapWidth: CGFloat = 0
 
     private var downloadColor: Color { DesignSystem.Palette.accent }
     private var uploadColor: Color { DesignSystem.Palette.connectionOK }
@@ -43,9 +45,7 @@ struct StatisticsPaneView: View {
             repeating: GridItem(.flexible(minimum: 150), spacing: 12),
             count: contentWidth >= 820 ? 4 : 2
         )
-        let lowerLayout = contentWidth >= 860
-            ? AnyLayout(HStackLayout(alignment: .top, spacing: 14))
-            : AnyLayout(VStackLayout(spacing: 14))
+        let isWide = contentWidth >= 860
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -60,16 +60,17 @@ struct StatisticsPaneView: View {
                     diskIOTile
                 }
 
-                speedCard
-
-                lowerLayout {
-                    transferBreakdownCard
+                cardPair(wide: isWide) {
                     speedTestCard
-                        .frame(maxWidth: contentWidth >= 860 ? 340 : .infinity)
+                    networkDiagnosticsCard
                 }
 
-                lowerLayout {
-                    networkDiagnosticsCard
+                speedCard
+
+                downloadHeatmapCard
+
+                cardPair(wide: isWide) {
+                    transferBreakdownCard
                     torrentDiskActivityCard
                 }
             }
@@ -546,7 +547,7 @@ struct StatisticsPaneView: View {
 
     private func axisSpeed(_ bytes: Int64) -> String {
         if bytes == 0 { return "0" }
-        return bytes.formatted(.byteCount(style: .memory)) + "/s"
+        return DesignSystem.Format.speed(bytes)
     }
 
     // MARK: - Transfer breakdown (Session + Drift Lifetime)
@@ -557,12 +558,6 @@ struct StatisticsPaneView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if let stats = model.statistics {
                     sessionSection(stats)
-                    Divider().opacity(0.4)
-                    proportionalTotalsSection(
-                        title: "Engine all-time",
-                        downloaded: stats.allTimeDownload,
-                        uploaded: stats.allTimeUpload
-                    )
                 } else {
                     Text(model.isConnected
                          ? "Session totals appear after your first transfer."
@@ -826,6 +821,7 @@ struct StatisticsPaneView: View {
 
     private var speedTestCard: some View {
         let tetherChoice = availableInterfaces.first(where: \.isTetherOrCellular)
+        let primaryChoice = availableInterfaces.first(where: { !$0.isTetherOrCellular })
         return statsCard("Internet speed test", icon: "gauge.with.dots.needle.50percent") {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Compare your primary route against a USB-tethered iPhone or secondary connection.")
@@ -869,16 +865,21 @@ struct StatisticsPaneView: View {
                     .help("Refresh detected tether devices")
                 }
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(tetherChoice != nil ? DesignSystem.Palette.connectionOK : Color.secondary)
-                        .frame(width: 6, height: 6)
-                    Text(tetherChoice.map { "Tether ready: \($0.displayName)" }
-                         ?? "No active tether detected (enable Personal Hotspot on iPhone)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                HStack(spacing: 10) {
+                    speedTestMetricTile(
+                        "Download",
+                        value: speedTestResult.map { speedTestRate($0.downloadMbps) } ?? "—",
+                        color: downloadColor,
+                        symbol: "arrow.down"
+                    )
+                    speedTestMetricTile(
+                        "Upload",
+                        value: speedTestResult.map { speedTestRate($0.uploadMbps) } ?? "—",
+                        color: uploadColor,
+                        symbol: "arrow.up"
+                    )
                 }
+                .accessibilityIdentifier("stats.speed-test-result")
 
                 if runningSpeedTest {
                     HStack(spacing: 8) {
@@ -887,36 +888,35 @@ struct StatisticsPaneView: View {
                         Text(activeTestInterfaceID != nil
                              ? "Testing \(tetherChoice?.displayName ?? "tether")…"
                              : "Testing default route…")
-                            .font(.callout)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.vertical, 8)
-                } else if let result = speedTestResult {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 10) {
-                            speedTestMetricTile(
-                                "Download",
-                                value: speedTestRate(result.downloadMbps),
-                                color: downloadColor,
-                                symbol: "arrow.down"
-                            )
-                            speedTestMetricTile(
-                                "Upload",
-                                value: speedTestRate(result.uploadMbps),
-                                color: uploadColor,
-                                symbol: "arrow.up"
-                            )
-                        }
-                        Text("Tested via \(result.interfaceLabel)")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .accessibilityIdentifier("stats.speed-test-result")
                 } else if let speedTestError {
                     Label(speedTestError, systemImage: "exclamationmark.circle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Divider().opacity(0.4)
+
+                VStack(spacing: 6) {
+                    detailMetricRow(
+                        "Primary interface",
+                        primaryChoice?.displayName ?? "System default"
+                    )
+                    detailMetricRow(
+                        "Tether interface",
+                        tetherChoice?.displayName ?? "None detected"
+                    )
+                    detailMetricRow(
+                        "Active network routes",
+                        "\(availableInterfaces.count)"
+                    )
+                    detailMetricRow(
+                        "Last tested route",
+                        speedTestResult?.interfaceLabel ?? "Not run yet"
+                    )
                 }
             }
         }
@@ -941,7 +941,10 @@ struct StatisticsPaneView: View {
     }
 
     private func speedTestRate(_ megabitsPerSecond: Double) -> String {
-        megabitsPerSecond.formatted(.number.precision(.fractionLength(1))) + " Mbps"
+        if AppSettings.shared.speedUnit == .bytes {
+            return (megabitsPerSecond / 8.0).formatted(.number.precision(.fractionLength(1))) + " MB/s"
+        }
+        return megabitsPerSecond.formatted(.number.precision(.fractionLength(1))) + " Mbps"
     }
 
     private func runSpeedTest() async {
@@ -961,6 +964,95 @@ struct StatisticsPaneView: View {
         runningSpeedTest = false
     }
 
+    // MARK: - Download Activity Heatmap
+
+    private var downloadHeatmapCard: some View {
+        let tracker = ActivityTracker.shared
+        return statsCard("Download activity", icon: "square.grid.3x3.fill") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("\(tracker.totalDownloadDays) \(tracker.totalDownloadDays == 1 ? "day" : "days") with downloads")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Picker("Range", selection: $downloadHeatmapRange) {
+                        ForEach(ActivityTracker.HeatmapRange.allCases) { range in
+                            Text(range.rawValue).tag(range)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 130)
+                }
+
+                let weekCount = ActivityTracker.weekColumnsFit(width: heatmapWidth, spacing: 3, targetBox: 11)
+                let dayCount = ActivityTracker.dayBoxesFit(width: heatmapWidth, spacing: 4, targetBox: 16)
+                Group {
+                    if downloadHeatmapRange == .year {
+                        let columns = tracker.downloadWeeks(weekCount: weekCount)
+                        HStack(spacing: 3) {
+                            ForEach(Array(columns.enumerated()), id: \.offset) { _, week in
+                                VStack(spacing: 3) {
+                                    ForEach(week) { entry in
+                                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                            .fill(downloadHeatColor(for: entry.level))
+                                            .frame(maxWidth: .infinity)
+                                            .aspectRatio(1, contentMode: .fit)
+                                            .help(downloadTooltip(for: entry))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let days = tracker.monthDownloadDays(dayCount: dayCount)
+                        HStack(spacing: 4) {
+                            ForEach(days) { entry in
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(downloadHeatColor(for: entry.level))
+                                    .frame(maxWidth: .infinity)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .help(downloadTooltip(for: entry))
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { heatmapWidth = $0 }
+
+                HStack(spacing: 6) {
+                    Text("Less").font(.caption2).foregroundStyle(.secondary)
+                    ForEach(0..<5, id: \.self) { level in
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(downloadHeatColor(for: level))
+                            .frame(width: 10, height: 10)
+                    }
+                    Text("More").font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(downloadHeatmapRange == .year ? "Last \(weekCount) weeks" : "Last \(dayCount) days")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func downloadHeatColor(for level: Int) -> Color {
+        switch level {
+        case 0: Color.secondary.opacity(0.16)
+        case 1: Color.blue.opacity(0.32)
+        case 2: Color.blue.opacity(0.55)
+        case 3: Color.blue.opacity(0.78)
+        default: Color.blue
+        }
+    }
+
+    private func downloadTooltip(for entry: ActivityTracker.DownloadDayEntry) -> String {
+        let dateStr = entry.date.formatted(date: .abbreviated, time: .omitted)
+        if entry.bytes <= 0 {
+            return "\(dateStr): No downloads"
+        }
+        return "\(dateStr): \(DesignSystem.Format.size(entry.bytes)) downloaded"
+    }
+
     // MARK: - Shared chrome
 
     private var cardSurface: some View {
@@ -972,6 +1064,24 @@ struct StatisticsPaneView: View {
             }
     }
 
+    @ViewBuilder
+    private func cardPair<Content: View>(
+        wide: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if wide {
+            Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+                GridRow {
+                    content()
+                }
+            }
+        } else {
+            VStack(spacing: 14) {
+                content()
+            }
+        }
+    }
+
     private func statsCard<Content: View>(
         _ title: String,
         icon: String,
@@ -981,9 +1091,10 @@ struct StatisticsPaneView: View {
             Label(title, systemImage: icon)
                 .font(.headline)
             content()
+            Spacer(minLength: 0)
         }
         .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(cardSurface)
     }
 

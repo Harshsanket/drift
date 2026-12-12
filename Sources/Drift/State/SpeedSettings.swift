@@ -132,6 +132,12 @@ final class SpeedSettings {
         return true
     }
 
+    func setAlternativeEnabled(_ enabled: Bool) {
+        guard var profiles, profiles.alternativeEnabled != enabled else { return }
+        profiles.alternativeEnabled = enabled
+        persist(profiles)
+    }
+
     func toggleAlternative() {
         guard var profiles else { return }
         profiles.alternativeEnabled.toggle()

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 import Observation
+import ServiceManagement
 import SwiftUI
 
 enum Appearance: String, CaseIterable, Identifiable {
@@ -23,6 +24,68 @@ enum Appearance: String, CaseIterable, Identifiable {
         case .system: nil
         case .light: .light
         case .dark: .dark
+        }
+    }
+}
+
+enum MenuBarBehavior: String, CaseIterable, Identifiable {
+    case always
+    case whenInBackground
+    case never
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .always: "Always show"
+        case .whenInBackground: "Only when in background"
+        case .never: "Hide"
+        }
+    }
+}
+
+enum PowerSavingAction: String, CaseIterable, Identifiable {
+    case off
+    case throttle
+    case pause
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: "Off (do not pause or throttle)"
+        case .throttle: "Throttle to Alt Speed"
+        case .pause: "Pause active transfers"
+        }
+    }
+}
+
+enum AllDownloadsCompleteAction: String, CaseIterable, Identifiable {
+    case none
+    case sleepMac
+    case quitDrift
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: "Do nothing"
+        case .sleepMac: "Put Mac to sleep"
+        case .quitDrift: "Quit Drift"
+        }
+    }
+}
+
+enum SpeedUnit: String, CaseIterable, Identifiable {
+    case bytes
+    case bits
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .bytes: "Bytes (kB/s, MB/s)"
+        case .bits: "Bits (kbps, Mbps)"
         }
     }
 }
@@ -69,6 +132,17 @@ final class AppSettings {
         }
     }
 
+    var speedUnit: SpeedUnit =
+        SpeedUnit(
+            rawValue: UserDefaults.standard.string(forKey: "display.speedUnit") ?? "bytes"
+        ) ?? .bytes {
+        didSet {
+            guard oldValue != speedUnit else { return }
+            UserDefaults.standard.set(speedUnit.rawValue, forKey: "display.speedUnit")
+            writeProbeLog("[settings] speedUnit=\(speedUnit.rawValue)")
+        }
+    }
+
     var preventIdleSleep: Bool =
         UserDefaults.standard.bool(forKey: "sleepPrevention.enabled") {
         didSet {
@@ -77,12 +151,89 @@ final class AppSettings {
         }
     }
 
-    var showMenuBarItem: Bool =
-        UserDefaults.standard.object(forKey: "menuBar.enabled") as? Bool ?? true {
+    var batteryAction: PowerSavingAction = {
+        if let raw = UserDefaults.standard.string(forKey: "power.batteryAction"),
+           let parsed = PowerSavingAction(rawValue: raw) {
+            return parsed
+        }
+        return .off
+    }() {
         didSet {
-            UserDefaults.standard.set(showMenuBarItem, forKey: "menuBar.enabled")
-            writeProbeLog("[settings] menuBar=\(showMenuBarItem ? "on" : "off")")
+            UserDefaults.standard.set(batteryAction.rawValue, forKey: "power.batteryAction")
+            PowerManagementManager.shared.settingsChanged()
+        }
+    }
+
+    var lowPowerAction: PowerSavingAction = {
+        if let raw = UserDefaults.standard.string(forKey: "power.lowPowerAction"),
+           let parsed = PowerSavingAction(rawValue: raw) {
+            return parsed
+        }
+        return .off
+    }() {
+        didSet {
+            UserDefaults.standard.set(lowPowerAction.rawValue, forKey: "power.lowPowerAction")
+            PowerManagementManager.shared.settingsChanged()
+        }
+    }
+
+    var onAllDownloadsComplete: AllDownloadsCompleteAction =
+        AllDownloadsCompleteAction(
+            rawValue: UserDefaults.standard.string(forKey: "transfers.allDoneAction") ?? "none"
+        ) ?? .none {
+        didSet {
+            UserDefaults.standard.set(onAllDownloadsComplete.rawValue, forKey: "transfers.allDoneAction")
+        }
+    }
+
+    var showMenuBarItem: Bool {
+        get { menuBarBehavior != .never }
+        set { menuBarBehavior = newValue ? .always : .never }
+    }
+
+    var menuBarBehavior: MenuBarBehavior = {
+        if let raw = UserDefaults.standard.string(forKey: "menuBar.behavior"),
+           let parsed = MenuBarBehavior(rawValue: raw) {
+            return parsed
+        }
+        let legacyEnabled = UserDefaults.standard.object(forKey: "menuBar.enabled") as? Bool ?? true
+        return legacyEnabled ? .always : .never
+    }() {
+        didSet {
+            UserDefaults.standard.set(menuBarBehavior.rawValue, forKey: "menuBar.behavior")
+            UserDefaults.standard.set(menuBarBehavior != .never, forKey: "menuBar.enabled")
+            writeProbeLog("[settings] menuBarBehavior=\(menuBarBehavior.rawValue)")
             NotificationCenter.default.post(name: .driftMenuBarSettingChanged, object: nil)
+        }
+    }
+
+    var runInBackground: Bool =
+        UserDefaults.standard.object(forKey: "app.runInBackground") as? Bool ?? true {
+        didSet {
+            guard oldValue != runInBackground else { return }
+            UserDefaults.standard.set(runInBackground, forKey: "app.runInBackground")
+            writeProbeLog("[settings] runInBackground=\(runInBackground)")
+            NotificationCenter.default.post(name: .driftShortcutsChanged, object: nil)
+            NotificationCenter.default.post(name: .driftMenuBarSettingChanged, object: nil)
+        }
+    }
+
+    var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
+    var launchAtLoginError: String?
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled) || enabled
+            UserDefaults.standard.set(launchAtLogin, forKey: "app.launchAtLogin")
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            launchAtLoginError = error.localizedDescription
         }
     }
 

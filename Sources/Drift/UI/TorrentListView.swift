@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import SwiftUI
 import AppKit
+import QuickLookUI
+import SwiftUI
 
 struct TorrentListView: View {
     @Bindable var model: ListViewModel
@@ -90,6 +91,13 @@ struct TorrentListView: View {
             Button("Cancel", role: .cancel) {
                 model.cancelDialog()
             }
+        }
+        .sheet(item: $model.scheduleControlsTarget) { torrent in
+            TorrentControlsSheet(
+                model: model,
+                torrent: torrent,
+                targets: model.scheduleControlsTargets.isEmpty ? [torrent.id] : model.scheduleControlsTargets
+            )
         }
     }
 
@@ -185,22 +193,17 @@ private extension View {
 @TableColumnBuilder<TorrentSummary, KeyPathComparator<TorrentSummary>>
 @MainActor private func midColumns(_ model: ListViewModel)
     -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
-    timeColumn(model)
-    categoryColumn(model)
-    tagsColumn(model)
-    ratioColumn(model)
-    addedColumn(model)
     seedsColumn(model)
+    peersColumn(model)
+    ratioColumn(model)
 }
 
 @TableColumnBuilder<TorrentSummary, KeyPathComparator<TorrentSummary>>
 @MainActor private func tailColumns(_ model: ListViewModel)
     -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
-    peersColumn(model)
-    availabilityColumn(model)
-    downloadedColumn(model)
-    uploadedColumn(model)
-    savePathColumn(model)
+    addedColumn(model)
+    categoryColumn(model)
+    tagsColumn(model)
 }
 
 // Extraction keeps the Table's column closure small enough to type-check.
@@ -306,22 +309,6 @@ private struct TorrentCellView: View {
     }
 }
 
-@MainActor private func timeColumn(_ model: ListViewModel)
-    -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
-    TableColumn(
-        "Time",
-        sortUsing: KeyPathComparator(\TorrentSummary.timeActive)
-    ) { torrent in
-        TorrentCellView(
-            alignment: .trailing,
-            text: Text(DesignSystem.Format.duration(torrent.timeActive)),
-            tint: .secondary
-        )
-    }
-    .width(80)
-    .customizationID("timeActive")
-}
-
 @MainActor private func categoryColumn(_ model: ListViewModel)
     -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
     TableColumn(
@@ -335,6 +322,7 @@ private struct TorrentCellView: View {
     }
     .width(100)
     .customizationID("category")
+    .defaultVisibility(.hidden)
 }
 
 @MainActor private func tagsColumn(_ model: ListViewModel)
@@ -350,6 +338,7 @@ private struct TorrentCellView: View {
     }
     .width(100)
     .customizationID("tags")
+    .defaultVisibility(.hidden)
 }
 
 @MainActor private func ratioColumn(_ model: ListViewModel)
@@ -365,6 +354,7 @@ private struct TorrentCellView: View {
     }
     .width(70)
     .customizationID("ratio")
+    .defaultVisibility(.hidden)
 }
 
 @MainActor private func addedColumn(_ model: ListViewModel)
@@ -381,6 +371,7 @@ private struct TorrentCellView: View {
     }
     .width(110)
     .customizationID("addedOn")
+    .defaultVisibility(.hidden)
 }
 
 @MainActor private func addedDisplay(_ torrent: TorrentSummary) -> String {
@@ -404,6 +395,7 @@ private struct TorrentCellView: View {
     }
     .width(60)
     .customizationID("seeds")
+    .defaultVisibility(.hidden)
 }
 
 @MainActor private func peersColumn(_ model: ListViewModel)
@@ -419,67 +411,7 @@ private struct TorrentCellView: View {
     }
     .width(60)
     .customizationID("peers")
-}
-
-@MainActor private func availabilityColumn(_ model: ListViewModel)
-    -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
-    TableColumn(
-        "Avail.",
-        sortUsing: KeyPathComparator(\TorrentSummary.availability)
-    ) { torrent in
-        TorrentCellView(
-            alignment: .trailing,
-            text: Text(torrent.progress >= 1 ? "∞" : String(format: "%.2f", torrent.availability))
-        )
-    }
-    .width(70)
-    .customizationID("availability")
-}
-
-@MainActor private func downloadedColumn(_ model: ListViewModel)
-    -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
-    TableColumn(
-        "Downloaded",
-        sortUsing: KeyPathComparator(\TorrentSummary.downloaded)
-    ) { torrent in
-        TorrentCellView(
-            alignment: .trailing,
-            text: Text(DesignSystem.Format.size(torrent.downloaded))
-        )
-    }
-    .width(100)
-    .customizationID("downloaded")
-}
-
-@MainActor private func uploadedColumn(_ model: ListViewModel)
-    -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
-    TableColumn(
-        "Uploaded",
-        sortUsing: KeyPathComparator(\TorrentSummary.uploaded)
-    ) { torrent in
-        TorrentCellView(
-            alignment: .trailing,
-            text: Text(DesignSystem.Format.size(torrent.uploaded))
-        )
-    }
-    .width(100)
-    .customizationID("uploaded")
-}
-
-@MainActor private func savePathColumn(_ model: ListViewModel)
-    -> some TableColumnContent<TorrentSummary, KeyPathComparator<TorrentSummary>> {
-    TableColumn(
-        "Save Path",
-        sortUsing: KeyPathComparator(\TorrentSummary.savePath)
-    ) { torrent in
-        TorrentCellView(
-            alignment: .leading,
-            text: Text(torrent.savePath.isEmpty ? "—" : torrent.savePath),
-            truncates: true
-        )
-    }
-    .width(140)
-    .customizationID("savePath")
+    .defaultVisibility(.hidden)
 }
 
 /// Boost section of the torrent row context menu. Shows eligibility
@@ -515,7 +447,6 @@ private struct TorrentBoostMenu: View {
         }
         .disabled(
             !model.isConnected
-                || !BoosterSettings.shared.enabled
                 || torrent.progress >= 1
         )
         Button {
@@ -525,7 +456,6 @@ private struct TorrentBoostMenu: View {
         }
         .disabled(
             !model.isConnected
-                || !BoosterSettings.shared.enabled
                 || torrent.progress >= 1
         )
         if let info = eligibility, info.boostable {
@@ -579,6 +509,15 @@ private struct TorrentRowMenu: View {
         }
         .disabled(!model.isConnected)
 
+        if torrent.status == .error {
+            Button(role: .destructive) {
+                model.requestRemoval(targets, deleteFiles: true)
+            } label: {
+                Label("Delete Corrupted Data & Remove…", systemImage: "exclamationmark.triangle")
+            }
+            .disabled(!model.isConnected)
+        }
+
         Divider()
 
         Button {
@@ -607,6 +546,15 @@ private struct TorrentRowMenu: View {
         .disabled(!model.isConnected)
 
         Button {
+            let contentPath = (NSString(string: torrent.savePath).expandingTildeInPath as NSString)
+                .appendingPathComponent(torrent.name)
+            QuickLookPreviewController.shared.preview(path: contentPath)
+        } label: {
+            Label("Quick Look", systemImage: "eye")
+        }
+        .disabled(torrent.savePath.isEmpty)
+
+        Button {
             let expanded = NSString(string: torrent.savePath).expandingTildeInPath
             guard FileManager.default.isReadableFile(atPath: expanded) else {
                 writeProbeLog("[ui] open destination skipped (unreadable) \(expanded)")
@@ -622,6 +570,25 @@ private struct TorrentRowMenu: View {
         Divider()
 
         TorrentBoostMenu(model: model, torrent: torrent)
+
+        Button {
+            model.scheduleControlsTargets = targets
+            model.scheduleControlsTarget = torrent
+        } label: {
+            Label("Speed & Schedule…", systemImage: "timer")
+        }
+        .disabled(!model.isConnected)
+
+        Menu {
+            speedLimitButton("Unlimited", bytes: 0, torrent: torrent, targets: targets)
+            speedLimitButton("512 KB/s", bytes: 512 * 1024, torrent: torrent, targets: targets)
+            speedLimitButton("1 MB/s", bytes: 1024 * 1024, torrent: torrent, targets: targets)
+            speedLimitButton("5 MB/s", bytes: 5 * 1024 * 1024, torrent: torrent, targets: targets)
+            speedLimitButton("10 MB/s", bytes: 10 * 1024 * 1024, torrent: torrent, targets: targets)
+        } label: {
+            Label("Download Speed Limit", systemImage: "speedometer")
+        }
+        .disabled(!model.isConnected)
 
         Menu {
             Button {
@@ -760,9 +727,183 @@ private struct TorrentRowMenu: View {
         } label: {
             Label("Copy Name", systemImage: "doc.on.doc")
         }
+
+        Button {
+            var comps = URLComponents()
+            comps.scheme = "magnet"
+            var items = [
+                URLQueryItem(name: "xt", value: "urn:btih:\(torrent.id)"),
+                URLQueryItem(name: "dn", value: torrent.name),
+            ]
+            if let trackers = model.details(for: torrent.id)?.trackers {
+                for tracker in trackers where tracker.url.hasPrefix("http") || tracker.url.hasPrefix("udp") || tracker.url.hasPrefix("wss") {
+                    items.append(URLQueryItem(name: "tr", value: tracker.url))
+                }
+            }
+            comps.queryItems = items
+            let magnet = comps.string ?? "magnet:?xt=urn:btih:\(torrent.id)"
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(magnet, forType: .string)
+        } label: {
+            Label("Copy Magnet Link", systemImage: "link")
+        }
+
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(torrent.id, forType: .string)
+        } label: {
+            Label("Copy Info Hash", systemImage: "number")
+        }
     }
 
     private func actionUnavailable(_ specialCase: Bool) -> Bool {
         specialCase || !model.isConnected
+    }
+
+    private func speedLimitButton(_ label: String, bytes: Int, torrent: TorrentSummary, targets: [String]) -> some View {
+        Button {
+            model.setTorrentLimits(ids: targets, downloadBytesPerSec: bytes, uploadBytesPerSec: torrent.uploadLimit)
+        } label: {
+            if torrent.downloadLimit == bytes {
+                Label(label, systemImage: "checkmark")
+            } else {
+                Text(label)
+            }
+        }
+    }
+}
+
+private struct TorrentControlsSheet: View {
+    @Bindable var model: ListViewModel
+    let torrent: TorrentSummary
+    let targets: [String]
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var downloadKiB: Int
+    @State private var uploadKiB: Int
+    @State private var schedule: TorrentSchedule
+    @State private var startDate: Date
+
+    init(model: ListViewModel, torrent: TorrentSummary, targets: [String]) {
+        self.model = model
+        self.torrent = torrent
+        self.targets = targets
+        _downloadKiB = State(initialValue: max(0, torrent.downloadLimit / 1024))
+        _uploadKiB = State(initialValue: max(0, torrent.uploadLimit / 1024))
+        let existing = TorrentScheduleStore.shared.schedule(for: torrent.id)
+        _schedule = State(initialValue: existing)
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        comps.hour = existing.startMinutes / 60
+        comps.minute = existing.startMinutes % 60
+        _startDate = State(initialValue: Calendar.current.date(from: comps) ?? Date())
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Speed & Schedule").font(.title3.bold())
+                Text(targets.count > 1 ? "\(targets.count) selected torrents" : torrent.name)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+            }
+
+            Form {
+                Section("Per-Torrent Speed Limits (KB/s, 0 = unlimited)") {
+                    HStack {
+                        Text("Download limit (KB/s)")
+                        Spacer()
+                        TextField("", value: $downloadKiB, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 100)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    HStack {
+                        Text("Upload limit (KB/s)")
+                        Spacer()
+                        TextField("", value: $uploadKiB, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 100)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+
+                Section("Run Timing Schedule") {
+                    Toggle("Enable automatic schedule", isOn: $schedule.enabled)
+                    if schedule.enabled {
+                        DatePicker("When to run", selection: $startDate, displayedComponents: .hourAndMinute)
+                        Picker("How long to run", selection: $schedule.durationMinutes) {
+                            Text("15 minutes").tag(15)
+                            Text("30 minutes").tag(30)
+                            Text("1 hour").tag(60)
+                            Text("2 hours").tag(120)
+                            Text("4 hours").tag(240)
+                            Text("8 hours").tag(480)
+                        }
+                        Picker("Repeat every", selection: $schedule.intervalHours) {
+                            Text("1 hour").tag(1)
+                            Text("2 hours").tag(2)
+                            Text("4 hours").tag(4)
+                            Text("6 hours").tag(6)
+                            Text("12 hours").tag(12)
+                            Text("24 hours (daily)").tag(24)
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Apply") {
+                    let comps = Calendar.current.dateComponents([.hour, .minute], from: startDate)
+                    schedule.startMinutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+                    model.setTorrentLimits(
+                        ids: targets,
+                        downloadBytesPerSec: max(0, downloadKiB) * 1024,
+                        uploadBytesPerSec: max(0, uploadKiB) * 1024
+                    )
+                    for id in targets {
+                        TorrentScheduleStore.shared.setSchedule(schedule, for: id)
+                    }
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440, height: 420)
+    }
+}
+
+@MainActor
+private final class QuickLookPreviewController: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    static let shared = QuickLookPreviewController()
+    private var previewURL: URL?
+
+    func preview(path: String) {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        previewURL = url
+        guard let panel = QLPreviewPanel.shared() else { return }
+        panel.dataSource = self
+        panel.delegate = self
+        if panel.isVisible {
+            panel.reloadData()
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated { previewURL == nil ? 0 : 1 }
+    }
+
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
+        MainActor.assumeIsolated { previewURL as NSURL? }
     }
 }

@@ -123,6 +123,8 @@ final class ListViewModel {
     var showBoostSheet = false
     var boostTarget: TorrentSummary?
     var boostMirrorText = ""
+    var scheduleControlsTarget: TorrentSummary?
+    var scheduleControlsTargets: [String] = []
     /// Sources handed over from the OS (magnet URLs, dropped .torrent files)
     /// that the add sheet should present pre-filled.
     var pendingAddHandoff: AddSource?
@@ -132,6 +134,7 @@ final class ListViewModel {
     var pendingRemovalDeletesFiles = false
     private var detailsCache: [String: TorrentDetails] = [:]
     private var detailsFetching = false
+    private var probedCommentHashes: Set<String> = []
     private var lastAutoCollapse = Date.distantPast
     private(set) var windowVisible = true
     private let completionMonitor: CompletionMonitor?
@@ -144,6 +147,9 @@ final class ListViewModel {
         self.engine = engine
         self.connectionState = connectionState
         self.completionMonitor = completionMonitor
+        for optionalColumn in ["seeds", "peers", "ratio", "addedOn", "category", "tags"] {
+            columnCustomization[visibility: optionalColumn] = .hidden
+        }
         LeechGuard.shared.performBan = { [weak self] ips in
             await self?.banIPs(ips)
         }
@@ -153,6 +159,20 @@ final class ListViewModel {
         LeechGuard.shared.performUnban = { [weak self] ips in
             await self?.removeBannedIPs(ips)
         }
+        PowerManagementManager.shared.activeTorrentIDs = { [weak self] in
+            self?.torrents.filter { $0.status != .stopped && $0.status != .error }.map(\.id) ?? []
+        }
+        PowerManagementManager.shared.pauseTorrents = { [weak self] ids in
+            self?.stopTorrents(ids)
+        }
+        PowerManagementManager.shared.resumeTorrents = { [weak self] ids in
+            self?.startTorrents(ids)
+        }
+        PowerManagementManager.shared.setThrottle = { [weak self] throttled in
+            SpeedSettings.shared.setAlternativeEnabled(throttled)
+            self?.synchronizeSpeedLimits()
+        }
+        PowerManagementManager.shared.settingsChanged()
         refresh()
     }
 
@@ -177,8 +197,13 @@ final class ListViewModel {
             self?.handleConnectionLost(message)
         }
         LeechGuard.shared.startReview(using: embedded)
+        let engineStartedAt = ContinuousClock.now
+        DriftTelemetry.shared.diagnostic("engine_start_attempt", failure: false)
         do {
             let version = try await embedded.start()
+            let duration = engineStartedAt.duration(to: .now).components
+            DriftTelemetry.shared.timing("engine_ready_seconds",
+                seconds: Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
             guard embedded.isConnected else { return }
             detailsCache.removeAll()
             connectionState = .connected(version: version)
@@ -188,6 +213,7 @@ final class ListViewModel {
             if !embedded.isConnected {
                 connectionState = .failed(message: error.localizedDescription)
             }
+            DriftTelemetry.shared.diagnostic("engine_start_failed")
             writeProbeLog("[sync] embedded connect failed: \(error.localizedDescription)")
         }
     }
@@ -197,7 +223,15 @@ final class ListViewModel {
         writeProbeLog("[sync] connection lost: \(message)")
     }
 
+    var canExpandDetails: Bool {
+        !showSearchPane && !showStatsPane && !showRSSPane
+    }
+
     func toggleDetails() {
+        guard canExpandDetails else {
+            collapseDetailsIfOpen()
+            return
+        }
         guard Date().timeIntervalSince(lastAutoCollapse) > 0.3 else {
             writeProbeLog("[model] toggleDetails suppressed")
             return
@@ -209,9 +243,15 @@ final class ListViewModel {
     /// Menu entry: opens the details panel for the selection without
     /// toggling (ignored when already expanded).
     func openDetails() {
+        guard canExpandDetails else { return }
         guard detailsCollapsed else { return }
         setDetailsExpanded(true)
         writeProbeLog("[model] openDetails from row menu")
+    }
+
+    func collapseDetailsIfOpen() {
+        guard !detailsCollapsed || detailsProgress > 0 else { return }
+        setDetailsExpanded(false)
     }
 
     func collapseDetailsFromOutsideClick() {
@@ -306,6 +346,16 @@ final class ListViewModel {
             if selectedIDs.contains(id) || detailsCache[id] != nil {
                 detailsCache[id] = fetched
             }
+            if !probedCommentHashes.contains(id) {
+                let candidates = TorrentMirrorDiscovery.candidateWebSeeds(
+                    sourceURL: nil,
+                    comment: fetched.general.comment
+                )
+                if !candidates.isEmpty {
+                    probedCommentHashes.insert(id)
+                    await TorrentMirrorDiscovery.probeAndAttach(hash: id, candidates: candidates, engine: engine)
+                }
+            }
         }
     }
 
@@ -391,10 +441,19 @@ final class ListViewModel {
                 RSSManager.shared.start { [weak self] source, options in
                     self?.confirmAdd(source: source, options: options)
                 }
+                PluginsManager.shared.startUpdateChecks()
             }
         }
         if SpeedSettings.shared.evaluateSchedule() {
             synchronizeSpeedLimits()
+        }
+        if isConnected {
+            ActivityTracker.shared.recordActivity()
+            TorrentScheduleStore.shared.evaluate(
+                torrents: torrents,
+                start: { [weak self] ids in self?.startTorrents(ids) },
+                stop: { [weak self] ids in self?.stopTorrents(ids) }
+            )
         }
         completionMonitor?.observe(torrents: torrents)
         reloadOrganizers()
@@ -429,15 +488,16 @@ final class ListViewModel {
 
     /// Web seeds are used automatically. The UI asks for an HTTP mirror when no seed is known.
     func requestBoost(for torrent: TorrentSummary) {
-        guard BoosterSettings.shared.enabled, isConnected else {
-            writeProbeLog("[booster] boost ignored: disabled or not connected")
+        guard isConnected else {
+            writeProbeLog("[booster] boost ignored: not connected")
             return
         }
         guard torrent.progress < 1 else {
             writeProbeLog("[booster] boost ignored: torrent already complete")
             return
         }
-        if let info = DownloadCenter.shared.eligibility(for: torrent.id), info.boostable {
+        if BoosterSettings.shared.enabled,
+           let info = DownloadCenter.shared.eligibility(for: torrent.id), info.boostable {
             launchBoost(torrent, mirror: nil)
         } else {
             requestBoostMirrorPrompt(for: torrent)
@@ -454,7 +514,19 @@ final class ListViewModel {
 
     func confirmBoostMirror() {
         guard let torrent = boostTarget else { return }
+        if !BoosterSettings.shared.enabled {
+            BoosterSettings.shared.enabled = true
+            BoosterSettings.shared.save()
+        }
         let mirror = boostMirrorText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alreadyBoostable = DownloadCenter.shared.eligibility(for: torrent.id)?.boostable == true
+        if mirror.isEmpty, alreadyBoostable {
+            showBoostSheet = false
+            launchBoost(torrent, mirror: nil)
+            boostTarget = nil
+            boostMirrorText = ""
+            return
+        }
         guard let url = URL(string: mirror),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
@@ -649,6 +721,7 @@ final class ListViewModel {
         guard visible != windowVisible else { return }
         windowVisible = visible
         writeProbeLog("[lifecycle] window \(visible ? "visible" : "hidden")")
+        NotificationCenter.default.post(name: .driftMenuBarSettingChanged, object: nil)
     }
 
     func transferStats() -> (downloading: Int, seeding: Int, progress: Double) {
@@ -662,6 +735,22 @@ final class ListViewModel {
 
     func confirmAdd(source: AddSource, options: AddOptions) {
         guard let engine, isConnected else { return }
+        if case .magnetOrURL(let rawURL) = source,
+           let parsed = Self.parseMagnetDuplicateInfo(rawURL),
+           let existing = torrents.first(where: { $0.id.caseInsensitiveCompare(parsed.btih) == .orderedSame }) {
+            if !parsed.trackers.isEmpty {
+                engine.addTrackers(id: existing.id, urls: parsed.trackers)
+            }
+            if !parsed.webSeeds.isEmpty {
+                engine.addWebSeeds(id: existing.id, urls: parsed.webSeeds)
+            }
+            selectedIDs = [existing.id]
+            refresh()
+            showAddSheet = false
+            pendingAddHandoff = nil
+            writeProbeLog("[sheet] merged duplicate magnet \(existing.id)")
+            return
+        }
         let summary = engine.addTorrent(source: source, options: options)
         if engine is EmbeddedEngine { pendingAddSelection = summary.id }
         else { selectedIDs = [summary.id] }
@@ -697,6 +786,16 @@ final class ListViewModel {
         engine.start(ids: ids)
         refresh()
         writeProbeLog("[engine] start ids=\(ids.sorted().joined(separator: ","))")
+    }
+
+    func setTorrentLimits(ids: [String], downloadBytesPerSec: Int, uploadBytesPerSec: Int) {
+        guard !ids.isEmpty, let engine, isConnected else { return }
+        engine.setTorrentLimits(
+            ids: ids,
+            downloadBytesPerSec: max(0, downloadBytesPerSec),
+            uploadBytesPerSec: max(0, uploadBytesPerSec)
+        )
+        refresh()
     }
 
     /// qB keyboard behavior: space on a selection pauses the active torrents,
@@ -767,6 +866,7 @@ final class ListViewModel {
     private(set) var searchRunning = false
     private(set) var searchQuery = ""
     var searchDraft = ""
+    var setupSettingsDestination: SetupDestination?
     var searchSettingsRequest = 0
     var tunnelSettingsRequest = 0
     private(set) var searchNotice: String?
@@ -797,6 +897,7 @@ final class ListViewModel {
         if enabled {
             showSearchPane = false
             showRSSPane = false
+            collapseDetailsIfOpen()
             refreshStatistics()
         }
         writeProbeLog("[engine] stats pane \(enabled)")
@@ -808,6 +909,7 @@ final class ListViewModel {
         if enabled {
             showSearchPane = false
             showStatsPane = false
+            collapseDetailsIfOpen()
         }
         writeProbeLog("[rss] pane \(enabled)")
     }
@@ -822,6 +924,7 @@ final class ListViewModel {
         if enabled {
             showStatsPane = false
             showRSSPane = false
+            collapseDetailsIfOpen()
         }
         writeProbeLog("[search] pane \(enabled)")
     }
@@ -914,10 +1017,27 @@ final class ListViewModel {
 
     func setPluginEnabled(_ enabled: Bool, id: String) {
         PluginsManager.shared.setEnabled(enabled, id: id, engine: engine)
+        DriftTelemetry.shared.recordPluginStatus(plugin: id, status: enabled ? "enabled" : "disabled")
     }
 
     func runPluginAction(id: String) async {
-        await PluginsManager.shared.runAction(id: id, engine: engine)
+        let manager = PluginsManager.shared
+        guard !manager.busyPluginIDs.contains(id) else { return }
+        let previous = manager.plugins.first { $0.id == id }?.lastUpdated
+        await manager.runAction(id: id, engine: engine)
+        let current = manager.plugins.first { $0.id == id }?.lastUpdated
+        if id == "trackers-sync" || id == "ip-blocklist" {
+            DriftTelemetry.shared.recordPluginStatus(plugin: id, status: current != previous ? "sync_success" : "sync_failed")
+        }
+    }
+
+    func syncPluginUpdates() async {
+        let manager = PluginsManager.shared
+        let ids = manager.pluginsWithUpdates.map(\.id)
+        manager.pendingUpdatePrompt = false
+        for id in ids {
+            await runPluginAction(id: id)
+        }
     }
 
     func engineVersionInfo() -> (engine: String, version: String, libtorrent: String, listenPort: Int) {
@@ -1106,5 +1226,21 @@ final class ListViewModel {
 
     func resumeAll() {
         startTorrents(torrents.filter { $0.status == .stopped }.map(\.id))
+    }
+
+    private static func parseMagnetDuplicateInfo(_ raw: String) -> (btih: String, trackers: [String], webSeeds: [String])? {
+        guard let comps = URLComponents(string: raw),
+              comps.scheme?.lowercased() == "magnet",
+              let items = comps.queryItems,
+              let xt = items.first(where: { $0.name.lowercased() == "xt" })?.value else {
+            return nil
+        }
+        let prefix = "urn:btih:"
+        guard xt.lowercased().hasPrefix(prefix) else { return nil }
+        let btih = String(xt.dropFirst(prefix.count))
+        guard !btih.isEmpty else { return nil }
+        let trackers = items.filter { $0.name.lowercased() == "tr" }.compactMap(\.value).filter { !$0.isEmpty }
+        let webSeeds = items.filter { $0.name.lowercased() == "ws" }.compactMap(\.value).filter { !$0.isEmpty }
+        return (btih, trackers, webSeeds)
     }
 }
