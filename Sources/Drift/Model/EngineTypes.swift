@@ -91,6 +91,7 @@ struct SessionSettingsPayload: Codable, Equatable, Sendable {
     var randomPort: Bool = false
     var listenInterface: String = ""
     var outgoingInterface: String = ""
+    var peerRates: [String:[Int]]? = [:]
     var protocolMode: String = "both"  // both | tcp | utp
     var enableUPnP: Bool = false
     var enableNATPMP: Bool = false

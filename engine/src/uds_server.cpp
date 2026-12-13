@@ -47,13 +47,18 @@ bool UdsServer::start(std::string const& path, Handler handler, std::string& err
   std::error_code ec;
   auto parent = std::filesystem::path(path_).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-  ::unlink(path_.c_str());
-
   if (path_.size() >= sizeof(sockaddr_un{}.sun_path)) {
     error = "socket path too long";
     return false;
   }
 
+  struct stat existing{};
+  if (::lstat(path_.c_str(), &existing) == 0) {
+    if (!S_ISSOCK(existing.st_mode) || existing.st_uid != ::geteuid() || ::unlink(path_.c_str()) != 0) {
+      error = "Cannot replace existing socket path";
+      return false;
+    }
+  }
   listenFd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
   if (listenFd_ < 0) {
     error = std::string("socket: ") + std::strerror(errno);
@@ -68,12 +73,21 @@ bool UdsServer::start(std::string const& path, Handler handler, std::string& err
     listenFd_ = -1;
     return false;
   }
-  ::chmod(path_.c_str(), 0600);
+  struct stat bound{};
+  if (::lstat(path_.c_str(), &bound) != 0 || !S_ISSOCK(bound.st_mode) ||
+      bound.st_uid != ::geteuid() || ::lchmod(path_.c_str(), 0600) != 0) {
+    error = "Cannot secure engine socket";
+    ::close(listenFd_);
+    listenFd_ = -1;
+    return false;
+  }
+  socketInode_ = bound.st_ino;
+  socketDevice_ = bound.st_dev;
   if (::listen(listenFd_, 8) != 0) {
     error = std::string("listen: ") + std::strerror(errno);
     ::close(listenFd_);
     listenFd_ = -1;
-    ::unlink(path_.c_str());
+    stop();
     return false;
   }
   int flags = ::fcntl(listenFd_, F_GETFL, 0);
@@ -91,7 +105,11 @@ void UdsServer::stop() {
     listenFd_ = -1;
   }
   if (!path_.empty()) {
-    ::unlink(path_.c_str());
+    struct stat current{};
+    if (socketInode_ && ::lstat(path_.c_str(), &current) == 0 &&
+        S_ISSOCK(current.st_mode) && current.st_dev == socketDevice_ &&
+        current.st_ino == socketInode_) ::unlink(path_.c_str());
+    socketInode_ = 0;
     path_.clear();
   }
 }
@@ -136,6 +154,12 @@ void UdsServer::acceptClients() {
     if (fd < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
       return;
+    }
+    uid_t uid{};
+    gid_t gid{};
+    if (::getpeereid(fd, &uid, &gid) != 0 || uid != ::geteuid()) {
+      ::close(fd);
+      continue;
     }
     Client client;
     client.fd = fd;

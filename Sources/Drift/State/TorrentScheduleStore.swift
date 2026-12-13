@@ -176,7 +176,7 @@ final class TorrentScheduleStore {
             } else if appliedStops.insert(id).inserted {
                 if let file {
                     PowerManagementManager.shared.cancelFile(file.id)
-                    if file.status == .running || file.status == .probing { file.pause() }
+                    if file.status == .idle || file.status == .running || file.status == .probing { file.pause() }
                 } else {
                     PowerManagementManager.shared.cancelAutomaticResume(for: [id])
                     if byID[id]?.status != .stopped { toStop.append(id) }

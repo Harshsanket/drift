@@ -80,10 +80,24 @@ final class SpeedSettings {
 
     var loaded: Bool { profiles != nil }
     var alternativeEnabled: Bool { profiles?.alternativeEnabled ?? false }
+    private var timer: Task<Void,Never>?
+    private(set) var temporaryUntil: Date?
+    func temporaryAlternative(seconds: Int, sync: @escaping @MainActor () -> Void) {
+        timer?.cancel()
+        temporaryUntil = seconds > 0 ? Date().addingTimeInterval(Double(seconds)) : nil
+        sync()
+        guard seconds > 0 else { return }
+        timer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds), clock: .continuous) } catch { return }
+            self?.temporaryUntil = nil
+            sync()
+        }
+    }
+
     var powerThrottled = false
     var activeLimits: Limits? {
         guard let profiles else { return nil }
-        return powerThrottled || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
+        return temporaryUntil != nil || powerThrottled || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
     }
 
     init(defaults: UserDefaults = .standard) {

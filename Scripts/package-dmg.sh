@@ -260,13 +260,11 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Reuse DHT contacts across restarts and balance new TCP peers across selected networks without requiring web seeds.
-- Choose networks for direct downloads and torrent web seeds. Auto adjusts parallel requests to server and disk conditions.
-- Schedule downloads by weekday, with an optional end time and Home countdowns.
-- Keep active downloads running with the lid closed through the Prevent idle sleep option. Settings shows the protection state.
-- Pause or throttle transfers on battery and in Low Power Mode without changing your saved speed profile.
-- Test an iPhone USB connection in Statistics, including IPv6/NAT64 networks.
-- Check for duplicates, pause on low disk space and see why a transfer may be stalled.
+- Share a download queue across torrents and direct files.
+- Set upload and download limits for torrent peers by adapter. Save HTTP network selections and daily budgets separately.
+- Recover peer discovery after network changes and distinguish skipped tracker routes from failures.
+- Import URL batches, retry failed files and replace expired links with identity checks.
+- Temporarily apply alternative speed limits for 15, 30 or 60 minutes.
 
 ## Install
 
@@ -294,7 +292,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION improves peer discovery and balancing across networks and includes adaptive downloads, weekday schedules, closed-lid transfer protection and storage checks.]]></description>
+      <description><![CDATA[Drift $VERSION adds a shared download queue, per-network limits, improved peer recovery, batch imports and temporary speed limits.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

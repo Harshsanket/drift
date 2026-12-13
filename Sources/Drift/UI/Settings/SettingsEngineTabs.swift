@@ -231,6 +231,27 @@ struct NetworkConnectionTab: View {
     @State private var interfaces: [String] = []
     @State private var interfaceLabels: [String: String] = [:]
 
+    private func peerRate(_ name: String, _ index: Int) -> Binding<Int> {
+        Binding<Int>(
+            get: {
+                guard let pair = store.draft.peerRates?[name], pair.count == 2 else { return 0 }
+                return pair[index]
+            },
+            set: { value in
+                var rates = store.draft.peerRates ?? [:]
+                var pair = rates[name] ?? [0, 0]
+                if pair.count != 2 { pair = [0, 0] }
+                pair[index] = min(1000000, max(0, value))
+                rates[name] = pair == [0, 0] ? nil : pair
+                store.draft.peerRates = rates
+            })
+    }
+
+    private var rateInterfaces: [String] {
+        let saved = Array((store.draft.peerRates ?? [:]).keys)
+        return Set(interfaces + saved).sorted()
+    }
+
     private var outgoingInterfaces: [String] {
         store.draft.outgoingInterface.split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
@@ -276,7 +297,7 @@ struct NetworkConnectionTab: View {
 
             Section("Network Interface Binding") {
                 Picker("Listen interface", selection: $store.draft.listenInterface) {
-                    Text("Any (0.0.0.0)").tag("")
+                    Text("Automatic").tag("")
                     ForEach(interfaces, id: \.self) { iface in
                         Text(iface).tag(iface)
                     }
@@ -298,6 +319,22 @@ struct NetworkConnectionTab: View {
                     : "Drift distributes new TCP peers across selected networks and favors the one with fewer connections. Keep both networks online. Clear the selection to restore macOS routing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Torrent bandwidth by network") {
+                ForEach(rateInterfaces, id: \.self) { name in
+                    HStack {
+                        Text(outgoingNetworkLabel(name))
+                        Spacer()
+                        ForEach(0..<2, id: \.self) { index in
+                            Text(index == 0 ? "Down" : "Up")
+                            TextField("KiB/s", value: peerRate(name, index), format: .number.grouping(.never))
+                                .frame(width: 82)
+                        }
+                    }
+                }
+                Text("KiB/s across all peers on each local adapter. Zero means unlimited. Global limits still apply. These settings do not enable additional networks.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("Connection Limits") {
@@ -633,6 +670,13 @@ struct SpeedSettingsTab: View {
                     speedRow("Upload limit (KiB/s)", value: $speed.uploadLimit)
                     speedRow("Alternative download limit (KiB/s)", value: $speed.alternativeDownloadLimit)
                     speedRow("Alternative upload limit (KiB/s)", value: $speed.alternativeUploadLimit)
+                    Menu(speed.temporaryUntil.map { "Alt Speed until " + $0.formatted(date: .omitted, time: .shortened) } ?? "Temporary Alt Speed") {
+                        ForEach([15, 30, 60, 0], id: \.self) { minutes in
+                            Button(minutes == 0 ? "End timer" : "\(minutes) minutes") {
+                                speed.temporaryAlternative(seconds: minutes * 60) { model.synchronizeSpeedLimits() }
+                            }
+                        }
+                    }
                     if speed.powerThrottled {
                         Text("Power saving is using alternative limits until the power condition clears.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1050,6 +1094,32 @@ private struct BoosterNetworkRows: View {
                             .monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
+                HStack {
+                    ForEach(["Wi-Fi", "USB", "Combined"], id: \.self) { profile in
+                        Menu(profile) {
+                            Button("Save current selection") { routes.profiles[profile] = Array(routes.selected) }
+                                .disabled(routes.selected.isEmpty)
+                            if let saved = routes.profiles[profile] {
+                                Button("Apply " + saved.sorted().joined(separator: ", ")) { routes.selected = Set(saved) }
+                            }
+                        }
+                    }
+                }
+                ForEach(routes.selected.sorted(), id: \.self) { id in
+                    let bytes = routes.used(id, at: context.date)
+                    let budget = routes.budgets[id, default: 0]
+                    HStack {
+                        Text(id + " · " + ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+                            .foregroundStyle(budget > 0 && bytes / 900000 >= budget ? Color.orange : Color.secondary)
+                        Spacer()
+                        TextField("Mbps", value: Binding(get: { routes.caps[id] ?? 0 }, set: { routes.caps[id] = max(0,$0) }), format: .number).frame(width: 60)
+                        Text("Mbps")
+                        TextField("MB", value: Binding(get: { routes.budgets[id] ?? 0 }, set: { routes.budgets[id] = max(0,$0) }), format: .number).frame(width: 75)
+                        Text("MB/day")
+                    }
+                }
+                Text("Selected HTTP downloads and web seeds only. Zero means unlimited. Usage resets at local midnight. Orange indicates 90% used. In-flight data can exceed the budget. Profiles save network selections only.")
+                    .font(.caption).foregroundStyle(.secondary)
                 ForEach(routes.selected.subtracting(choices.map(\.id)).sorted(), id: \.self) { id in
                     HStack {
                         Text("\(id) · Offline").foregroundStyle(.orange)

@@ -1595,6 +1595,14 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         return SpeedSettings.Limits(download: download, upload: upload)
     }
 
+    func reserveQueue(limit: Int, files: Int) async throws -> Int {
+        let reply = try await request(["op": "shared_queue", "limit": limit, "files": files])
+        guard reply["ok"] as? Bool == true, let count = reply["running"] as? Int, count >= 0 else {
+            throw EmbeddedEngineError.protocolError("Could not coordinate download queue")
+        }
+        return count
+    }
+
     func setGlobalLimits(_ limits: SpeedSettings.Limits) async throws {
         let response = try await request([
             "op": "set_limits",

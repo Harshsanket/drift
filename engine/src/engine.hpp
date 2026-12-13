@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Drift engine — session, torrent state and wire protocol handlers.
 #pragma once
+#include "discovery.hpp"
 
 #include <boost/json.hpp>
 
@@ -39,6 +40,7 @@ struct SessionSettings {
   bool randomPort = false;
   std::string listenInterface;
   std::string outgoingInterface;
+  std::map<std::string, std::pair<int,int>> peerRates;
   std::string protocolMode = "both";  // both | tcp | utp
   bool enableUPnP = false;
   bool enableNATPMP = false;
@@ -288,6 +290,10 @@ class Engine {
 
   std::string stateDir_;
   EngineConfig config_;
+  int queueLimit_ = 0;
+  int reservedFiles_ = 0;
+  int torrentSlots() const;
+  boost::json::object coordinateQueue(boost::json::object const& request);
   Emit emit_;
 
   std::unique_ptr<lt::session> session_;
@@ -308,6 +314,8 @@ class Engine {
   std::int64_t startedAt_ = 0;
   std::int64_t lastStatsPostedAt_ = 0;
   std::int64_t discoveryAnnounceUntil_ = 0;
+  std::map<std::string, drift_discovery::Retry> discovery_;
+  unsigned networkGeneration_ = 0;
   std::int64_t discoveryRetryAt_ = 0;
   bool configDirty_ = false;
   std::uint64_t rid_ = 0;

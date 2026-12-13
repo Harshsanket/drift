@@ -171,6 +171,9 @@ final class ListViewModel {
         LeechGuard.shared.performUnban = { [weak self] ips in
             await self?.removeBannedIPs(ips)
         }
+        DownloadCenter.shared.torrentCount = { [weak self] in
+            self?.torrents.filter { [.downloading, .queued, .stalled].contains($0.status) }.count ?? 0
+        }
         PowerManagementManager.shared.directDownloads = { DownloadCenter.shared.downloads }
         PowerManagementManager.shared.activeTorrentIDs = { [weak self] in
             guard let self, self.isConnected, let engine = self.engine else { return [] }
@@ -479,7 +482,7 @@ final class ListViewModel {
         // HTTP boost pieces are submitted locally, outside libtorrent's peer rates.
         for boost in DownloadCenter.shared.boosts where boost.status != .done && boost.status != .failed {
             guard let index = updated.firstIndex(where: { $0.id == boost.hash }),
-                  updated[index].status != .stopped else {
+                  updated[index].status != .stopped, updated[index].status != .queued else {
                 boost.cancel()
                 continue
             }
@@ -493,6 +496,7 @@ final class ListViewModel {
             }
             if let connection = embedded.currentConnection(), speedLimitsConnection !== connection {
                 speedLimitsConnection = connection
+                DownloadCenter.shared.coordinate()
                 synchronizeSpeedLimits()
                 Task {
                     await EngineSettingsStore.shared.synchronize(with: embedded)

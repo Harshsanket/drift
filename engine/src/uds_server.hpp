@@ -3,6 +3,7 @@
 // protocol (EMBEDDED-ENGINE.md §5). One response per request; engine events
 // are broadcast to every connected client.
 #pragma once
+#include <sys/types.h>
 
 #include <boost/json.hpp>
 
@@ -45,6 +46,8 @@ class UdsServer {
   void handleFrame(Client& client, std::string const& payload);
 
   int listenFd_ = -1;
+  ino_t socketInode_ = 0;
+  dev_t socketDevice_ = 0;
   std::string path_;
   std::vector<Client> clients_;
   Handler handler_;

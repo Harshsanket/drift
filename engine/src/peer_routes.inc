@@ -5,7 +5,7 @@ std::size_t chosen = start;
 if (m_outgoing_interfaces.size() > 1
     && m_settings.get_int(settings_pack::proxy_type) == settings_pack::none)
 {
-    auto best = m_connections.size() + 1;
+    auto best = 2 * m_connections.size() + 1;
     bool rotatingRouteAvailable = false;
     for (std::size_t offset = 0; offset < m_outgoing_interfaces.size(); ++offset)
     {
@@ -20,10 +20,16 @@ if (m_outgoing_interfaces.size() > 1
             });
         if (route == m_cached_interfaces.end()) continue;
         if (offset == 0) rotatingRouteAvailable = true;
-        auto const count = std::size_t(std::count_if(m_connections.begin(), m_connections.end(),
-            [&](auto const& peer) {
-                return peer->local_endpoint().address() == route->interface_address;
-            }));
+        // An established peer delivering payload costs one slot. Pending
+        // or idle peers cost two. Bound the preference so both routes get
+        // opportunities even when one adapter starts with slower peers.
+        std::size_t count = 0;
+        for (auto const& peer : m_connections)
+        {
+            if (peer->local_endpoint().address() != route->interface_address
+                || peer->is_disconnecting()) continue;
+            count += peer->statistics().download_payload_rate() > 0 ? 1 : 2;
+        }
         if (count < best) { best = count; chosen = index; }
     }
     // No established peers may indicate a dead link. Retain round-robin

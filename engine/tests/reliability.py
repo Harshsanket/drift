@@ -4,6 +4,8 @@ Use --benchmark to measure idle CPU and full list requests on macOS.
 import argparse
 import base64
 import hashlib
+import http.server
+import threading
 import json
 import math
 import os
@@ -119,6 +121,115 @@ class Persistence(unittest.TestCase):
         self.e = Engine(Path(tmp.name))
         self.e.start()
         self.addCleanup(self.e.stop)
+
+    def test_incompatible_tracker_route_is_skipped(self):
+        self.assertTrue(self.e.call('set_session_settings', settings={
+            'enableDHT':False, 'enableLSD':False, 'listenInterface':'127.0.0.1'})['ok'])
+        url = b'udp://[::1]:46123/announce'
+        data = (b'd8:announce' + str(len(url)).encode() + b':' + url +
+                b'4:infod6:lengthi4e4:name7:fixture12:piece lengthi16384e6:pieces20:' +
+                hashlib.sha1(b'test').digest() + b'ee')
+        result = self.e.call('add', torrent=base64.b64encode(data).decode(), options={'stopped':False})
+        for _ in range(60):
+            row = self.e.call('details', id=result['id'])['torrent']['trackers'][0]
+            if row['status'] == 'Skipped': break
+            time.sleep(.1)
+        self.assertEqual(row['status'], 'Skipped')
+
+    def test_tracker_recovers_on_route_change(self):
+        seen = []
+        class LocalTracker(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if 'event=stopped' not in self.path:
+                    seen.append(time.monotonic())
+                reply = b'd8:intervali600e12:min intervali1e5:peers0:e'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), LocalTracker)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}/announce'.encode()
+        data = (b'd8:announce' + str(len(url)).encode() + b':' + url +
+                b'4:infod6:lengthi4e4:name7:fixture12:piece lengthi16384e6:pieces20:' +
+                hashlib.sha1(b'test').digest() + b'ee')
+        self.assertTrue(self.e.call('set_session_settings', settings={
+            'enableDHT':False, 'enableLSD':False, 'listenInterface':'127.0.0.1'})['ok'])
+        result = self.e.call('add', torrent=base64.b64encode(data).decode(), options={'stopped':False})
+        self.assertTrue(result['ok'])
+        for _ in range(60):
+            if seen: break
+            time.sleep(.1)
+        self.assertTrue(seen)
+        time.sleep(1)
+        self.assertTrue(self.e.call('set_session_settings', settings={'listenInterface':'lo0'})['ok'])
+        change = time.monotonic()
+        for _ in range(120):
+            if seen[-1] > change + 3: break
+            time.sleep(.1)
+        self.assertGreater(seen[-1], change + 3)
+        self.assertLessEqual(len(seen), 5)
+        self.assertEqual(self.e.call('details', id=result['id'])['torrent']['trackers'][0]['status'], 'Working')
+
+    def test_private_socket_and_safe_cleanup(self):
+        path = Path(self.e.path)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        path.unlink()
+        path.write_text("preserve")
+        self.e.stop()
+        try:
+            self.assertEqual(path.read_text(), "preserve")
+        finally:
+            path.unlink(missing_ok=True)
+            self.e.start()
+
+    def test_shared_queue_and_manual_pause(self):
+        def slots(files):
+            self.assertTrue(self.e.call('shared_queue', limit=2, files=files)['ok'])
+
+        def check(count):
+            for _ in range(50):
+                rows = self.e.call('list')['torrents']
+                active = sum(row['status'] in ('downloading', 'stalled') for row in rows.values())
+                if active == count:
+                    return rows
+                time.sleep(.1)
+            self.fail(str([(r['status'], r['autoManaged']) for r in rows.values()]))
+
+        slots(2)
+        ids = [self.e.add(i)['id'] for i in range(5)]
+        self.e.call('start', ids=ids)
+        self.e.call('force_start', ids=[ids[0]])
+        time.sleep(.4)
+        self.assertTrue(all(r['status'] == 'queued' for r in check(0).values()))
+        self.e.call('stop', ids=[ids[-1]])
+        for files in (1, 0, 2, 0, 1, 2):
+            slots(files)
+            self.assertEqual(check(2-files)[ids[-1]]['status'], 'stopped')
+        self.e.call('shared_queue', limit=0, files=0)
+        self.assertEqual(check(4)[ids[-1]]['status'], 'stopped')
+
+    def test_rate_validation_and_persistence(self):
+        valid = {'lo0': [128, 32], 'en0': [0, 100]}
+        def set_rates(value):
+            return self.e.call('set_session_settings', settings={'peerRates': value})['ok']
+        self.assertTrue(set_rates(valid))
+        for value in ([], {'en0': [1]}, {'en0': [-1, 2]}, {'en0': [1, 2**50]},
+                      {'lo0': [True, 1]}, {'../en0': [1, 1]}, {'en0': [1, '1']},
+                      {f'en{i}': [1, 1] for i in range(33)}):
+            self.assertFalse(set_rates(value))
+        for limit, files in ((1, 2), (-1, 0), (0, 1), (1, -1), (2**50, 1), (1, 'a')):
+            self.assertFalse(self.e.call('shared_queue', limit=limit, files=files)['ok'])
+        self.e.restart()
+        self.assertEqual(self.e.call('get_session_settings')['settings']['peerRates'], valid)
+        self.assertTrue(set_rates({}))
+        self.assertEqual(self.e.call('get_session_settings')['settings']['peerRates'], {})
 
     def test_add_retry_and_crash(self):
         with readonly(self.e.resume):

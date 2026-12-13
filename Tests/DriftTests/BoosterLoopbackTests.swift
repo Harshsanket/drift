@@ -21,10 +21,24 @@ import Testing
     let localURL = try #require(URL(string: "http://127.0.0.1:\(port)/bound?x=2"))
     var request = URLRequest(url: localURL)
     request.setValue("bytes=10-1023", forHTTPHeaderField: "Range")
-    let (bound, header) = try await PinnedHTTP.send(request, via: local, limit: 1014, metered: false)
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let meter = BoosterRoutes(defaults: defaults)
+    let (bound, header) = try await PinnedHTTP.send(request, via: local, limit: 1014, metered: false, meter: meter)
     #expect(header.statusCode == 206)
     #expect(bound == Data((10...1023).map { UInt8($0 % 251) }))
     print("Bound interface verified", local.name)
+    meter.caps[local.name] = 4
+    meter.budgets[local.name] = 1
+    let remaining = 1_000_000 - bound.count
+    request.setValue("bytes=0-\(remaining - 1)", forHTTPHeaderField: "Range")
+    let meterStart = ContinuousClock.now
+    let (paced, _) = try await PinnedHTTP.send(request, via: local, limit: remaining, metered: false, meter: meter)
+    #expect(meterStart.duration(to: .now) >= .milliseconds(1950))
+    #expect(paced.count == remaining && meter.exhausted(local.name))
+    meter.budgets[local.name] = nil
+    meter.caps[local.name] = nil
     // Only exercise a disposable, deliberately constrained QA volume.
     if let path = ProcessInfo.processInfo.environment["DRIFT_QA_VOLUME"] {
         let mount = URL(fileURLWithPath: path, isDirectory: true)
@@ -94,6 +108,90 @@ import Testing
         power.applyPowerAction(batteryMode: .off, lowPowerMode: .off)
     }
     power.directDownloads = previousFiles
+    let center = DownloadCenter.shared
+    center.admissionLimit = 1
+    center.torrentCount = { 1 }
+    let source = try #require(DownloadCenter.httpURL("http://127.0.0.1:\(port)/queue"))
+    let first = center.startDirectDownload(url: source, destinationFolder: directory.path)
+    let second = center.startDirectDownload(url: source.appendingPathComponent("second"), destinationFolder: directory.path)
+    #expect(first.status == .idle && second.status == .idle)
+    #expect(center.startDirectDownload(url: source, destinationFolder: directory.path) === first)
+    // A restored queued item must not start before a fresh admission.
+    let stored = try #require(DownloadSidecar.storedRecords().first { $0.id == second.id })
+    let restored = DirectDownload(sidecar: stored)
+    #expect(restored.status == .paused && restored.writtenBytes == 0)
+    second.pause()
+    center.torrentCount = { 0 }
+    for _ in 0..<500 where first.status != .done { try await Task.sleep(for: .milliseconds(10)) }
+    try #require(first.status == .done && second.status == .paused)
+    #expect(second.replaceLink(source.appendingPathComponent("replacement")))
+    for _ in 0..<500 where second.status != .done { try await Task.sleep(for: .milliseconds(10)) }
+    try #require(second.status == .done)
+    for file in [first,second] {
+        let bytes = try Data(contentsOf: directory.appendingPathComponent(file.fileName))
+        #expect(SHA256.hash(data: bytes) == expected)
+    }
+    center.admissionLimit = 0
+    let stale = DirectDownload(sidecar: .init(id: UUID().uuidString, url: source,
+        destination: directory.path, fileName: "expired", etag: "\"old-version\"",
+        total: 33422 * 251, chunks: [.init(index: 0, offset: 0, length: 33422 * 251, written: 256)],
+        streams: 1, allowCellular: false, slowModeMbps: 0))
+    let refreshed = source.appending(queryItems: [.init(name: "version", value: "2")])
+    try #require(stale.replaceLink(refreshed))
+    for _ in 0..<200 where stale.status == .probing { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(stale.status == .paused && stale.errorMessage == DownloadError.sourceChanged.localizedDescription)
+    #expect(stale.writtenBytes == 256 && stale.completedFetches == 0)
+    stale.deleteEverything()
+    // Run both real engines. The direct file must reserve the only
+    // slot before probing, and its completion must release the torrent.
+    let binary = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("engine/build/drift-engine")
+    let engine = EmbeddedEngine(stateDir: directory.appendingPathComponent("engine"),
+        socketPath: "/tmp/drift-mixed-\(UUID().uuidString.prefix(8)).sock", binaryURL: binary)
+    _ = try await engine.start()
+    EngineHolder.shared.current = engine
+    let socket = try #require(engine.currentConnection())
+    let hash = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + "deadbeef"
+    _ = try await socket.request(EngineMessage(raw: ["op":"set_session_settings",
+        "settings":["enableDHT":false, "enableLSD":false, "enablePeX":false]]))
+    _ = try await socket.request(EngineMessage(raw: ["op":"add", "magnet":"magnet:?xt=urn:btih:" + hash,
+        "options":["stopped":false]]))
+    func state() async throws -> String {
+        let result = try await socket.request(EngineMessage(raw: ["op":"list"]))
+        let rows = try #require(result.raw["torrents"] as? [String:[String:Any]])
+        return try #require(rows[hash]?["status"] as? String)
+    }
+    let active = ["downloading", "stalled"]
+    for _ in 0..<100 {
+        if active.contains(try await state()) { break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    try #require(active.contains(try await state()))
+    center.admissionLimit = 1
+    let mixed = center.startDirectDownload(url: source.deletingLastPathComponent().appendingPathComponent("pause"),
+        destinationFolder: directory.path)
+    var observed = false
+    for _ in 0..<500 {
+        if mixed.status == .running {
+            let status = try await state()
+            if mixed.status == .running {
+                #expect(status == "queued")
+                observed = true
+            }
+        }
+        if mixed.status == .done { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(observed && mixed.status == .done)
+    for _ in 0..<100 {
+        if active.contains(try await state()) { break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(active.contains(try await state()))
+    center.admissionLimit = 0
+    EngineHolder.shared.current = nil
+    _ = await engine.stop()
+    try FileManager.default.removeItem(at: directory.appendingPathComponent(mixed.fileName))
     let stress = ProcessInfo.processInfo.environment["DRIFT_STRESS"] == "1"
     let soakMinutes = max(0, Int(ProcessInfo.processInfo.environment["DRIFT_SOAK_MINUTES"] ?? "") ?? 0)
     let deadline = ContinuousClock.now.advanced(by: .seconds(soakMinutes * 60))

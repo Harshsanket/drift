@@ -34,19 +34,87 @@ struct StreamBudget {
 final class BoosterRoutes {
     static let shared = BoosterRoutes()
     private static let key = "booster.selectedRoutes"
-    var selected = Set(UserDefaults.standard.stringArray(forKey: key) ?? []) {
+    private let defaults: UserDefaults
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        selected = Set(defaults.stringArray(forKey: Self.key) ?? [])
+        profiles = defaults.dictionary(forKey: "routeProfiles") as? [String:[String]] ?? [:]
+        caps = defaults.dictionary(forKey: "routeCaps") as? [String:Int] ?? [:]
+        budgets = defaults.dictionary(forKey: "routeBudgets") as? [String:Int] ?? [:]
+        usage = defaults.dictionary(forKey: "routeUsage") as? [String:Int] ?? [:]
+        day = defaults.object(forKey: "routeDay") as? Date
+    }
+    var selected: Set<String> {
         didSet {
-            UserDefaults.standard.set(Array(selected), forKey: Self.key)
+            defaults.set(Array(selected), forKey: Self.key)
             TunnelProxy.cancelPinned()
         }
     }
+    var profiles: [String:[String]] {
+        didSet { defaults.set(profiles, forKey: "routeProfiles") }
+    }
+    var caps: [String:Int] {
+        didSet { defaults.set(caps, forKey: "routeCaps") }
+    }
+    var budgets: [String:Int] {
+        didSet { defaults.set(budgets, forKey: "routeBudgets") }
+    }
+    private var deadlines = [String:Date]()
+    @ObservationIgnored private var usage: [String:Int]
+    private var day: Date?
+    private var flush: Task<Void,Never>?
+
+    func used(_ name: String, at now: Date) -> Int {
+        day == Calendar.current.startOfDay(for: now) ? usage[name, default: 0] : 0
+    }
+
+    func exhausted(_ name: String) -> Bool {
+        let mb = budgets[name, default: 0]
+        return mb > 0 && used(name, at: .now) / 1_000_000 >= mb
+    }
+
+    func charge(_ count: Int, on name: String) async throws {
+        guard count > 0 else { return }
+        let today = Calendar.current.startOfDay(for: .now)
+        if today != day { day = today; usage.removeAll() }
+        let blocked = exhausted(name)
+        usage[name, default: 0] += count
+        record(count, on: name)
+        if flush == nil || exhausted(name) {
+            defaults.set(usage, forKey: "routeUsage")
+            defaults.set(today, forKey: "routeDay")
+            if flush == nil {
+                flush = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self else { return }
+                    defaults.set(usage, forKey: "routeUsage")
+                    defaults.set(day, forKey: "routeDay")
+                    flush = nil
+                }
+            }
+        }
+        if blocked { throw DownloadError.budgetReached }
+        let cap = caps[name, default: 0]
+        if cap > 0 {
+            let now = Date()
+            let end = max(now, deadlines[name] ?? now).addingTimeInterval(Double(count) / Double(cap) / 125000)
+            deadlines[name] = end
+            try await Task.sleep(for: .seconds(end.timeIntervalSince(now)))
+        }
+    }
+
     private var cursor = 0
     private var interfaceSnapshot: (date: Date, interfaces: [NWInterface], choices: [NetworkInterfaceChoice])?
-    private var samples: [String: [(Date, Int)]] = [:]
+    @ObservationIgnored private var samples: [String: [(Date, Int)]] = [:]
     private var failedUntil: [String: Date] = [:]
 
     func record(_ count: Int, on name: String) {
         let now = Date()
+        if let last = samples[name]?.last, now.timeIntervalSince(last.0) < 0.1 {
+            let index = samples[name]!.count - 1
+            samples[name]![index].1 += count
+            return
+        }
         samples[name, default: []].removeAll { now.timeIntervalSince($0.0) > 2 }
         samples[name, default: []].append((now, count))
     }
@@ -83,8 +151,10 @@ final class BoosterRoutes {
             interfaceSnapshot = (.now, interfaces, online)
         }
         let permitted = Set(online.filter { settings.allowCellular || !$0.isTetherOrCellular }.map(\.id))
-        let names = try Self.eligible(selection: requested, binding: binding,
+        let onlineNames = try Self.eligible(selection: requested, binding: binding,
             active: permitted.intersection(interfaces.map(\.name)))
+        let names = onlineNames.filter { !exhausted($0) }
+        guard !names.isEmpty else { throw DownloadError.budgetReached }
         guard outgoing == EngineSettingsStore.shared.applied.outgoingInterface,
               requested == (settings.enabled ? selected : []), !TunnelProxy.isRequired else {
             throw DownloadError.routeUnavailable
@@ -101,10 +171,8 @@ final class BoosterRoutes {
     func pinned(_ request: URLRequest, limit: Int, headersOnly: Bool = false, spool: Bool = false) async throws -> (Data, HTTPURLResponse)? {
         guard let interface = try await route() else { return nil }
         do {
-            let response = try await PinnedHTTP.send(request, via: interface, limit: limit,
+            return try await PinnedHTTP.send(request, via: interface, limit: limit,
                 metered: BoosterSettings.shared.allowCellular, headersOnly: headersOnly, spool: spool)
-            record(response.0.count, on: interface.name)
-            return response
         } catch {
             interfaceSnapshot = nil
             failedUntil[interface.name] = Date().addingTimeInterval(5)
@@ -117,11 +185,12 @@ final class BoosterRoutes {
 /// request over the default route. TLS trust and host validation belong to Network.
 enum PinnedHTTP {
     static func send(_ request: URLRequest, via interface: NWInterface, limit: Int,
-                     metered: Bool, headersOnly: Bool = false, spool: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                     metered: Bool, headersOnly: Bool = false, spool: Bool = false, meter: BoosterRoutes? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let url = request.url, let host = url.host, let scheme = url.scheme?.lowercased(),
               ["http","https"].contains(scheme), url.user == nil, url.password == nil,
               let rawPort = UInt16(exactly: url.port ?? (scheme == "https" ? 443 : 80)),
               let port = NWEndpoint.Port(rawValue: rawPort) else { throw URLError(.badURL) }
+        let accounting = await MainActor.run { meter ?? BoosterRoutes.shared }
         let parameters: NWParameters = scheme == "https" ? .tls : .tcp
         parameters.requiredInterface = interface
         parameters.prohibitExpensivePaths = !metered
@@ -176,7 +245,8 @@ enum PinnedHTTP {
                     }
                 }
                 if let part { data.append(part) }
-                if response == nil {
+                let readingHeaders = response == nil
+                if readingHeaders {
                     guard let divider = data.range(of: Data("\r\n\r\n".utf8)) else {
                         guard !done, data.count < 65536 else { throw URLError(.badServerResponse) }
                         continue
@@ -197,6 +267,8 @@ enum PinnedHTTP {
                 }
                 if headersOnly, let response { return (Data(), response) }
                 guard let response, data.count <= limit - received else { throw DownloadError.rangeRejected }
+                watchdog.schedule(deadline: .distantFuture)
+                try await accounting.charge(readingHeaders ? data.count : part?.count ?? 0, on: interface.name)
                 if let output {
                     watchdog.schedule(deadline: .distantFuture)
                     try await PowerManagementManager.shared.paceHTTP(bytes: Int64(data.count))

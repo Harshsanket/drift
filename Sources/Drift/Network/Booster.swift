@@ -13,6 +13,80 @@ import os
 @Observable
 final class DownloadCenter {
     static let shared = DownloadCenter()
+    var torrentCount: () -> Int = { 0 }
+    var admissionLimit = UserDefaults.standard.integer(forKey: "directAdmissionLimit") {
+        didSet {
+            UserDefaults.standard.set(admissionLimit, forKey: "directAdmissionLimit")
+            coordinate()
+        }
+    }
+    private var waiting: [DirectDownload] = []
+    private var pump: Task<Void,Never>?
+    private var revision = 0
+    private(set) var queueError: String?
+
+    func enqueueIfNeeded(_ file: DirectDownload) -> Bool {
+        guard admissionLimit > 0, downloads.contains(where: { $0 === file }) else { return false }
+        if !waiting.contains(where: { $0 === file }) { waiting.append(file) }
+        coordinate()
+        return true
+    }
+
+    func coordinate() {
+        revision &+= 1
+        guard pump == nil else { return }
+        pump = Task { [weak self] in await self?.reconcile() }
+    }
+
+    private func reconcile() async {
+        defer { pump = nil }
+        while true {
+            let version = revision
+            waiting.removeAll { $0.status != .idle }
+            let limit = max(0, admissionLimit)
+            let active = downloads.filter { $0.status == .running || $0.status == .probing }
+            if limit > 0 && active.count > limit {
+                for file in active.prefix(active.count - limit) {
+                    file.pause()
+                    waiting.append(file)
+                    file.markQueued()
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+                continue
+            }
+            var running = torrentCount()
+            // Leave a fair share for queued torrents, without preempting
+            // already admitted files when a torrent arrives.
+            let share = min(limit / 2, running)
+            let slots = min(max(active.count, limit - share), active.count + waiting.count, limit)
+            if let engine = EngineHolder.shared.current as? EmbeddedEngine {
+                do {
+                    running = try await engine.reserveQueue(limit: limit, files: slots)
+                    queueError = nil
+                } catch {
+                    queueError = "Waiting for the torrent engine to synchronize the queue."
+                    if !engine.isConnected { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    continue
+                }
+            }
+            guard version == revision else { continue }
+            let available = limit == 0 ? waiting.count : max(0, min(slots, limit - running) - active.count)
+            for _ in 0..<min(available, waiting.count) {
+                let file = waiting.removeFirst()
+                if file.status == .idle { file.startAdmitted() }
+            }
+            if waiting.isEmpty && version == revision { return }
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+    }
+
+    static func httpURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["http","https"].contains(url.scheme?.lowercased() ?? ""),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+        return url
+    }
 
     private(set) var downloads: [DirectDownload] = []
     /// Live torrent piece-boost tasks (Connection Booster's torrent mode).
@@ -315,12 +389,13 @@ struct DownloadSidecar: Codable {
 }
 
 enum DownloadError: Error, LocalizedError {
-    case rangeRejected, routeUnavailable, diskFull, sourceChanged
+    case rangeRejected, budgetReached, routeUnavailable, diskFull, sourceChanged
 
     var errorDescription: String? {
         switch self {
         case .rangeRejected:
             "The server returned an invalid byte range or an unknown file size."
+        case .budgetReached: "Daily network budget reached. Increase the budget or resume after midnight."
         case .routeUnavailable: "Selected network unavailable or blocked by routing settings. Check Speed and Connection, then resume."
         case .diskFull: "Low disk space. Free space on the destination volume, then resume."
         case .sourceChanged: "The remote file changed. Choose a new location to restart safely."
@@ -350,7 +425,7 @@ final class DirectDownload {
     }
 
     let id: String
-    let url: URL
+    private(set) var url: URL
     let destination: String
     let fileName: String
     let streams: Int
@@ -362,7 +437,12 @@ final class DirectDownload {
         didSet {
             // Restoring DownloadCenter.shared must not recursively access that
             // singleton through the power activity provider during its init.
-            if initializationComplete { PowerManagementManager.shared.synchronizeActivity() }
+            if initializationComplete {
+                PowerManagementManager.shared.synchronizeActivity()
+                if DownloadCenter.shared.admissionLimit > 0 && [.done,.paused,.failed].contains(status) {
+                    DownloadCenter.shared.coordinate()
+                }
+            }
         }
     }
     private(set) var phase: String = ""
@@ -448,6 +528,41 @@ final class DirectDownload {
     func start() {
         guard status != .running, status != .probing,
               state.withLock({ $0.runTask == nil }) else { return }
+        guard status != .done else { return }
+        if DownloadCenter.shared.enqueueIfNeeded(self) {
+            markQueued()
+            return
+        }
+        startAdmitted()
+    }
+
+    func replaceLink(_ candidate: URL) -> Bool {
+        guard status == .failed || status == .paused,
+              DownloadCenter.httpURL(candidate.absoluteString) == candidate,
+              state.withLock({ $0.runTask == nil }) else { return false }
+        let old = state.withLock { $0.sidecar }
+        guard old.writtenTotal == 0 || (candidate.host == url.host && candidate.scheme == url.scheme &&
+            candidate.port == url.port && candidate.path == url.path &&
+            old.etag?.hasPrefix("\"") == true && old.etag?.hasSuffix("\"") == true) else { return false }
+        url = candidate
+        state.withLock { $0.sidecar.url = candidate }
+        persist()
+        start()
+        return true
+    }
+
+    fileprivate func markQueued() {
+        status = .idle
+        phase = "Queued"
+        persist()
+    }
+
+    fileprivate func startAdmitted() {
+        guard state.withLock({ $0.runTask == nil }) else {
+            resumeWhenStopped = true
+            status = .paused
+            return
+        }
         if PowerManagementManager.shared.deferFile(id) {
             status = .paused
             phase = "Paused for power saving"

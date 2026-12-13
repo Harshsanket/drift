@@ -159,6 +159,13 @@ bool runSelfTest(std::string const& root, std::string& error) {
   config.savePath = (base / "download").string();
   config.session.outgoingInterface = "lo0";
   config.session.protocolMode = "tcp";
+  // Both fixture sessions share the per-process policy. Exercise the
+  // seeder upload and the downloader receive channel in separate runs.
+  auto const* mode = std::getenv("DRIFT_TEST_CHANNEL");
+  if (mode) {
+    bool const upload = std::string(mode) == "upload";
+    config.session.peerRates["lo0"] = {upload ? 0 : 32, upload ? 32 : 0};
+  }
   Engine engine((base / "state").string(), config);
   if (!engine.init(error)) {
     error = "selftest: engine init failed: " + error;
@@ -175,6 +182,7 @@ bool runSelfTest(std::string const& root, std::string& error) {
     return false;
   }
   std::cout << "selftest: added magnet " << hash << std::endl;
+  auto const began = std::chrono::steady_clock::now();
   if (!engine.connectPeer(hash, "127.0.0.1", static_cast<int>(seedPort))) {
     error = "selftest: connect_peer failed";
     return false;
@@ -232,6 +240,14 @@ bool runSelfTest(std::string const& root, std::string& error) {
     error = "selftest: download did not complete (progress "
             + std::to_string(engine.progress(hash)) + ")";
     return false;
+  }
+  if (mode) {
+    auto const elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::cout << "32 KiB/s fixture elapsed " << elapsed << " seconds" << std::endl;
+    if (elapsed < 14 || elapsed > 45) {
+      error = "per-interface rate outside fixture tolerance";
+      return false;
+    }
   }
   if (!sawBoundPeer) {
     error = "selftest: no TCP peer reported its bound loopback address";

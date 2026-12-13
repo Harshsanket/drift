@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.2.1](https://img.shields.io/badge/version-3.2.1-blue)
+![Version 3.2.2](https://img.shields.io/badge/version-3.2.2-blue)
 
 ## Screenshots
 
@@ -22,17 +22,15 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.2.1** (build 321) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.2.2** (build 322) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
-## What’s new in 3.2.1
+## What’s new in 3.2.2
 
-- **Peer discovery** reuses DHT contacts after a clean restart when DHT is enabled and proxy and anonymous modes are off. New TCP connections favor less busy adapters once both have peers. Select Wi-Fi and iPhone USB under **Connection → Outgoing peer networks**, then apply the settings. No web seed is required for peer traffic. Results depend on reachable peers on each network.
-
-- **Connection Booster** can distribute direct HTTP ranges and torrent web-seed requests across selected connections. Auto adjusts concurrency as requests succeed or slow down. Fixed settings cap parallel streams per transfer. Peer traffic retains its own Connection settings.
-- **Closed-lid transfers** use the Prevent idle sleep option in General. Battery and Low Power Mode can independently pause transfers or temporarily use Alt Speed.
-- **USB tether speed tests** in Statistics bind to the selected connection without forcing IPv4 on IPv6/NAT64 iPhone hotspots.
-- **Scheduler** supports individual files, weekdays, overnight windows and an explicit option to run until the download finishes. Home shows the next scheduled start or end.
-- **Reliability** improvements include duplicate detection, low-storage pauses, byte-range checks and explanations for stalled transfers.
+- **Shared download queue** — In Downloads → Queue, choose 1, 2, 4 or 8 simultaneous downloads across torrents and direct files. Seeding stays separate. Unlimited disables the shared limit.
+- **Network limits** — Set torrent upload and download limits per adapter in Settings → Connection. In Speed, save network selections and set download caps and daily budgets for selected HTTP transfers and web seeds. HTTP budgets exclude peer traffic and reset at local midnight.
+- **Peer recovery** — Drift retries discovery after network changes and looks for replacements for idle peers in crowded swarms. Trackers now distinguish a skipped route from a failed request.
+- **Download tools** — Import multiple URLs, skip duplicates, retry failed files and replace expired links. Reusing partial files requires the same origin and path, a strong matching ETag and a matching size.
+- **Temporary Alt Speed** — Use alternative limits for 15, 30 or 60 minutes without changing the saved speed profile.
 
 ## Features
 
@@ -234,8 +232,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.2.1-arm64.dmg
-# → dist/Drift-3.2.1-arm64.zip
+# → dist/Drift-3.2.2-arm64.dmg
+# → dist/Drift-3.2.2-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 
@@ -314,7 +312,7 @@ inside the app at `Drift.app/Contents/Resources/ThirdPartyLicenses/`. Source:
 
 - **Thank you to libtorrent and qBittorrent's contributors** — Drift builds
   on libtorrent and borrows qBittorrent's user-facing conventions.
-- Development was **helped along by GPT-6.2 Astra from OpenAI and Gemini 4 Neon from Google**.
+- Development assistance from **GPT-6.3 Astra by OpenAI and Gemini 4 Neon from Google**.
 - Proudly **made in Mumbai by Harsh Sanket**.
 
 ---

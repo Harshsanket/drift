@@ -49,7 +49,7 @@ struct TrackersTabView: View {
                     .width(min: 160, ideal: 250)
 
                     TableColumn("Status") { row in
-                        Text(row.error ?? row.status)
+                        Text(row.status == "Skipped" ? "Skipped · No route" : row.error ?? row.status)
                             .foregroundStyle(statusColor(row.status))
                             .lineLimit(1)
                             .help(row.error ?? row.status)

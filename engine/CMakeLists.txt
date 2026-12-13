@@ -49,10 +49,53 @@ if(binding_position EQUAL -1)
   message(FATAL_ERROR "Review the peer binding hook for this libtorrent version")
 endif()
 string(REPLACE "${binding}" "${route_code}" session_code "${session_code}")
+set(peer_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libtorrent/src/peer_connection.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${peer_source}")
+file(READ "${peer_source}" peer_code)
+function(drift_hook source anchor replacement)
+  string(FIND "${${source}}" "${anchor}" position)
+  if(position EQUAL -1)
+    message(FATAL_ERROR "Review libtorrent hook: ${anchor}")
+  endif()
+  string(REPLACE "${anchor}" "${replacement}" patched "${${source}}")
+  set(${source} "${patched}" PARENT_SCOPE)
+endfunction()
+set(idle_source "${CMAKE_CURRENT_SOURCE_DIR}/src/idle_peers.inc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${idle_source}")
+file(READ "${idle_source}" idle_code)
+drift_hook(session_code "reopen_network_sockets({});" "reopen_network_sockets({}); ++drift_discovery::networkChanges;")
+drift_hook(session_code "m_cached_interfaces = ifs;" [=[
+  m_cached_interfaces = ifs;
+  drift_limits::channels().refresh = true;
+  drift_limits::channels().seen = 0;
+  drift_limits::channels().names.clear();
+  for (auto const& iface : ifs)
+    drift_limits::channels().names.emplace(iface.interface_address, iface.name);
+]=])
+drift_hook(session_code "m_last_second_tick = now;" [=[
+  m_last_second_tick = now;
+  drift_limits::channels().sync(m_classes);
+  if (std::exchange(drift_limits::channels().refresh, false))
+    for (auto const& peer : m_connections)
+      drift_limits::channels().bind(*peer, m_classes, peer->local_endpoint().address());
+]=])
+drift_hook(session_code "m_last_second_tick = now;" "m_last_second_tick = now;
+${idle_code}")
+string(PREPEND session_code "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/discovery.hpp\"
+")
+drift_hook(peer_code "m_local = m_socket.local_endpoint(ec);" [=[
+  m_local = m_socket.local_endpoint(ec);
+  if (!ec) drift_limits::channels().bind(*this, m_ses.peer_classes(), m_local.address());
+]=])
+set(channel_header "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/route_channels.hpp\"
+")
+string(PREPEND session_code "${channel_header}")
+string(PREPEND peer_code "${channel_header}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/drift_peer.cpp" CONTENT "@peer_code@" @ONLY)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp" CONTENT "@session_code@" @ONLY)
 get_target_property(torrent_sources torrent-rasterbar SOURCES)
-list(FILTER torrent_sources EXCLUDE REGEX "src/session_impl[.]cpp$")
-set_property(TARGET torrent-rasterbar PROPERTY SOURCES "${torrent_sources};${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp")
+list(FILTER torrent_sources EXCLUDE REGEX "src/(session_impl|peer_connection)[.]cpp$")
+set_property(TARGET torrent-rasterbar PROPERTY SOURCES "${torrent_sources};${CMAKE_CURRENT_BINARY_DIR}/drift_peer.cpp;${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp")
 
 add_executable(drift-engine
   src/main.cpp

@@ -112,3 +112,47 @@ struct DownloadSidecarTests {
         #expect(true)
     }
 }
+
+@Test @MainActor func routePacingAndBudget() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let routes = BoosterRoutes(defaults: defaults)
+    let name = "fixture-" + UUID().uuidString
+    defer {
+        routes.caps[name] = nil
+        routes.budgets[name] = nil
+    }
+    routes.caps[name] = 4
+    let start = ContinuousClock.now
+    try await routes.charge(100000, on: name)
+    #expect(start.duration(to: .now) >= .milliseconds(190))
+    routes.caps[name] = nil
+    routes.budgets[name] = 1
+    for _ in 0..<900 { try await routes.charge(1000, on: name) }
+    #expect(routes.exhausted(name))
+    #expect(routes.used(name, at: .now.addingTimeInterval(90000)) == 0)
+    #expect(BoosterRoutes(defaults: defaults).exhausted(name))
+    await #expect(throws: DownloadError.self) { try await routes.charge(1, on: name) }
+}
+
+@Test @MainActor func temporaryLimitsAndReplacementSafety() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let speed = SpeedSettings(defaults: defaults)
+    speed.migrate(standard: .init(download: 12345, upload: 45678))
+    let original = speed.activeLimits
+    var updates = 0
+    speed.temporaryAlternative(seconds: 1) { updates += 1 }
+    #expect(original != speed.activeLimits)
+    try await Task.sleep(for: .milliseconds(1200))
+    #expect(original == speed.activeLimits && updates == 2)
+    #expect(DownloadCenter.httpURL("file:///tmp/a") == nil)
+    #expect(DownloadCenter.httpURL("https://u:p@example.org/a") == nil)
+    let url = try #require(DownloadCenter.httpURL("https://example.org/a"))
+    let file = DirectDownload(sidecar: .init(id: suite, url: url, destination: "/tmp", fileName: suite,
+        etag: nil, total: 20, chunks: [.init(index: 0, offset: 0, length: 20, written: 1)],
+        streams: 1, allowCellular: false, slowModeMbps: 0))
+    #expect(!file.replaceLink(url.appending(queryItems: [.init(name: "new", value: "1")])))
+}

@@ -6,6 +6,7 @@ import SwiftUI
 /// lives entirely on the Settings page; this window only shows progress.
 struct DownloadCenterView: View {
     @Bindable private var center = DownloadCenter.shared
+    @State private var importing = false
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -24,6 +25,23 @@ struct DownloadCenterView: View {
             }
         }
         .frame(minWidth: 410, idealWidth: 470, minHeight: 270, idealHeight: 400)
+        .safeAreaInset(edge: .top) {
+            if let issue = center.queueError { Text(issue).foregroundStyle(.orange) }
+        }
+        .toolbar {
+            Button("Import URLs") { importing = true }
+            Button("Retry failed") {
+                for file in center.downloads.reversed() where file.status == .failed { file.start() }
+            }.disabled(!center.downloads.contains { $0.status == .failed })
+            Menu("Queue") {
+                Picker("Maximum simultaneous downloads", selection: $center.admissionLimit) {
+                    Text("Unlimited").tag(0)
+                    ForEach([1,2,4,8], id: \.self) { Text("\($0)").tag($0) }
+                }
+                Text("Shared by torrents and direct files. Seeding is separate.")
+            }
+        }
+        .sheet(isPresented: $importing) { BatchImport() }
         .preferredColorScheme(AppSettings.shared.appearance.colorScheme)
         .onAppear {
             WindowOpener.openDownloads = { openWindow(id: "downloads") }
@@ -142,6 +160,9 @@ private struct BoostRow: View {
 
 private struct DownloadRow: View {
     let download: DirectDownload
+    @State private var replacing = false
+    @State private var link = ""
+    @State private var rejected = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -165,6 +186,22 @@ private struct DownloadRow: View {
                     .lineLimit(1)
             }
             Spacer()
+            if download.status == .failed || download.status == .paused {
+                Button("Replace link") { link = ""; replacing = true }
+                    .alert("Replace download link", isPresented: $replacing) {
+                        TextField("https://", text: $link)
+                        Button("Cancel", role: .cancel) {}
+                        Button("Resume") {
+                            guard let url = DownloadCenter.httpURL(link), download.replaceLink(url) else {
+                                rejected = true
+                                return
+                            }
+                        }
+                    }
+                    .alert("Cannot reuse this partial file", isPresented: $rejected) {
+                        Button("OK") {}
+                    } message: { Text("Check the URL. Partial downloads require the same server, path and strong ETag. Import a new URL to start separately.") }
+            }
             rowButton
         }
         .padding(.vertical, 4)
@@ -240,5 +277,44 @@ private struct DownloadRow: View {
             .buttonStyle(.plain)
             .help("Resume")
         }
+    }
+}
+
+private struct BatchImport: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("addTorrent.destination") private var destination = "~/Downloads"
+    @State private var input = ""
+    @State private var excludedRows = Set<Int>()
+
+    var body: some View {
+        let folder = NSString(string: destination).expandingTildeInPath
+        let lines = input.split(whereSeparator: { $0.isNewline }).map(String.init)
+        let links = lines.map { DownloadCenter.httpURL($0) }
+        VStack(alignment: .leading) {
+            Text("One HTTP or HTTPS URL per line").font(.headline)
+            TextEditor(text: $input).frame(height: 115)
+                .onChange(of: input) { excludedRows = [] }
+            Text("Save to " + folder).lineLimit(1)
+            List(lines.indices, id: \.self) { i in
+                if let url = links[i] {
+                    let duplicate = links.firstIndex(of: url) != i || DownloadCenter.shared.existing(url: url, folder: folder) != nil
+                    Toggle((duplicate ? "Duplicate · " : "") + url.lastPathComponent + " · " + (url.host ?? ""), isOn: Binding(
+                        get: { !duplicate && !excludedRows.contains(i) },
+                        set: { if $0 { excludedRows.remove(i) } else { excludedRows.insert(i) } }
+                    )).disabled(duplicate)
+                } else { Text("Line \(i + 1) · Invalid URL").foregroundStyle(.orange) }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Add selected") {
+                    for i in links.indices where !excludedRows.contains(i) {
+                        guard let url = links[i], DownloadCenter.shared.existing(url: url, folder: folder) == nil else { continue }
+                        _ = DownloadCenter.shared.startDirectDownload(url: url, destinationFolder: folder)
+                    }
+                    dismiss()
+                }.disabled(!links.contains { $0 != nil })
+            }
+        }.padding().frame(width: 520, height: 420)
     }
 }

@@ -1,73 +1,64 @@
-# Drift 3.2.1–3.6 release plan
+# Drift release roadmap
 
-The next release is 3.2.1. Ship a small working increment, measure it against the last stable build, and resolve regressions before starting the next increment. The items below are planned unless marked verified. No release or rollout is implied.
+**3.2.1 shipped. The next patch is 3.2.2.** Start with network accounting because both cellular budgets and torrent routing depend on knowing which connection carried the bytes. Work through each release in order and run the checks below between stages. Minor updates increment the patch number. Reserve a 0.1 bump for major updates. Later stage numbers are provisional.
 
-## 3.2.1 · Connection Booster and reliable downloads
+## 3.2.1 · Released December 13, 2026 · Build 321
 
-### Pre-release priority · Background transfers and lid closure
+- Connection Booster distributes HTTP ranges and torrent web-seed requests across selected connections with Auto or 1×, 2×, 4× and 8× stream limits.
+- Separate outgoing peer settings balance new TCP connections across selected adapters. Peer downloads can use Wi-Fi and iPhone USB together without web seeds. Drift retries stalled discovery and reuses DHT contacts after clean shutdown when eligible.
+- Statistics handles iPhone USB speed tests on IPv6/NAT64 networks.
+- The scheduler supports selected files, weekdays, overnight windows and running until completion. Home shows the next start or end.
+- Prevent idle sleep supports closed-lid transfers. Battery and Low Power Mode each support pause or temporary Alt Speed.
+- Duplicate detection, low-storage pauses, range validation and stall explanations improve recovery.
 
-Implement and verify before the planned December 13, 2026, 11 AM IST release. The request arrived after midnight, so this uses the existing release date. Push only after verification and the user's release instruction.
+[Release](https://github.com/Harshsanket/drift/releases/tag/v3.2.1) · [Test results and limitations](RELEASE-3.2.1-QA.md)
 
-- Audit the existing Prevent idle sleep option and its power assertions across direct downloads, torrent downloads, scheduled starts and background operation. While enabled and eligible transfers are actively downloading, keep the process running and prevent automatic idle sleep. Allow the display to turn off.
-- Recompute assertion ownership when transfers start, pause, finish, fail or reach their scheduled end. Release it when no eligible downloads remain, the option is disabled or Drift quits. Preserve manual pauses. Define seeding behavior explicitly before implementation.
-- Use the separate IOKit clamshell-sleep control through an unprivileged leased helper under the same Prevent idle setting. Idle-sleep assertions alone do not provide this behavior. Show helper startup, active and failure states in Settings. Restore normal lid sleep after completion, disable, quit, app crash or expired lease. Recover after a helper crash and retry failed protection. This uses a private kernel API and requires revalidation on OS updates. Verify actual lid closure on AC and battery, including a power transition while closed. The December 13 physical test passed on Mac16,13, including closed-lid byte progress on AC, battery and across unplugging. Revalidate on other supported machines and OS updates.
-- If macOS sleeps, checkpoint transfers safely and reconnect on wake without losing bytes, duplicating writes or overriding manual pauses. Resume only transfers still allowed by the scheduler and route policy.
-- Verify with real direct and torrent transfers. Record byte progress before closure, during the closed-lid interval and after reopening, plus power assertions and macOS sleep logs. Test background window closure, display off, explicit sleep, power changes, schedule boundaries and completion. Validate final file hashes, CPU and memory, and confirm the assertion disappears after the last eligible download stops.
-- Save evidence and limitations in RELEASE-3.2.1-QA.md. Rebuild the candidate after implementation, run the affected regression tests and repeat package and update validation before pushing. The December 13 implementation and automated results are recorded there. Physical lid-closure transfer verification passed on the tested Mac. Broader repeated sleep/wake checks remain open.
+Six Debian torrent trials showed simultaneous peer downloads on both interfaces. Results depend on the swarm. Closed-lid tests passed on the tested Mac. Recheck the private lid-control API on new macOS versions and hardware.
 
-Platform references include [Apple sleep and wake behavior](https://support.apple.com/en-euro/guide/mac-help/mh10330/27/mac/27) and [Apple sleep settings](https://support.apple.com/en-euro/guide/mac-help/mchle41a6ccd/mac).
+## 3.2.2 · Network controls, torrent routing and download workflows
 
-### 1. Establish a baseline
+Release candidate checks and limitations are recorded in the [3.2.2 test report](RELEASE-3.2.2-QA.md).
 
-- Preserve the 3.2.0 build and compare it with the current scheduler build on the same Mac, disk, power profile, network and test data. Record cold launch, idle cost, scrolling, throughput, peak memory and file integrity. Use isolated profiles and reproducible test transfers.
-- Check Downloads with no items, one item, hundreds of items and a large multi-file torrent. Check Start, End, weekday selection, keyboard navigation, background warning and overnight windows. Make sure finished downloads follow seeding preferences and a manual pause survives relaunch.
-- Identify which transfers use the system route, a selected interface or Privacy Shield. Keep the existing single-route path available as a fallback.
+### 1. Measure usage and enforce network controls first
 
-### 2. Build Connection Booster first
+- Show live rates and cumulative bytes per interface for direct downloads, web seeds and peers. Distinguish measured usage from estimates and explain when the server, disk or peer supply limits speed.
+- Add per-network upload and download caps, then cellular budgets with a reset date, warning and cutoff. Persist usage across restarts. Explain which traffic counts and any in-flight overshoot. Verify engine coverage before offering a hard cap.
+- Save profiles for Wi-Fi, tethering and combined use. Require explicit opt-in for metered routes. Keep Privacy Shield and binding rules authoritative. Pause with a reason when no permitted route remains.
+- Verify with simultaneous transfers, a small test budget, restart, reset and adapter changes. Compare counters with interface measurements and confirm disabled routes carry no transfer traffic.
 
-- **Network selection.** Add an opt-in interface list under Speed. Show connection type, current rate, combined throughput and why a route is unavailable. Leave metered connections off by default. Respect interface binding and Privacy Shield before opening any transfer. When a required protected route is unavailable, pause and explain why.
-- **Direct downloads.** In Booster.swift, separate chunk planning, network selection and disk writes. Assign small byte ranges from one shared queue to eligible connections. Bound memory and outstanding writes. Validate range responses, file identity and lengths before reusing partial data. Use one stream for servers without range support.
-- **Adaptive mode.** Retain 1×, 2×, 4× and 8× as total stream budgets per transfer. Let Auto increase gradually when the disk and server keep up. Back off on throttling, timeouts and slow writes. Requeue interrupted work when an interface disappears. Never silently enable another network.
-- **Torrent coverage.** Apply the same policy to HTTP web seeds in TorrentBoost.swift. Keep ordinary peer traffic on its configured route until the engine work in 3.4. Label these modes separately so users know which transfers can benefit.
-- **Acceptance.** Compare single and combined routes on independent internet connections and on two adapters sharing one uplink. Verify per-interface byte counters, route loss, sleep, resume, fixed stream limits, disabled interfaces, metered settings and tunnel changes. Check every output against its reference digest. Report measured gains and limitations without promising a multiplier.
+### 2. Improve torrent routing under changing conditions
 
-### 3. Defer browser extension integration
+- Benchmark the shipped TCP balancing against a controlled swarm. Measure useful bytes, stalls and reconnects on fast, slow and intermittent connections. Track TCP and uTP separately.
+- Prefer healthy routes with spare capacity for new peers. Back off failed routes and probe for recovery without disconnecting productive peers. Preserve private torrent restrictions and proxy settings.
+- Repeat no-web-seed trials across cold starts, USB removal and reconnection, VPN changes and sleep. Check piece hashes, permitted routes and single-network performance before enabling changes by default.
 
-Browser extension settings, native messaging host, extension resources and drift URL handoffs are removed from 3.2.1. The prototype is preserved under Deferred/BrowserIntegration outside shipped targets. Ordinary magnet links, torrent files and pasted download URLs remain available.
+### 3. Make large download queues easier to manage
 
-### 4. Finish high-priority quality-of-life work
+- Preview pasted URL batches with individual errors and duplicate choices. Add shared concurrency limits and fair scheduling across direct downloads and torrents.
+- Add bulk retry for failed items and timed speed limits that restore prior settings. Respect manual pauses, scheduled windows and power policies.
+- Let users replace expired URLs. Resume only when a strong validator or trusted digest establishes file identity. Otherwise offer a clean restart.
+- Test mixed queues, cancellation, changed content, relaunch and expired timers. Verify final hashes and ensure retries never duplicate files.
 
-- Detect duplicate torrents by info hash and existing downloads by destination and source. Offer to reveal, resume or choose a new location.
-- Check remaining disk space across active transfers. Pause safely before exhaustion and offer a new destination or retry.
-- Show the next scheduled start, overnight end and reason for waiting in Home. Explain stalls using observed factors such as unavailable peers, storage, active limits or a missing route.
-- Keep the global alternative-speed controls in Speed. Avoid per-file speed controls in the scheduler.
-- Run the full release checks below. If an optional item fails, defer it rather than weaken the checks for the Booster.
+## 3.4 · Recovery and organization
 
-## 3.4 · Torrent acceleration and browser automation
+1. Start with undo for removal that kept files, checksum verification and relinking moved files. Verify data before resuming. Add optional local history with retention and deletion controls.
+2. Add smart folders and tag rules for destination, speed and seeding. Preview affected transfers and resolve conflicting rules before applying changes.
+3. Add Finder actions, actionable notifications, battery-aware profiles and a command palette. Test external drive removal, interrupted moves, full disks, history deletion and searches across large libraries.
 
-Ship the first Chromium integration here after verifying persisted opt-in in real Chrome, Brave and Edge profiles, extension installation and removal, moved app paths, closed-app launch, exact URL preservation, one accepted link per transfer, cancelled review and unavailable-host fallback. Restore native messaging only with approved extension origins, strict framing and URL validation. Test upgrades without browser settings enabled by default. Review the deferred prototype before restoring it. Firefox, Safari and automatic capture follow only after this explicit-send flow is stable.
+## 3.5 · macOS integration and advanced features
 
+1. **Menu bar and inspector** — Show active transfers, combined rates, next schedule and pause reasons. Add quick pause, resume and timed limits. Verify state stays synchronized with Home while the window is closed.
+2. **Spotlight** — Allow opt-in indexing of selected completed files. Remove stale entries after moves, deletion, exclusion or opt-out. Test privacy settings and index cleanup.
+3. **Media preview** — Start with supported formats and verified pieces. Restore file priorities after cancellation, completion or failure. Test seeking, missing pieces and malformed files.
+4. **Remote management** — Prototype paired, read-only access with explicit device approval and revocation. Verify revoked devices lose access and review security before adding commands.
 
-- Evaluate multi-interface peer routing in the embedded engine. Balance new peers across allowed connections, honor private-torrent behavior and binding rules, and avoid unnecessary reconnects. Benchmark a controlled swarm before enabling it.
-- Add per-network caps, cellular budgets and network profiles. Add a clear indication when a slow server or disk limits speed.
-- Extend browser support to Firefox and Safari. Add opt-in automatic capture, excluded sites and a minimum size. Only add authenticated downloads after a separate consent and privacy review. Never persist session material in logs, history or analytics.
-- Add batch URL import, shared queue limits, bulk retry, expired-link replacement with identity checks and temporary speed limits.
-- Test browser compatibility, cancelled handoffs, network switching, private torrents and queue fairness under contention.
+Keep swarm merging experimental. Require verifiable matching data and private torrent isolation before considering release.
 
-## 3.5 · Organization and recovery
+## 3.6 · Browser integration last
 
-- Add smart folders and tag rules for destination, speed and seeding. Preview rule effects before applying them to existing files.
-- Add optional local history with retention controls, undo for removal without file deletion, checksum verification and moved-file recovery.
-- Add battery-aware transfer profiles, menu bar schedule summaries, actionable notifications, Finder actions and a command palette.
-- Test rule conflicts, external drive removal, disk exhaustion, interrupted moves, history deletion, battery use and large-library search.
-
-## 3.6 · Advanced features and macOS integration
-
-- Prototype media preview with verified pieces, safe cancellation and automatic restoration of file priorities.
-- Investigate swarm merging only for matching, verifiable data. Keep private torrents isolated. Defer if correctness or privacy cannot be demonstrated.
-- Prototype opt-in remote management with paired devices, read-only access first, revocation and a separate security review before enabling control.
-- Add optional Spotlight indexing, a transfer inspector and richer menu bar controls. Verify that removed and excluded items disappear from indexes.
-- Test prolonged use, preview interruption, malformed media, revoked devices, privacy settings, upgrade and rollback. Ship only independently validated features.
+1. Review the [deferred prototype](Deferred/BrowserIntegration/README.md). Start with opt-in **Send to Drift** for Chrome, Brave and Edge. Validate extension origins, message framing and URLs. Show a review step before adding a transfer.
+2. Test installation, removal, moved app paths, closed-app launch, cancellation and missing-host fallback in real profiles. Preserve the exact URL and create one transfer per accepted handoff. Keep integration off after upgrades unless explicitly enabled.
+3. After explicit sending is reliable, extend to Firefox and Safari. Add optional automatic capture with site exclusions and minimum size last. Review authenticated downloads separately and keep session data out of logs, history and analytics.
 
 ## Release checks for every increment
 

@@ -35,7 +35,29 @@
 #include <sstream>
 #include <thread>
 
+#include "route_limits.hpp"
+#include <net/if.h>
 namespace drift {
+namespace {
+bool parseRates(boost::json::value const& value, drift_limits::Limits& result) {
+  if (!value.is_object() || value.as_object().size() > 32) return false;
+  drift_limits::Limits rates;
+  for (auto const& entry : value.as_object()) {
+    std::string name(entry.key());
+    if (name.empty() || name.size() >= IFNAMSIZ ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos ||
+        !entry.value().is_array() || entry.value().as_array().size() != 2) return false;
+    auto const& pair = entry.value().as_array();
+    for (auto const& n : pair)
+      if (!n.is_int64() || n.as_int64() < 0 || n.as_int64() > 1000000) return false;
+    if (pair[0].as_int64() || pair[1].as_int64())
+      rates[name] = {int(pair[0].as_int64()), int(pair[1].as_int64())};
+  }
+  result = std::move(rates);
+  return true;
+}
+}
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -181,6 +203,7 @@ bool Engine::init(std::string& error) {
       }
     }
   }
+  drift_limits::publish(config_.session.peerRates);
   session_ = std::make_unique<lt::session>(params);
   config_.listenPort = session_->listen_port();
   config_.session.listenPort = config_.listenPort;
@@ -475,7 +498,7 @@ void Engine::applyAddOptions(lt::add_torrent_params& atp, AddOptions const& opti
     atp.flags &= ~lt::torrent_flags::auto_managed;
   }
   if (options.sequential) atp.flags |= lt::torrent_flags::sequential_download;
-  if (!options.stopped && !options.autoManaged) {
+  if (!options.stopped && !options.autoManaged && !queueLimit_) {
     atp.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
   }
   if (atp.ti && options.contentLayout != ContentLayout::original) {
@@ -834,6 +857,12 @@ void Engine::tick() {
   if (now == lastStatsPostedAt_) return;
   session_->post_session_stats();
   lastStatsPostedAt_ = now;
+  auto const generation = drift_discovery::networkChanges.load();
+  if (generation != networkGeneration_) {
+    networkGeneration_ = generation;
+    discoveryRetryAt_ = now + 8;
+    discoveryAnnounceUntil_ = 0;
+  }
   // A listener change can discard an in-flight DHT bootstrap. Retry once
   // after the replacement sockets have settled, only for an empty table.
   if (discoveryRetryAt_ && now >= discoveryRetryAt_) {
@@ -877,6 +906,30 @@ void Engine::tick() {
       }
     }
     discoveryAnnounceUntil_ = 0;
+  }
+  // Bound work and keep normal tracker minimum intervals. Never add
+  // trackers or override binding, anonymous mode, proxy or DHT settings.
+  auto const& policy = config_.session;
+  if (!policy.anonymousMode && policy.proxyType == "none") {
+    int budget = 4;
+    for (auto const& status : statuses) {
+      if (status.flags & lt::torrent_flags::paused || status.is_finished || status.errc ||
+          (status.state != lt::torrent_status::downloading &&
+           status.state != lt::torrent_status::downloading_metadata)) continue;
+      auto const id = torrentHash(status.handle);
+      if (id.empty()) continue;
+      if (!discovery_[id].due(now, generation, status.num_peers, status.download_payload_rate)) continue;
+      auto const info = status.handle.torrent_file();
+      if (info && info->priv()) continue;
+      if (policy.enableDHT && sessionStats_.dhtNodes && !(status.flags & lt::torrent_flags::disable_dht))
+        status.handle.force_dht_announce();
+      if (!status.handle.trackers().empty()) status.handle.force_reannounce();
+      if (--budget == 0) break;
+    }
+  }
+  for (auto i = discovery_.begin(); i != discovery_.end();) {
+    if (!torrents_.count(i->first)) i = discovery_.erase(i);
+    else ++i;
   }
   int const resumeInterval = std::max(5, config_.session.resumeSaveInterval);
   for (auto const& status : statuses) {
@@ -999,7 +1052,7 @@ boost::json::object Engine::summary(lt::torrent_status const& status) const {
   if (status.errc) {
     state = "error";
   } else if (paused) {
-    state = "stopped";
+    state = queueLimit_ && !status.is_finished && (status.flags & lt::torrent_flags::auto_managed) ? "queued" : "stopped";
   } else if (status.moving_storage) {
     state = "moving";
   } else {
@@ -1153,10 +1206,17 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
     int incomplete = -1;
     int downloaded = -1;
     bool working = false;
+    bool skipped = false;
+    bool attempted = false;
     std::string lastError;
     for (auto const& endpoint : tracker.endpoints) {
       for (auto const& ih : endpoint.info_hashes) {
         updating = updating || ih.updating;
+        if (ih.last_error == lt::errors::announce_skipped) {
+          skipped = true;
+          continue;
+        }
+        attempted |= ih.start_sent || ih.fails > 0;
         fails = std::max(fails, static_cast<int>(ih.fails));
         working = working || (ih.start_sent && ih.fails == 0 && !ih.last_error);
         if (ih.last_error && (lastError.empty() || !endpoint.local_endpoint.address().is_loopback())) {
@@ -1175,6 +1235,10 @@ boost::json::object Engine::detailsFor(lt::torrent_handle const& handle) const {
                              : (working ? "Working"
                                         : (fails > 0 ? "Not working"
                                                      : (tracker.verified ? "Working" : "Not contacted")));
+    if (!working && !updating && skipped && !attempted) {
+      row["status"] = "Skipped";
+      row["error"] = "No compatible route for this announce. Check network binding or retry after reconnecting.";
+    }
     if (!working && fails > 0 && !lastError.empty()) row["error"] = lastError;
     row["peers"] = std::max(0, complete + incomplete);
     row["seeds"] = std::max(0, complete);
@@ -1376,7 +1440,8 @@ boost::json::object Engine::startStop(boost::json::object const& request, bool s
     auto handle = find(id);
     if (!handle.is_valid()) continue;
     if (start) {
-      handle.resume();
+      if (queueLimit_) handle.set_flags(lt::torrent_flags::auto_managed);
+      else handle.resume();
     } else {
       // The queue manager may immediately resume an auto-managed torrent.
       handle.unset_flags(lt::torrent_flags::auto_managed);
@@ -1391,6 +1456,39 @@ boost::json::object Engine::startStop(boost::json::object const& request, bool s
   out["ok"] = true;
   out["ids"] = std::move(changed);
   return out;
+}
+
+int Engine::torrentSlots() const {
+  auto const configured = config_.session.activeDownloads;
+  if (!queueLimit_) return configured;
+  int const remaining = queueLimit_ - reservedFiles_;
+  return configured < 0 ? remaining : std::min(remaining, configured);
+}
+
+boost::json::object Engine::coordinateQueue(boost::json::object const& request) {
+  auto const* limit = request.if_contains("limit");
+  auto const* files = request.if_contains("files");
+  if (!limit || !limit->is_int64() || limit->as_int64() < 0 || limit->as_int64() > 1024 ||
+      !files || !files->is_int64() || files->as_int64() < 0 || files->as_int64() > limit->as_int64())
+    return errorResponse("shared_queue", "Invalid slot request");
+  bool const enabling = !queueLimit_ && limit->as_int64();
+  if (queueLimit_ != limit->as_int64() || reservedFiles_ != files->as_int64()) {
+    queueLimit_ = int(limit->as_int64());
+    reservedFiles_ = int(files->as_int64());
+    lt::settings_pack pack;
+    pack.set_int(lt::settings_pack::active_downloads, torrentSlots());
+    pack.set_bool(lt::settings_pack::dont_count_slow_torrents, !queueLimit_ && config_.session.dontCountSlowTorrents);
+    session_->apply_settings(pack);
+    if (enabling) {
+      for (auto const& status : snapshot())
+        if (!status.is_finished && !(status.flags & lt::torrent_flags::paused))
+          status.handle.set_flags(lt::torrent_flags::auto_managed);
+    }
+  }
+  int running = 0;
+  for (auto const& status : snapshot())
+    if (!status.is_finished && !(status.flags & lt::torrent_flags::paused)) ++running;
+  return {{"op","shared_queue"},{"ok",true},{"running",running}};
 }
 
 boost::json::object Engine::list() {
@@ -1789,7 +1887,8 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
     if (!target.empty()) atp.save_path = target;
     else if (atp.save_path.empty()) atp.save_path = config_.savePath;
     if (startImported) {
-      atp.flags &= ~lt::torrent_flags::paused;
+      if (queueLimit_) atp.flags |= lt::torrent_flags::auto_managed | lt::torrent_flags::paused;
+      else atp.flags &= ~lt::torrent_flags::paused;
     } else {
       atp.flags |= lt::torrent_flags::paused;
       atp.flags &= ~lt::torrent_flags::auto_managed;
@@ -2002,7 +2101,7 @@ boost::json::object Engine::setFlags(boost::json::object const& request) {
     }
     if (autoManaged && autoManaged->is_bool()) {
       if (autoManaged->as_bool()) handle.set_flags(lt::torrent_flags::auto_managed);
-      else handle.unset_flags(lt::torrent_flags::auto_managed);
+      else if (!queueLimit_) handle.unset_flags(lt::torrent_flags::auto_managed);
     }
     if (firstLast && firstLast->is_bool()) {
       meta_[id].firstLastPiecePriority = firstLast->as_bool();
@@ -2469,6 +2568,7 @@ boost::json::object Engine::handle(boost::json::object const& request) {
     if (name == "remove") return remove(request);
     if (name == "start") return startStop(request, true);
     if (name == "stop") return startStop(request, false);
+    if (name == "shared_queue") return coordinateQueue(request);
     if (name == "limits") return limits();
     if (name == "set_limits") return setLimits(request);
     if (name == "set_flags") return setFlags(request);
@@ -2476,8 +2576,11 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       for (auto const& id : idsFrom(request)) {
         auto handle = find(id);
         if (!handle.is_valid()) continue;
-        handle.unset_flags(lt::torrent_flags::auto_managed);
-        handle.resume();
+        if (queueLimit_) handle.set_flags(lt::torrent_flags::auto_managed);
+        else {
+          handle.unset_flags(lt::torrent_flags::auto_managed);
+          handle.resume();
+        }
       }
       boost::json::object out;
       out["op"] = "force_start";
@@ -2627,7 +2730,10 @@ void Engine::applySessionSettings(lt::settings_pack& pack, bool includeListenInt
   if (includeListenInterfaces) {
     std::string iface = s.listenInterface.empty() ? "0.0.0.0" : s.listenInterface;
     int port = s.randomPort ? 0 : s.listenPort;
-    pack.set_str(lt::settings_pack::listen_interfaces, iface + ":" + std::to_string(port));
+    auto listeners = iface + ":" + std::to_string(port);
+    if (s.listenInterface.empty() && s.outgoingInterface.empty() && s.proxyType == "none" && !s.anonymousMode)
+      listeners += ",[::]:" + std::to_string(port);
+    pack.set_str(lt::settings_pack::listen_interfaces, listeners);
   }
   pack.set_str(lt::settings_pack::outgoing_interfaces, s.outgoingInterface);
 
@@ -2672,10 +2778,10 @@ void Engine::applySessionSettings(lt::settings_pack& pack, bool includeListenInt
   pack.set_int(lt::settings_pack::in_enc_policy, encPolicy);
   pack.set_int(lt::settings_pack::allowed_enc_level, lt::settings_pack::pe_both);
 
-  pack.set_int(lt::settings_pack::active_downloads, s.activeDownloads);
+  pack.set_int(lt::settings_pack::active_downloads, torrentSlots());
   pack.set_int(lt::settings_pack::active_seeds, s.activeSeeds);
   pack.set_int(lt::settings_pack::active_limit, s.activeLimit);
-  pack.set_bool(lt::settings_pack::dont_count_slow_torrents, s.dontCountSlowTorrents);
+  pack.set_bool(lt::settings_pack::dont_count_slow_torrents, !queueLimit_ && s.dontCountSlowTorrents);
   pack.set_int(lt::settings_pack::inactive_down_rate, std::max(0, s.inactiveDownRate));
   pack.set_int(lt::settings_pack::inactive_up_rate, std::max(0, s.inactiveUpRate));
   pack.set_int(lt::settings_pack::auto_manage_startup, std::max(1, s.autoManageStartup));
@@ -2841,6 +2947,9 @@ boost::json::object Engine::serializeSessionSettings() const {
   out["randomPort"] = s.randomPort;
   out["listenInterface"] = s.listenInterface;
   out["outgoingInterface"] = s.outgoingInterface;
+  boost::json::object rates;
+  for (auto const& [name, pair] : s.peerRates) rates[name] = boost::json::array{pair.first, pair.second};
+  out["peerRates"] = std::move(rates);
   out["protocolMode"] = s.protocolMode;
   out["enableUPnP"] = s.enableUPnP;
   out["enableNATPMP"] = s.enableNATPMP;
@@ -2947,6 +3056,7 @@ void Engine::parseSessionSettings(boost::json::object const& obj, SessionSetting
   getBool("randomPort", target.randomPort);
   getStr("listenInterface", target.listenInterface);
   getStr("outgoingInterface", target.outgoingInterface);
+  if (auto const* rates = obj.if_contains("peerRates")) parseRates(*rates, target.peerRates);
   getStr("protocolMode", target.protocolMode);
   getBool("enableUPnP", target.enableUPnP);
   getBool("enableNATPMP", target.enableNATPMP);
@@ -3050,8 +3160,13 @@ boost::json::object Engine::setSessionSettings(boost::json::object const& reques
     return errorResponse("set_session_settings", "missing settings object");
   }
   auto const& obj = settingsObj->as_object();
+  if (auto const* rates = obj.if_contains("peerRates")) {
+    drift_limits::Limits checked;
+    if (!parseRates(*rates, checked)) return errorResponse("set_session_settings", "Invalid interface rates");
+  }
   auto const prevPort = config_.session.listenPort;
   auto const prevRandom = config_.session.randomPort;
+  auto const previous = config_.session;
   auto const prevListenIface = config_.session.listenInterface;
   auto const prevFilterEnabled = config_.session.ipFilterEnabled;
   auto const prevFilterPath = config_.session.ipFilterPath;
@@ -3062,6 +3177,7 @@ boost::json::object Engine::setSessionSettings(boost::json::object const& reques
     fs::create_directories(config_.savePath, ec);
   }
   parseSessionSettings(obj, config_.session);
+  drift_limits::publish(config_.session.peerRates);
   if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
     std::error_code ec;
     fs::create_directories(expandHome(config_.session.incompleteTempDir), ec);
@@ -3069,11 +3185,15 @@ boost::json::object Engine::setSessionSettings(boost::json::object const& reques
 
   bool listenChanged = (prevPort != config_.session.listenPort)
                        || (prevRandom != config_.session.randomPort)
-                       || (prevListenIface != config_.session.listenInterface);
+                       || (prevListenIface != config_.session.listenInterface)
+                       || previous.outgoingInterface != config_.session.outgoingInterface
+                       || previous.anonymousMode != config_.session.anonymousMode
+                       || previous.proxyType != config_.session.proxyType;
   lt::settings_pack pack;
   applySessionSettings(pack, listenChanged);
   session_->apply_settings(pack);
   if (listenChanged) {
+    ++drift_discovery::networkChanges;
     discoveryAnnounceUntil_ = 0;
     discoveryRetryAt_ = unixNow() + 8;
     config_.listenPort = session_->listen_port();
