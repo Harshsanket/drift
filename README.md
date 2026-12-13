@@ -27,7 +27,7 @@ Drift **v3.2.2** (build 322) targets Apple Silicon Macs running macOS 26 or late
 ## What’s new in 3.2.2
 
 - **Shared download queue** — In Downloads → Queue, choose 1, 2, 4 or 8 simultaneous downloads across torrents and direct files. Seeding stays separate. Unlimited disables the shared limit.
-- **Network limits** — Set torrent upload and download limits per adapter in Settings → Connection. In Speed, save network selections and set download caps and daily budgets for selected HTTP transfers and web seeds. HTTP budgets exclude peer traffic and reset at local midnight.
+- **Network limits** — Set torrent upload and download limits per adapter in Settings → Connection. In Speed, choose networks and set daily budgets for selected HTTP transfers and web seeds. HTTP budgets exclude peer traffic and reset at local midnight.
 - **Peer recovery** — Drift retries discovery after network changes and looks for replacements for idle peers in crowded swarms. Trackers now distinguish a skipped route from a failed request.
 - **Download tools** — Import multiple URLs, skip duplicates, retry failed files and replace expired links. Reusing partial files requires the same origin and path, a strong matching ETag and a matching size.
 - **Temporary Alt Speed** — Use alternative limits for 15, 30 or 60 minutes without changing the saved speed profile.

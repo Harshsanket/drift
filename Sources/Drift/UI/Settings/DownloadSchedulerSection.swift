@@ -150,14 +150,16 @@ struct DownloadSchedulerSection: View {
                     .disabled(draft.weekdays.isEmpty)
                 Spacer()
                 ForEach([2,3,4,5,6,7,1], id: \.self) { day in
+                    let selected = draft.weekdays.isEmpty || draft.weekdays.contains(day)
                     Button(Calendar.current.shortWeekdaySymbols[day - 1]) {
+                        if draft.weekdays.isEmpty { draft.weekdays = Set(1...7) }
                         if !draft.weekdays.insert(day).inserted { draft.weekdays.remove(day) }
                         if draft.weekdays.count == 7 { draft.weekdays = [] }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(draft.weekdays.contains(day) ? Color.accentColor : Color.secondary.opacity(0.35))
+                    .tint(selected ? Color.blue : Color.secondary.opacity(0.35))
                     .accessibilityLabel(Calendar.current.weekdaySymbols[day - 1])
-                    .accessibilityValue(draft.weekdays.contains(day) ? "Selected" : "Unselected")
+                    .accessibilityValue(selected ? "Selected" : "Unselected")
                 }
             }
             Text((draft.weekdays.isEmpty ? "Every day. " : "On selected days. ") +

@@ -98,7 +98,8 @@ final class ActivityTracker {
     }
 
     var totalDownloadDays: Int {
-        downloadedBytesByDay.values.count { $0 > 0 }
+        let today = Self.dayFormatter.string(from: Date())
+        return downloadedBytesByDay.count { $0.key <= today && $0.value > 0 }
     }
 
     func recordActivity(now: Date = Date()) {
@@ -115,7 +116,8 @@ final class ActivityTracker {
     }
 
     var totalActiveDays: Int {
-        days.values.count { $0 > 0 }
+        let today = Self.dayFormatter.string(from: Date())
+        return days.count { $0.key <= today && $0.value > 0 }
     }
 
     var currentStreak: Int {
@@ -146,8 +148,9 @@ final class ActivityTracker {
         for _ in 0..<weekCount {
             var week: [DayEntry] = []
             for _ in 0..<7 {
+                guard cursor <= today else { break }
                 let key = Self.dayFormatter.string(from: cursor)
-                let secs = cursor <= today ? (days[key] ?? 0) : 0
+                let secs = days[key] ?? 0
                 week.append(DayEntry(id: key, date: cursor, seconds: secs))
                 cursor = cal.date(byAdding: .day, value: 1, to: cursor) ?? cursor
             }
@@ -180,8 +183,9 @@ final class ActivityTracker {
         for _ in 0..<weekCount {
             var week: [DownloadDayEntry] = []
             for _ in 0..<7 {
+                guard cursor <= today else { break }
                 let key = Self.dayFormatter.string(from: cursor)
-                let bytes = cursor <= today ? (downloadedBytesByDay[key] ?? 0) : 0
+                let bytes = downloadedBytesByDay[key] ?? 0
                 week.append(DownloadDayEntry(id: key, date: cursor, bytes: bytes))
                 cursor = cal.date(byAdding: .day, value: 1, to: cursor) ?? cursor
             }

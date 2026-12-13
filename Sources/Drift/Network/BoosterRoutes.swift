@@ -39,7 +39,7 @@ final class BoosterRoutes {
         self.defaults = defaults
         selected = Set(defaults.stringArray(forKey: Self.key) ?? [])
         profiles = defaults.dictionary(forKey: "routeProfiles") as? [String:[String]] ?? [:]
-        caps = defaults.dictionary(forKey: "routeCaps") as? [String:Int] ?? [:]
+        caps = [:]
         budgets = defaults.dictionary(forKey: "routeBudgets") as? [String:Int] ?? [:]
         usage = defaults.dictionary(forKey: "routeUsage") as? [String:Int] ?? [:]
         day = defaults.object(forKey: "routeDay") as? Date

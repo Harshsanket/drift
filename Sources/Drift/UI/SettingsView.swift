@@ -869,22 +869,12 @@ struct SettingsView: View {
                 in: 2...16
             )
         }
-        HStack {
-            Text("Slow mode cap (Mbps, 0 = off)")
-                .font(.callout)
-            Spacer()
-            TextField("", value: $booster.slowModeMbps, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 90)
-                .multilineTextAlignment(.trailing)
-        }
         Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
         Text("Use Wi-Fi, Ethernet, or a phone tethered by USB. If using cellular, allow cellular-dependent interfaces. For torrents, supply a web seed or direct link to the same file.")
             .font(.caption)
             .foregroundStyle(.secondary)
             .onChange(of: booster.mode) { persistBooster() }
             .onChange(of: booster.fixedStreams) { persistBooster() }
-            .onChange(of: booster.slowModeMbps) { persistBooster() }
             .onChange(of: booster.allowCellular) { persistBooster() }
     }
 
@@ -1633,7 +1623,7 @@ private struct ActivityHeatmapView: View {
             Group {
                 if range == .year {
                     let columns = tracker.weeks(weekCount: weekCount)
-                    HStack(spacing: 2) {
+                    HStack(alignment: .top, spacing: 2) {
                         ForEach(Array(columns.enumerated()), id: \.offset) { _, week in
                             VStack(spacing: 2) {
                                 ForEach(week) { entry in

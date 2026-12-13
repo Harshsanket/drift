@@ -279,7 +279,7 @@ final class BoosterSettings {
            let decoded = try? JSONDecoder().decode(Backup.self, from: data) {
             mode = decoded.mode
             fixedStreams = decoded.fixedStreams
-            slowModeMbps = decoded.slowModeMbps
+            slowModeMbps = 0
             allowCellular = decoded.allowCellular
             enabled = decoded.enabled
             autoBoostWebSeeds = decoded.autoBoostWebSeeds ?? true
@@ -430,7 +430,6 @@ final class DirectDownload {
     let fileName: String
     let streams: Int
     let allowCellular: Bool
-    let slowMbps: Double?
 
     private var initializationComplete = false
     private(set) var status: Status = .idle {
@@ -488,7 +487,6 @@ final class DirectDownload {
         self.fileName = fileName ?? (url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent)
         self.streams = max(1, min(16, streams))
         self.allowCellular = allowCellular
-        self.slowMbps = slowModeMbps
         state.withLock {
             $0.sidecar = DownloadSidecar(
                 id: id, url: url, destination: destination,
@@ -507,7 +505,6 @@ final class DirectDownload {
         fileName = sidecar.fileName
         streams = sidecar.streams
         allowCellular = sidecar.allowCellular
-        slowMbps = sidecar.slowModeMbps == 0 ? nil : sidecar.slowModeMbps
         totalBytes = sidecar.total
         writtenBytes = sidecar.writtenTotal
         state.withLock { $0.sidecar = sidecar }
@@ -779,9 +776,6 @@ final class DirectDownload {
                     try consumeWrite(chunk: chunk, data: data)
                     budget.update(backPressure: before.duration(to: .now) > .milliseconds(100))
                     retries[chunk.index] = nil
-                    if let cap = slowMbps, cap > 0 {
-                        try await Task.sleep(for: .seconds(Double(data.count) / (cap * 125000)))
-                    }
                 case .failure(let error):
                     _ = state.withLock { $0.claimed.remove(chunk.index) }
                     budget.update(backPressure: true)

@@ -574,15 +574,6 @@ struct ConnectionBoosterSectionView: View {
         .pickerStyle(.segmented)
         Text("Applies to new direct downloads and torrent web seeds. Servers without range support use one stream.")
             .font(.caption).foregroundStyle(.secondary)
-        HStack {
-            Text("Slow mode cap (Mbps, 0 = off)")
-                .font(.callout)
-            Spacer()
-            TextField("", value: $booster.slowModeMbps, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 90)
-                .multilineTextAlignment(.trailing)
-        }
         Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
         Toggle("Auto-boost torrents with web seeds", isOn: $booster.autoBoostWebSeeds)
         Text("Auto adjusts parallel requests as the server and disk respond. Regular torrent peers use Connection settings.")
@@ -590,7 +581,6 @@ struct ConnectionBoosterSectionView: View {
             .foregroundStyle(.secondary)
             .onChange(of: booster.mode) { booster.save() }
             .onChange(of: booster.fixedStreams) { booster.save() }
-            .onChange(of: booster.slowModeMbps) { booster.save() }
             .onChange(of: booster.allowCellular) { TunnelProxy.cancelPinned(); booster.save() }
             .onChange(of: booster.autoBoostWebSeeds) { booster.save() }
         HStack {
@@ -1074,12 +1064,7 @@ private struct BoosterNetworkRows: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Download networks").font(.headline)
-                    Spacer()
-                    let total = choices.reduce(Int64(0)) { $0 + routes.rate($1.id, at: context.date) }
-                    Text(DesignSystem.Format.speed(total)).monospacedDigit()
-                }
+                Text("Download networks").font(.headline)
                 ForEach(choices) { choice in
                     let blocked = choice.isTetherOrCellular && !booster.allowCellular
                     HStack {
@@ -1090,36 +1075,24 @@ private struct BoosterNetworkRows: View {
                         .toggleStyle(.checkbox)
                         .disabled(blocked && !routes.selected.contains(choice.id))
                         Spacer()
-                        Text(blocked ? "Metered · disabled" : DesignSystem.Format.speed(routes.rate(choice.id, at: context.date)))
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-                HStack {
-                    ForEach(["Wi-Fi", "USB", "Combined"], id: \.self) { profile in
-                        Menu(profile) {
-                            Button("Save current selection") { routes.profiles[profile] = Array(routes.selected) }
-                                .disabled(routes.selected.isEmpty)
-                            if let saved = routes.profiles[profile] {
-                                Button("Apply " + saved.sorted().joined(separator: ", ")) { routes.selected = Set(saved) }
-                            }
+                        if blocked {
+                            Text("Metered · disabled").foregroundStyle(.secondary)
+                        } else if routes.selected.contains(choice.id) {
+                            let id = choice.id
+                            let bytes = routes.used(id, at: context.date)
+                            let budget = routes.budgets[id, default: 0]
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file) + " today")
+                                .font(.caption)
+                                .foregroundStyle(budget > 0 && bytes / 900000 >= budget ? Color.orange : Color.secondary)
+                            TextField("Daily budget", value: Binding(
+                                get: { routes.budgets[id] ?? 0 },
+                                set: { routes.budgets[id] = max(0, $0) }
+                            ), format: .number)
+                            .labelsHidden().multilineTextAlignment(.trailing).frame(width: 72)
+                            Text("MB/day").fixedSize()
                         }
                     }
                 }
-                ForEach(routes.selected.sorted(), id: \.self) { id in
-                    let bytes = routes.used(id, at: context.date)
-                    let budget = routes.budgets[id, default: 0]
-                    HStack {
-                        Text(id + " · " + ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
-                            .foregroundStyle(budget > 0 && bytes / 900000 >= budget ? Color.orange : Color.secondary)
-                        Spacer()
-                        TextField("Mbps", value: Binding(get: { routes.caps[id] ?? 0 }, set: { routes.caps[id] = max(0,$0) }), format: .number).frame(width: 60)
-                        Text("Mbps")
-                        TextField("MB", value: Binding(get: { routes.budgets[id] ?? 0 }, set: { routes.budgets[id] = max(0,$0) }), format: .number).frame(width: 75)
-                        Text("MB/day")
-                    }
-                }
-                Text("Selected HTTP downloads and web seeds only. Zero means unlimited. Usage resets at local midnight. Orange indicates 90% used. In-flight data can exceed the budget. Profiles save network selections only.")
-                    .font(.caption).foregroundStyle(.secondary)
                 ForEach(routes.selected.subtracting(choices.map(\.id)).sorted(), id: \.self) { id in
                     HStack {
                         Text("\(id) · Offline").foregroundStyle(.orange)
@@ -1128,7 +1101,7 @@ private struct BoosterNetworkRows: View {
                     }
                 }
                 Text(TunnelProxy.isRequired ? "Privacy Shield controls routing. Network selection is suspended." :
-                    "Select independent connections to share direct downloads and HTTP web seeds. Existing outgoing interface restrictions still apply. Clear all selections for default routing.")
+                    "Select networks for direct downloads and web seeds. Clear all for default routing. Daily budgets reset at midnight. Set 0 for unlimited.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

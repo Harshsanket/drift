@@ -989,7 +989,7 @@ struct StatisticsPaneView: View {
                 Group {
                     if downloadHeatmapRange == .year {
                         let columns = tracker.downloadWeeks(weekCount: weekCount)
-                        HStack(spacing: 3) {
+                        HStack(alignment: .top, spacing: 3) {
                             ForEach(Array(columns.enumerated()), id: \.offset) { _, week in
                                 VStack(spacing: 3) {
                                     ForEach(week) { entry in
