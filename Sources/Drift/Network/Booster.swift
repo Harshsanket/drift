@@ -6,9 +6,8 @@ import os
 /// Plexo-style download accelerator for Drift's own (direct) downloads:
 /// one logical file fetched through a pool of parallel ranged HTTP(S)
 /// requests, each pool member picking the next unfinished chunk — faster
-/// connections naturally absorb more work, the last slow chunks get raced
-/// in the endgame, and a persisted chunk bitmap survives pause/relaunch.
-/// HTTP requests follow the system route or Drift's configured tunnel.
+/// connections can finish more requests. Persisted byte offsets support resume.
+/// Selected interfaces are used only outside Drift's configured tunnel.
 /// The torrent engine handles BitTorrent peer connections separately.
 @MainActor
 @Observable
@@ -104,9 +103,36 @@ final class DownloadCenter {
     }
 
     func remove(_ download: DirectDownload) {
+        TorrentScheduleStore.shared.setSchedule(.init(), for: "direct:" + download.id)
         download.deleteEverything()
         downloads.removeAll { $0 === download }
         writeProbeLog("[booster] removed id=\(download.id)")
+    }
+
+    @discardableResult
+    func startDirectDownload(url: URL, destinationFolder: String, startImmediately: Bool = true) -> DirectDownload {
+        if let existing = existing(url: url, folder: destinationFolder) { return existing }
+        let settings = BoosterSettings.shared
+        let folder = URL(fileURLWithPath: destinationFolder, isDirectory: true)
+        let component = url.lastPathComponent
+        let name = ["", "/", ".", ".."].contains(component) || component.contains("/") ? "download" : component
+        var dest = folder.appendingPathComponent(name)
+        var suffix = 1
+        while FileManager.default.fileExists(atPath: dest.path) || downloads.contains(where: { $0.destination == folder.path && $0.fileName == dest.lastPathComponent }) {
+            dest = folder.appendingPathComponent("\(suffix)-\(name)")
+            suffix += 1
+        }
+        let dl = DirectDownload(
+            url: url,
+            destination: folder.path,
+            fileName: dest.lastPathComponent,
+            streams: settings.enabled ? settings.streamCount : 1,
+            allowCellular: settings.allowCellular,
+            slowModeMbps: settings.slowModeMbps > 0 ? settings.slowModeMbps : nil
+        )
+        downloads.insert(dl, at: 0)
+        if startImmediately { dl.start() } else { dl.pause() }
+        return dl
     }
 
     /// UI escape hatch for "Open Destination Folder": verdict gate only —
@@ -165,9 +191,13 @@ final class BoosterSettings {
     /// downloads); disabled inbound torrents are never touched.
     var enabled: Bool
     var autoBoostWebSeeds: Bool
+    /// Optional cellular/metered interface cap in Mbps (0 = unlimited).
+    var cellularCapMbps: Double
+    /// Optional daily metered data budget in MB (0 = unlimited).
+    var dailyBudgetMB: Int
 
     var streamCount: Int {
-        mode == .auto ? 6 : max(2, min(16, fixedStreams))
+        mode == .auto ? 6 : max(1, min(16, fixedStreams))
     }
 
     private init() {
@@ -179,6 +209,8 @@ final class BoosterSettings {
             allowCellular = decoded.allowCellular
             enabled = decoded.enabled
             autoBoostWebSeeds = decoded.autoBoostWebSeeds ?? true
+            cellularCapMbps = decoded.cellularCapMbps ?? 0
+            dailyBudgetMB = decoded.dailyBudgetMB ?? 0
         } else {
             mode = .auto
             fixedStreams = 6
@@ -186,6 +218,8 @@ final class BoosterSettings {
             allowCellular = false
             enabled = true
             autoBoostWebSeeds = true
+            cellularCapMbps = 0
+            dailyBudgetMB = 0
         }
     }
 
@@ -196,7 +230,9 @@ final class BoosterSettings {
             slowModeMbps: slowModeMbps,
             allowCellular: allowCellular,
             enabled: enabled,
-            autoBoostWebSeeds: autoBoostWebSeeds
+            autoBoostWebSeeds: autoBoostWebSeeds,
+            cellularCapMbps: cellularCapMbps,
+            dailyBudgetMB: dailyBudgetMB
         )
         if let data = try? JSONEncoder().encode(backup) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
@@ -214,6 +250,8 @@ final class BoosterSettings {
         var allowCellular: Bool
         var enabled: Bool
         var autoBoostWebSeeds: Bool?
+        var cellularCapMbps: Double?
+        var dailyBudgetMB: Int?
     }
 }
 
@@ -277,12 +315,15 @@ struct DownloadSidecar: Codable {
 }
 
 enum DownloadError: Error, LocalizedError {
-    case rangeRejected
+    case rangeRejected, routeUnavailable, diskFull, sourceChanged
 
     var errorDescription: String? {
         switch self {
         case .rangeRejected:
-            "The server refused ranged fetches and no Content-Length was provided."
+            "The server returned an invalid byte range or an unknown file size."
+        case .routeUnavailable: "Selected network unavailable or blocked by routing settings. Check Speed and Connection, then resume."
+        case .diskFull: "Low disk space. Free space on the destination volume, then resume."
+        case .sourceChanged: "The remote file changed. Choose a new location to restart safely."
         }
     }
 }
@@ -316,7 +357,14 @@ final class DirectDownload {
     let allowCellular: Bool
     let slowMbps: Double?
 
-    private(set) var status: Status = .idle
+    private var initializationComplete = false
+    private(set) var status: Status = .idle {
+        didSet {
+            // Restoring DownloadCenter.shared must not recursively access that
+            // singleton through the power activity provider during its init.
+            if initializationComplete { PowerManagementManager.shared.synchronizeActivity() }
+        }
+    }
     private(set) var phase: String = ""
     private(set) var writtenBytes: Int64 = 0
     private(set) var totalBytes: Int64 = 0
@@ -326,6 +374,10 @@ final class DirectDownload {
     private(set) var completedFetches = 0
 
     private var writeHandle: FileHandle?
+    private var supportsRanges = true
+    private var budget = StreamBudget(maximum: 1, automatic: false)
+    private var lastSpaceCheck = Date.distantPast
+    private var lastCheckpoint = Date.distantPast
 
     private let state = OSAllocatedUnfairLock<State>(initialState: State(sidecar: DownloadSidecar(
         id: "", url: URL(string: "about:blank")!, destination: "", fileName: "",
@@ -349,12 +401,12 @@ final class DirectDownload {
 
     // MARK: - Inits
 
-    init(url: URL, destination: String, streams: Int, allowCellular: Bool, slowModeMbps: Double?) {
+    init(url: URL, destination: String, fileName: String? = nil, streams: Int, allowCellular: Bool, slowModeMbps: Double?) {
         self.id = UUID().uuidString
         self.url = url
         self.destination = destination
-        self.fileName = url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent
-        self.streams = max(2, min(16, streams))
+        self.fileName = fileName ?? (url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent)
+        self.streams = max(1, min(16, streams))
         self.allowCellular = allowCellular
         self.slowMbps = slowModeMbps
         state.withLock {
@@ -365,6 +417,7 @@ final class DirectDownload {
                 allowCellular: allowCellular, slowModeMbps: slowModeMbps ?? 0
             )
         }
+        initializationComplete = true
     }
 
     init(sidecar: DownloadSidecar) {
@@ -380,6 +433,7 @@ final class DirectDownload {
         state.withLock { $0.sidecar = sidecar }
         status = sidecar.isComplete ? .done : .paused
         phase = sidecar.isComplete ? "complete" : "resumable"
+        initializationComplete = true
     }
 
     // MARK: - Sidecar
@@ -394,18 +448,34 @@ final class DirectDownload {
     func start() {
         guard status != .running, status != .probing,
               state.withLock({ $0.runTask == nil }) else { return }
+        if PowerManagementManager.shared.deferFile(id) {
+            status = .paused
+            phase = "Paused for power saving"
+            persist()
+            return
+        }
+        errorMessage = ""
         status = .probing
         phase = "probing"
         let runTask = Task { await run() }
         state.withLock { $0.runTask = runTask }
     }
 
-    func pause() {
+    private var resumeWhenStopped = false
+
+    func resumeAfterPowerPause() {
+        if state.withLock({ $0.runTask != nil }) { resumeWhenStopped = true }
+        else { start() }
+    }
+
+    func pause(forPower: Bool = false) {
+        resumeWhenStopped = false
+        if !forPower { PowerManagementManager.shared.cancelFile(id) }
         state.withLock { $0.runTask?.cancel() }
         try? writeHandle?.close()
         writeHandle = nil
         status = .paused
-        phase = "paused"
+        phase = forPower ? "Paused for power saving" : "paused"
         persist()
     }
 
@@ -437,7 +507,16 @@ final class DirectDownload {
     // MARK: - Coordination
 
     private func run() async {
-        defer { state.withLock { $0.runTask = nil } }
+        defer {
+            state.withLock {
+                $0.runTask = nil
+                $0.claimed.removeAll()
+            }
+            if resumeWhenStopped && status == .paused {
+                resumeWhenStopped = false
+                start()
+            }
+        }
         let session: URLSession
         do {
             session = try Self.agentSession(allowCellular: allowCellular)
@@ -447,21 +526,21 @@ final class DirectDownload {
             return
         }
         defer { session.finishTasksAndInvalidate() }
-        if totalBytes <= 0 {
-            do {
-                totalBytes = try await probe(session: session)
-            } catch {
-                errorMessage = error.localizedDescription
-                status = .failed
-                writeProbeLog("[booster] probe failed id=\(id) \(error.localizedDescription)")
-                return
-            }
+        do {
+            totalBytes = try await probe(session: session)
+            try Task.checkCancellation()
+            try checkSpace()
+        } catch {
+            guard !Task.isCancelled else { return }
+            fail(error)
+            return
         }
         // The partial file on disk is the only byte store; counters may
         // outlive it (e.g. user deleted it) — reset progress then.
         let fileURL = partialFileURL()
         if !FileManager.default.fileExists(atPath: fileURL.path) {
-            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            do { try Data().write(to: fileURL, options: .withoutOverwriting) }
+            catch { fail(error); return }
             state.withLock { state in
                 var total: Int64 = 0
                 for index in state.sidecar.chunks.indices {
@@ -469,32 +548,44 @@ final class DirectDownload {
                     state.sidecar.chunks[index].written = 0
                 }
                 if total > 0 {
-                    state.sidecar.etag = nil
-                    state.sidecar.chunks.shuffle()
+                    state.speedMarkBytes = 0
                 }
             }
             writeProbeLog("[booster] partial missing; progress reset id=\(id)")
         }
-        guard let handle = try? FileHandle(forWritingTo: fileURL) else {
+        guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let handle = try? FileHandle(forWritingTo: fileURL) else {
             errorMessage = "could not open partial file for writing"
             status = .failed
             writeProbeLog("[booster] write-open failed \(fileURL.path)")
             return
         }
+        writtenBytes = state.withLock { $0.sidecar.writtenTotal }
+        let extent = state.withLock { $0.sidecar.chunks.filter { $0.written > 0 }.map { $0.offset + $0.written }.max() ?? 0 }
+        do {
+            let actual = try handle.seekToEnd()
+            if actual < extent { throw DownloadError.sourceChanged }
+            if actual > totalBytes { throw DownloadError.sourceChanged }
+        } catch {
+            try? handle.close()
+            fail(error)
+            return
+        }
         writeHandle = handle
         status = .running
-        phase = "streams \(streams)"
-        await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<streams {
-                group.addTask { [weak self] in
-                    await self?.agentLoop(session: session)
-                }
-            }
-            await group.waitForAll()
+        budget = StreamBudget(maximum: supportsRanges ? streams : 1,
+                              automatic: BoosterSettings.shared.mode == .auto)
+        do {
+            try await transfer(using: session)
+            try handle.synchronize()
+        } catch {
+            if !Task.isCancelled { fail(error) }
         }
         try? handle.close()
         writeHandle = nil
-        if Task.isCancelled {
+        liveSpeedBps = 0
+        if Task.isCancelled || status != .running {
             if status == .running { status = .paused }
             return
         }
@@ -504,6 +595,7 @@ final class DirectDownload {
             phase = "complete"
             let sidecar = state.withLock { $0.sidecar }
             DownloadSidecar.forget(id: sidecar.id)
+            TorrentScheduleStore.shared.setSchedule(.init(), for: "direct:" + id)
             writeProbeLog("[booster] done id=\(id) bytes=\(totalBytes)")
         } else {
             errorMessage = errorMessage.isEmpty ? "chunk pool dropped out" : errorMessage
@@ -512,45 +604,76 @@ final class DirectDownload {
         liveSpeedBps = 0
     }
 
-    private func agentLoop(session: URLSession) async {
-        var consecutive = 0
-        while !Task.isCancelled {
-            let chunk: DownloadSidecar.Chunk? = takeNext()
-            let unfinished = state.withLock {
-                $0.sidecar.chunks.contains { $0.written < $0.length }
+    private func fail(_ error: Error) {
+        errorMessage = error.localizedDescription
+        phase = errorMessage
+        status = error is DownloadError || error is TunnelProxy.RouteError ? .paused : .failed
+        persist()
+    }
+
+    private func checkSpace() throws {
+        let folder = URL(fileURLWithPath: destination, isDirectory: true)
+        let values = try folder.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeIdentifierKey])
+        guard let free = values.volumeAvailableCapacity else { return }
+        let volume = values.volumeIdentifier as? NSObject
+        var remaining = max(0, totalBytes - writtenBytes)
+        for item in DownloadCenter.shared.downloads where item !== self && item.status == .running {
+            let other = URL(fileURLWithPath: item.destination)
+            if let volume, let id = try? other.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject,
+               volume.isEqual(id) {
+                remaining = remaining.addingReportingOverflow(max(0, item.totalBytes - item.writtenBytes)).overflow
+                    ? .max : remaining + max(0, item.totalBytes - item.writtenBytes)
             }
-            guard let chunk else {
-                // Every unfinished chunk is in flight somewhere: wait for
-                // the pool instead of bailing while work remains.
-                if unfinished {
-                    try? await Task.sleep(for: .milliseconds(300))
-                    continue
-                }
-                return
-            }
-            do {
-                let data = try await fetchRange(session: session, chunk: chunk)
-                consumeWrite(chunk: chunk, data: data)
-                consecutive = 0
-                if let slowMbps, slowMbps > 0 {
-                    // Pace the whole pool down to slowMbps by sharing the
-                    // budget evenly across this download's agents.
-                    let cap = slowMbps * 125_000 / Double(max(1, streams))
-                    let pause = Double(data.count) / cap
-                    if pause > 0 {
-                        try? await Task.sleep(for: .seconds(pause))
+        }
+        guard DownloadCapacity.fits(free: Int64(free), requests: [remaining]) else { throw DownloadError.diskFull }
+        lastSpaceCheck = .now
+    }
+
+    private struct Pull: Sendable {
+        let index: Int
+        let result: Result<Data, Error>
+    }
+
+    private func transfer(using session: URLSession) async throws {
+        try await withThrowingTaskGroup(of: Pull.self) { group in
+            var active = 0
+            var retries: [Int:Int] = [:]
+            while true {
+                try Task.checkCancellation()
+                phase = "Streams · \(budget.available)"
+                while active < budget.available, let chunk = takeNext() {
+                    active += 1
+                    let index = chunk.index
+                    group.addTask { [self] in
+                        do { return Pull(index: index, result: .success(try await fetchRange(session: session, chunk: chunk))) }
+                        catch { return Pull(index: index, result: .failure(error)) }
                     }
                 }
-            } catch {
-                consecutive += 1
-                _ = state.withLock { $0.claimed.remove(chunk.index) }
-                if consecutive >= 3 {
-                    errorMessage = error.localizedDescription
-                    status = .failed
-                    writeProbeLog("[booster] agent failed id=\(id) \(error.localizedDescription)")
-                    return
+                guard let pull = try await group.next() else { break }
+                active -= 1
+                try Task.checkCancellation()
+                // Keep range metadata in the locked sidecar. Returning the
+                // complete Chunk alongside Result through the task group lost
+                // its length in the optimized executable on Swift 6.4.2.
+                guard let chunk = state.withLock({ $0.sidecar.chunks.first { $0.index == pull.index } }),
+                      chunk.length > 0 else { throw DownloadError.rangeRejected }
+                switch pull.result {
+                case .success(let data):
+                    if Date().timeIntervalSince(lastSpaceCheck) >= 2 { try checkSpace() }
+                    let before = ContinuousClock.now
+                    try consumeWrite(chunk: chunk, data: data)
+                    budget.update(backPressure: before.duration(to: .now) > .milliseconds(100))
+                    retries[chunk.index] = nil
+                    if let cap = slowMbps, cap > 0 {
+                        try await Task.sleep(for: .seconds(Double(data.count) / (cap * 125000)))
+                    }
+                case .failure(let error):
+                    _ = state.withLock { $0.claimed.remove(chunk.index) }
+                    budget.update(backPressure: true)
+                    retries[chunk.index, default: 0] += 1
+                    guard retries[chunk.index, default: 0] < 3, !(error is DownloadError) else { throw error }
+                    try await Task.sleep(for: .milliseconds(500 * retries[chunk.index, default: 1]))
                 }
-                try? await Task.sleep(for: .milliseconds(500 * UInt64(consecutive)))
             }
         }
     }
@@ -569,9 +692,44 @@ final class DirectDownload {
     private nonisolated static func agentSession(allowCellular: Bool) throws -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 120
+        configuration.timeoutIntervalForResource = 86400
         configuration.allowsCellularAccess = allowCellular
+        configuration.allowsExpensiveNetworkAccess = allowCellular || TunnelProxy.isRequired
         return try TunnelProxy.makeSession(configuration)
+    }
+
+    // URLSession.download(for:) can finish before its progress callbacks run.
+    // Consume a bounded buffer at a time off the UI actor when pacing a stream.
+    private nonisolated static func pacedStream(_ request: URLRequest, session: URLSession,
+                                               length: Int64) async throws -> (Data, HTTPURLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.expectedContentLength == length else { throw DownloadError.rangeRejected }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        var buffer = Data()
+        buffer.reserveCapacity(65536)
+        var received: Int64 = 0
+        for try await byte in bytes {
+            buffer.append(byte)
+            if buffer.count == 65536 {
+                received += Int64(buffer.count)
+                guard received <= length else { throw DownloadError.rangeRejected }
+                try await PowerManagementManager.shared.paceHTTP(bytes: Int64(buffer.count))
+                try handle.write(contentsOf: buffer)
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+        guard received + Int64(buffer.count) == length else { throw DownloadError.rangeRejected }
+        if !buffer.isEmpty {
+            try await PowerManagementManager.shared.paceHTTP(bytes: Int64(buffer.count))
+            try handle.write(contentsOf: buffer)
+        }
+        return (try Data(contentsOf: file, options: .alwaysMapped), http)
     }
 
     private func fetchRange(
@@ -580,39 +738,58 @@ final class DirectDownload {
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
         let from = chunk.offset + chunk.written
-        request.setValue(
-            "bytes=\(from)-\(chunk.offset + chunk.length - 1)",
-            forHTTPHeaderField: "Range"
-        )
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
-            throw DownloadError.rangeRejected
+        let power = PowerManagementManager.shared
+        let block: Int64 = power.isPowerThrottled ? 128 * 1024 : 2 * 1024 * 1024
+        let length = supportsRanges ? min(chunk.length - chunk.written, block) : totalBytes
+        if supportsRanges { try await power.paceHTTP(bytes: length) }
+        let end = from + length - 1
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let tag = state.withLock { $0.sidecar.etag }
+        if supportsRanges {
+            request.setValue("bytes=\(from)-\(end)", forHTTPHeaderField: "Range")
+            if let tag, !tag.hasPrefix("W/") { request.setValue(tag, forHTTPHeaderField: "If-Range") }
         }
+        let data: Data
+        let http: HTTPURLResponse
+        if let pinned = try await BoosterRoutes.shared.pinned(request, limit: Int(length), spool: !supportsRanges) {
+            (data, http) = pinned
+        } else if !supportsRanges && (power.isPowerThrottled || AppSettings.shared.batteryAction == .throttle
+                    || AppSettings.shared.lowPowerAction == .throttle) {
+            (data, http) = try await Self.pacedStream(request, session: session, length: length)
+        } else if !supportsRanges {
+            let (file, response) = try await session.download(for: request)
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard let response = response as? HTTPURLResponse else { throw DownloadError.rangeRejected }
+            http = response
+            data = try Data(contentsOf: file, options: .alwaysMapped)
+        } else {
+            let result = try await session.data(for: request, delegate: RangeResponseGuard(limit: length))
+            guard let response = result.1 as? HTTPURLResponse else { throw DownloadError.rangeRejected }
+            http = response
+            data = result.0
+        }
+        if [429, 503].contains(http.statusCode) { throw URLError(.resourceUnavailable) }
+        if let tag, let received = http.value(forHTTPHeaderField: "ETag"), received != tag { throw DownloadError.sourceChanged }
+        guard data.count == length else { throw DownloadError.rangeRejected }
+        if supportsRanges {
+            guard http.statusCode == 206,
+                  http.value(forHTTPHeaderField: "Content-Range")?.lowercased() == "bytes \(from)-\(end)/\(totalBytes)" else {
+                throw DownloadError.rangeRejected
+            }
+        } else if http.statusCode != 200 { throw DownloadError.rangeRejected }
         completedFetches += 1
-        if http.statusCode == 200 {
-            // The server ignored the range: trim to our chunk's bounds.
-            let want = Int(chunk.length - chunk.written)
-            if data.count > want { return data.prefix(want) }
-        }
         return data
     }
 
-    private func consumeWrite(chunk: DownloadSidecar.Chunk, data: Data) {
-        // Write to disk first; counters only advance if the bytes landed.
-        var wrote = 0
-        if let handle = writeHandle {
-            do {
-                try handle.seek(toOffset: UInt64(chunk.offset + chunk.written))
-                try handle.write(contentsOf: data)
-                wrote = data.count
-            } catch {
-                writeProbeLog("[booster] write failed id=\(id) \(error.localizedDescription)")
-                errorMessage = error.localizedDescription
-                wrote = 0
-            }
+    private func consumeWrite(chunk: DownloadSidecar.Chunk, data: Data) throws {
+        guard let handle = writeHandle else { throw CancellationError() }
+        try handle.seek(toOffset: UInt64(chunk.offset + chunk.written))
+        do { try handle.write(contentsOf: data) }
+        catch {
+            if (error as NSError).code == NSFileWriteOutOfSpaceError { throw DownloadError.diskFull }
+            throw error
         }
-        let landed = wrote
-        guard landed > 0 else { return }
+        let landed = data.count
         let now = Date()
         let (total, speed) = state.withLock { state -> (Int64, Double) in
             guard let index = state.sidecar.chunks.firstIndex(where: { $0.index == chunk.index })
@@ -634,9 +811,15 @@ final class DirectDownload {
             }
             return (state.sidecar.writtenTotal, speed)
         }
+        if ProcessInfo.processInfo.arguments.contains("--test-lid-download") {
+            writeProbeLog("[lid-write] index=\(chunk.index) received=\(landed) retained=\(total)")
+        }
         writtenBytes = total
         if speed > 0 { liveSpeedBps = speed }
-        persist()
+        if now.timeIntervalSince(lastCheckpoint) >= 1 {
+            persist()
+            lastCheckpoint = now
+        }
     }
 
     // MARK: - Probe + plan
@@ -645,57 +828,49 @@ final class DirectDownload {
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
         request.timeoutInterval = 15
-        var etag: String?
-        var size: Int64 = -1
-        var ranges = false
-        if let http = (try? await session.data(for: request))?.1 as? HTTPURLResponse,
-           http.statusCode == 200 {
-            etag = http.value(forHTTPHeaderField: "ETag")
-            size = Int64(http.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1
-            ranges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased() == "bytes"
-                 || ranges
-        }
-        if !(ranges && size > -1) {
-            var ranged = URLRequest(url: url)
-            ranged.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-            let (_, rangedResponse) = try await session.data(for: ranged)
-            if let http = rangedResponse as? HTTPURLResponse, http.statusCode == 206 {
-                ranges = true
-                let contentRange = http.value(forHTTPHeaderField: "Content-Range") ?? ""
-                let sizePart = contentRange.split(separator: "/").last ?? ""
-                size = Int64(sizePart) ?? size
-                etag = etag ?? http.value(forHTTPHeaderField: "ETag")
-            }
-        }
-        let frozenSize = size
-        let frozenEtag = etag
-        state.withLock { $0.sidecar.etag = frozenEtag }
-        let planned: [DownloadSidecar.Chunk]
-        if ranges && frozenSize > 0 {
-            planned = Self.plan(total: frozenSize, streams: streams)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let head: HTTPURLResponse?
+        if let pinned = try await BoosterRoutes.shared.pinned(request, limit: 0) {
+            head = pinned.1
         } else {
-            planned = Self.plan(total: max(frozenSize, 0), streams: 1)
+            head = try await session.data(for: request).1 as? HTTPURLResponse
         }
-        // Merge prior progress by matching offsets (same etag = same layout).
-        state.withLock { state in
-            let previous = state.sidecar.chunks
-            state.sidecar.chunks = planned
-            state.sidecar.total = frozenSize
-            if !previous.isEmpty, state.sidecar.etag != nil {
-                let offsets = Dictionary(
-                    uniqueKeysWithValues: previous.map { (Int($0.offset), $0.written) }
-                )
-                for index in state.sidecar.chunks.indices {
-                    if let prior = offsets[Int(state.sidecar.chunks[index].offset)] {
-                        state.sidecar.chunks[index].written = min(
-                            prior, state.sidecar.chunks[index].length
-                        )
-                    }
-                }
+        var size = head?.statusCode == 200 ? head?.expectedContentLength ?? -1 : -1
+        var etag = head?.value(forHTTPHeaderField: "ETag")
+        supportsRanges = head?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes"
+        if !supportsRanges || size <= 0 {
+            request.httpMethod = "GET"
+            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            let response: HTTPURLResponse?
+            if let pinned = try await BoosterRoutes.shared.pinned(request, limit: 1, headersOnly: true) {
+                response = pinned.1
+            } else {
+                let (bytes, reply) = try await session.bytes(for: request)
+                bytes.task.cancel()
+                response = reply as? HTTPURLResponse
             }
+            supportsRanges = response?.statusCode == 206
+            if supportsRanges, let field = response?.value(forHTTPHeaderField: "Content-Range"),
+               let length = field.split(separator: "/").last { size = Int64(length) ?? -1 }
+            else if response?.statusCode == 200 { size = response?.expectedContentLength ?? size }
+            etag = response?.value(forHTTPHeaderField: "ETag") ?? etag
         }
+        try Task.checkCancellation()
+        guard size > 0 else { throw DownloadError.rangeRejected }
+        let old = state.withLock { $0.sidecar }
+        if old.writtenTotal > 0 && (old.total != size || old.etag != etag) { throw DownloadError.sourceChanged }
+        let reuse = supportsRanges && old.total == size && etag != nil && etag?.hasPrefix("W/") == false
+        let lanes = supportsRanges ? min(size, max(Int64(streams), min(256, size / 2097152))) : 1
+        let chunks = reuse && !old.chunks.isEmpty ? old.chunks : Self.plan(total: size, streams: Int(lanes))
+        let frozenTag = etag, frozenSize = size
+        state.withLock {
+            $0.sidecar.etag = frozenTag
+            $0.sidecar.total = frozenSize
+            $0.sidecar.chunks = chunks
+        }
+        writtenBytes = state.withLock { $0.sidecar.writtenTotal }
         persist()
-        return max(0, frozenSize)
+        return size
     }
 
     /// Splits the file evenly across `streams` lanes.
@@ -720,4 +895,44 @@ final class DirectDownload {
 
     var speedLabel: String { DesignSystem.Format.speed(Int64(liveSpeedBps)) }
     var sizeLabel: String { DesignSystem.Format.size(totalBytes) }
+}
+
+extension DownloadCenter {
+    func existing(url: URL, folder: String) -> DirectDownload? {
+        let target = URL(fileURLWithPath: folder).standardizedFileURL.path
+        return downloads.first {
+            $0.url == url && URL(fileURLWithPath: $0.destination).standardizedFileURL.path == target
+        }
+    }
+
+    func destinationExists(url: URL, folder: String) -> Bool {
+        let name = url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent
+        return FileManager.default.fileExists(atPath: URL(fileURLWithPath: folder).appendingPathComponent(name).path)
+    }
+
+    static func remoteSize(_ url: URL) async throws -> Int64 {
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.httpMethod = "HEAD"
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let session = try TunnelProxy.makeSession()
+        defer { session.invalidateAndCancel() }
+        let response: HTTPURLResponse?
+        if let result = try await BoosterRoutes.shared.pinned(request, limit: 0) {
+            response = result.1
+        } else {
+            response = try await session.data(for: request).1 as? HTTPURLResponse
+        }
+        guard let response, response.statusCode == 200, response.expectedContentLength > 0 else {
+            throw DownloadError.rangeRejected
+        }
+        return response.expectedContentLength
+    }
+
+    nonisolated static func localHash(_ file: URL) async -> String? {
+        await Task.detached(priority: .utility) {
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16 * 1024 * 1024,
+                  let data = try? Data(contentsOf: file) else { return nil }
+            return try? Bencode.infoHash(data)
+        }.value
+    }
 }

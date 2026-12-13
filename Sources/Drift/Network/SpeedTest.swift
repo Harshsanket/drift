@@ -136,8 +136,7 @@ enum SpeedTest {
         let params = NWParameters.tls
         if let interface {
             params.requiredInterface = interface
-        }
-        if let localIP {
+        } else if let localIP {
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(localIP), port: 0)
         }
         params.prohibitedInterfaceTypes = []
@@ -145,7 +144,11 @@ enum SpeedTest {
         let connection = NWConnection(host: "speed.cloudflare.com", port: .https, using: params)
         let queue = DispatchQueue(label: "drift.speedtest.pinned.\(interface?.name ?? localIP ?? "if")")
 
-        defer { connection.cancel() }
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            connection.cancel()
+        }
+        defer { deadline.cancel(); connection.cancel() }
 
         let clock = ContinuousClock()
         let start = clock.now

@@ -6,7 +6,9 @@ struct AddTorrentSheet: View {
     @Bindable var model: ListViewModel
     var closesOnComplete = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @FocusState private var sourceFocused: Bool
+    @State private var directChunkedDownload = false
 
     @State private var sourceText = ""
     @State private var sourceFile: URL?
@@ -16,6 +18,66 @@ struct AddTorrentSheet: View {
     @State private var showDestinationImporter = false
 
     @State private var startTorrent = true
+    @State private var schedule = false
+    @State private var checkedSize: String?
+    @State private var localHash: String?
+    @State private var readingFile = false
+
+    private var directURL: URL? {
+        guard directChunkedDownload, sourceFile == nil, textIsValid, let url = URL(string: trimmed),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        return url
+    }
+
+    private var duplicateTorrent: TorrentSummary? {
+        if sourceFile != nil {
+            guard let localHash else { return nil }
+            return model.torrents.first { $0.id.lowercased() == localHash }
+        }
+        return model.existingMagnet(trimmed)
+    }
+
+    private var existingFile: DirectDownload? {
+        guard let directURL else { return nil }
+        return DownloadCenter.shared.existing(url: directURL, folder: destinationDisplay)
+    }
+
+    @ViewBuilder private var review: some View {
+        if let torrent = duplicateTorrent {
+            HStack {
+                Text("Already in Drift · " + torrent.name).lineLimit(1)
+                Spacer()
+                Button("Show in Home") {
+                    model.clearTorrentFilters()
+                    model.selectedIDs = [torrent.id]
+                    dismiss()
+                }
+            }
+        } else if let url = directURL {
+            HStack {
+                Text(url.host ?? "Direct download").lineLimit(1)
+                Spacer()
+                if let checkedSize { Text(checkedSize).foregroundStyle(.secondary) }
+                Button("Check size") {
+                    Task {
+                        let size = try? await DownloadCenter.remoteSize(url)
+                        if directURL == url { checkedSize = size.map { DesignSystem.Format.size($0) } ?? "Size unavailable" }
+                    }
+                }
+            }
+            if let existingFile {
+                HStack {
+                    Text("Already added here. Choose another folder for a copy.").font(.caption)
+                    Button("Show") { openWindow(id: "downloads"); dismiss() }
+                    if existingFile.status == .paused || existingFile.status == .failed {
+                        Button("Resume") { existingFile.start(); openWindow(id: "downloads"); dismiss() }
+                    }
+                }
+            } else if DownloadCenter.shared.destinationExists(url: url, folder: destinationDisplay) {
+                Text("This filename exists. Drift will save a numbered copy.").font(.caption).foregroundStyle(.orange)
+            }
+        }
+    }
     @State private var sequentialDownload = false
     @State private var firstLastPiecePriority = false
     @State private var autoManaged = true
@@ -52,7 +114,7 @@ struct AddTorrentSheet: View {
     }
 
     private var canAdd: Bool {
-        sourceFile != nil || textIsValid
+        (sourceFile != nil || textIsValid) && !readingFile && existingFile == nil && duplicateTorrent == nil
     }
 
     private var destinationDisplay: String {
@@ -71,7 +133,7 @@ struct AddTorrentSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Add Torrent")
+            Text("Add Download")
                 .font(.headline)
 
             TextField("Magnet link or URL", text: $sourceText, prompt: Text("magnet:?xt=… or https://…"))
@@ -122,7 +184,8 @@ struct AddTorrentSheet: View {
                     .font(.caption)
             }
 
-            Text("Torrent options")
+            review
+            Text("Options")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -141,7 +204,7 @@ struct AddTorrentSheet: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("Add") {
+                Button(schedule ? "Continue to Schedule" : "Add") {
                     let source: AddSource = sourceFile.map { .torrentFile($0) }
                         ?? .magnetOrURL(trimmed)
                     let tags = tagsText
@@ -149,13 +212,21 @@ struct AddTorrentSheet: View {
                         .map { $0.trimmingCharacters(in: .whitespaces) }
                         .filter { !$0.isEmpty }
                     let fileToTrash = trashSourceFile ? sourceFile : nil
+                    if let url = directURL {
+                        let file = DownloadCenter.shared.startDirectDownload(url: url, destinationFolder: destinationDisplay,
+                                                                            startImmediately: startTorrent && !schedule)
+                        if schedule { model.openSchedule(for: "direct:" + file.id) }
+                        else { openWindow(id: "downloads") }
+                        dismiss()
+                        return
+                    }
                     model.confirmAdd(
                         source: source,
                         options: AddOptions(
                             savePath: destination,
                             category: selectedCategory,
                             tags: tags,
-                            startAutomatically: startTorrent,
+                            startAutomatically: startTorrent && !schedule,
                             sequentialDownload: sequentialDownload,
                             firstLastPiecePriority: firstLastPiecePriority,
                             contentLayout: supportsContentLayout ? contentLayout : .original,
@@ -176,11 +247,24 @@ struct AddTorrentSheet: View {
         }
         .padding(20)
         .frame(width: 520)
+        .task(id: sourceFile) {
+            localHash = nil
+            readingFile = sourceFile != nil
+            if let file = sourceFile {
+                let hash = await DownloadCenter.localHash(file)
+                guard !Task.isCancelled else { return }
+                localHash = hash
+            }
+            readingFile = false
+        }
+        .onChange(of: sourceText) { checkedSize = nil }
         .onAppear {
             if let handoff = model.pendingAddHandoff {
                 switch handoff {
                 case .magnetOrURL(let text):
                     sourceText = text
+                    if let url = URL(string: text), ["http","https"].contains(url.scheme?.lowercased() ?? ""),
+                       url.pathExtension.lowercased() != "torrent" { directChunkedDownload = true }
                 case .torrentFile(let url):
                     sourceFile = url
                 }
@@ -255,10 +339,21 @@ struct AddTorrentSheet: View {
                 Text("Toggles")
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Start torrent", isOn: $startTorrent)
-                    Toggle("Automatic torrent management", isOn: $autoManaged)
-                    Toggle("Sequential download", isOn: $sequentialDownload)
-                    Toggle("First & last piece priority", isOn: $firstLastPiecePriority)
+                    if textIsValid,
+                       !trimmed.lowercased().hasPrefix("magnet:"),
+                       !trimmed.lowercased().hasSuffix(".torrent") {
+                        Toggle("Download directly with parallel chunks (Booster)", isOn: $directChunkedDownload)
+                    }
+                    Toggle("Schedule in Downloads", isOn: $schedule)
+                    if !schedule { Toggle("Start immediately", isOn: $startTorrent) }
+                    if !startTorrent && !schedule {
+                        Text("Schedule it later in Settings → Downloads.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if directURL == nil {
+                        Toggle("Automatic torrent management", isOn: $autoManaged)
+                        Toggle("Sequential download", isOn: $sequentialDownload)
+                        Toggle("First & last piece priority", isOn: $firstLastPiecePriority)
+                    }
                 }
             }
         }

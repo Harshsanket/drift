@@ -120,10 +120,22 @@ final class ListViewModel {
     var showTorrentCreatorSheet = false
     var commandError: String?
     private var pendingAddSelection: String?
+    private var pendingScheduleIDs: Set<String> = []
+
+    func openSchedule(for id: String) {
+        scheduleControlsTargets = [id]
+        WindowOpener.openSettings?()
+    }
+
+    func existingMagnet(_ raw: String) -> TorrentSummary? {
+        guard let hash = Self.parseMagnetDuplicateInfo(raw)?.btih else { return nil }
+        return torrents.first { $0.id.caseInsensitiveCompare(hash) == .orderedSame }
+    }
     var showBoostSheet = false
     var boostTarget: TorrentSummary?
     var boostMirrorText = ""
-    var scheduleControlsTarget: TorrentSummary?
+    @ObservationIgnored private var lastCapacityCheck = Date.distantPast
+    @ObservationIgnored private var scheduleClock: Task<Void, Never>?
     var scheduleControlsTargets: [String] = []
     /// Sources handed over from the OS (magnet URLs, dropped .torrent files)
     /// that the add sheet should present pre-filled.
@@ -159,8 +171,12 @@ final class ListViewModel {
         LeechGuard.shared.performUnban = { [weak self] ips in
             await self?.removeBannedIPs(ips)
         }
+        PowerManagementManager.shared.directDownloads = { DownloadCenter.shared.downloads }
         PowerManagementManager.shared.activeTorrentIDs = { [weak self] in
-            self?.torrents.filter { $0.status != .stopped && $0.status != .error }.map(\.id) ?? []
+            guard let self, self.isConnected, let engine = self.engine else { return [] }
+            return engine.loadTorrents().filter {
+                $0.status != .stopped && $0.status != .error && $0.status != .moving
+            }.map(\.id)
         }
         PowerManagementManager.shared.pauseTorrents = { [weak self] ids in
             self?.stopTorrents(ids, powerPause: true)
@@ -169,8 +185,14 @@ final class ListViewModel {
             self?.startTorrents(ids)
         }
         PowerManagementManager.shared.setThrottle = { [weak self] throttled in
-            SpeedSettings.shared.setAlternativeEnabled(throttled)
+            SpeedSettings.shared.powerThrottled = throttled
             self?.synchronizeSpeedLimits()
+        }
+        PowerManagementManager.shared.transferActivity = { [weak self] in
+            let directActive = DownloadCenter.shared.downloads.contains {
+                $0.status == .probing || $0.status == .running
+            }
+            return directActive || (self?.engine as? EmbeddedEngine)?.transferActivity() == true
         }
         PowerManagementManager.shared.settingsChanged()
         refresh()
@@ -178,6 +200,17 @@ final class ListViewModel {
 
     /// The supervisor owns reconnects. This wires callbacks and surfaces the first failure.
     func connectEngine() async {
+        // A paused engine may deliver no deltas at a scheduled boundary.
+        scheduleClock?.cancel()
+        scheduleClock = Task { [weak self] in
+            while !Task.isCancelled {
+                let delay = 60 - Date.now.timeIntervalSince1970.truncatingRemainder(dividingBy: 60)
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self else { return }
+                self.evaluateDownloadSchedules()
+                if SpeedSettings.shared.evaluateSchedule() { self.synchronizeSpeedLimits() }
+            }
+        }
         connectionState = .connecting
         let embedded = EmbeddedEngine.shared
         engine = embedded
@@ -187,10 +220,13 @@ final class ListViewModel {
             self?.commandError = message
         }
         embedded.onTorrentAdded = { [weak self] pendingID, id in
-            guard let self, self.pendingAddSelection == pendingID else { return }
+            guard let self else { return }
+            let schedule = self.pendingScheduleIDs.remove(pendingID) != nil
+            guard self.pendingAddSelection == pendingID || schedule else { return }
             self.pendingAddSelection = nil
             self.refresh()
             self.selectedIDs = [id]
+            if schedule { self.openSchedule(for: id) }
         }
         embedded.onConnectionLost = { [weak self, weak embedded] message in
             guard embedded?.isConnected == false else { return }
@@ -332,6 +368,14 @@ final class ListViewModel {
         return details
     }
 
+    func schedulerFiles(for id: String) async -> [FileRow] {
+        guard let engine else { return [] }
+        let details = await engine.fetchDetails(for: id)
+        guard !Task.isCancelled, torrents.contains(where: { $0.id == id }) else { return [] }
+        detailsCache[id] = details
+        return details.files
+    }
+
     private func scheduleDetailsRefresh() {
         guard windowVisible, !detailsCollapsed, let id = selectedIDs.first else { return }
         scheduleDetailsFetch(for: id)
@@ -359,9 +403,9 @@ final class ListViewModel {
         }
     }
 
-    func setFilePriority(file: FileRow, priority: FilePriority) {
+    func setFilePriority(file: FileRow, priority: FilePriority, torrentID: String? = nil) {
         guard let engine,
-              let id = selectedIDs.first,
+              let id = torrentID ?? selectedIDs.first,
               let position = detailsCache[id]?.files.firstIndex(where: { $0.id == file.id }),
               file.priority != priority
         else { return }
@@ -420,6 +464,15 @@ final class ListViewModel {
         return names.count > 1 ? "\(first) +\(names.count - 1)" : first
     }
 
+    func evaluateDownloadSchedules() {
+        TorrentScheduleStore.shared.evaluate(
+            torrents: isConnected ? torrents : [],
+            start: { [weak self] ids in self?.startTorrents(ids) },
+            stop: { [weak self] ids in self?.stopTorrents(ids) },
+            downloads: DownloadCenter.shared.downloads
+        )
+    }
+
     func refresh() {
         EngineHolder.shared.current = engine
         var updated = engine?.loadTorrents() ?? []
@@ -434,7 +487,7 @@ final class ListViewModel {
         }
         if updated != torrents { torrents = updated }
         if let embedded = engine as? EmbeddedEngine {
-            PowerManagementManager.shared.noteObservation(active: embedded.transferActivity())
+            PowerManagementManager.shared.synchronizeActivity()
             if embedded.isConnected, !connectionState.isConnected {
                 connectionState = .connected(version: "embedded")
             }
@@ -457,12 +510,21 @@ final class ListViewModel {
             synchronizeSpeedLimits()
         }
         if isConnected {
+            if Date().timeIntervalSince(lastCapacityCheck) > 5 {
+                lastCapacityCheck = .now
+                var direct: [String:Int64] = [:]
+                for item in DownloadCenter.shared.downloads where item.status == .running {
+                    let sum = direct[item.destination, default: 0].addingReportingOverflow(max(0, item.totalBytes - item.writtenBytes))
+                    direct[item.destination] = sum.overflow ? .max : sum.partialValue
+                }
+                let unsafe = DownloadCapacity.endangered(torrents, direct: direct)
+                if !unsafe.isEmpty {
+                    stopTorrents(unsafe)
+                    commandError = "Paused \(unsafe.count) transfer(s) due to low disk space. Free space or move the downloads, then resume."
+                }
+            }
             ActivityTracker.shared.recordActivity()
-            TorrentScheduleStore.shared.evaluate(
-                torrents: torrents,
-                start: { [weak self] ids in self?.startTorrents(ids) },
-                stop: { [weak self] ids in self?.stopTorrents(ids) }
-            )
+            evaluateDownloadSchedules()
         }
         completionMonitor?.observe(torrents: torrents)
         reloadOrganizers()
@@ -742,7 +804,7 @@ final class ListViewModel {
         return (active, seeding, progress)
     }
 
-    func confirmAdd(source: AddSource, options: AddOptions) {
+    func confirmAdd(source: AddSource, options: AddOptions, schedule: Bool = false) {
         guard let engine, isConnected else { return }
         if case .magnetOrURL(let rawURL) = source,
            let parsed = Self.parseMagnetDuplicateInfo(rawURL),
@@ -761,6 +823,10 @@ final class ListViewModel {
             return
         }
         let summary = engine.addTorrent(source: source, options: options)
+        if schedule {
+            if engine is EmbeddedEngine { pendingScheduleIDs.insert(summary.id) }
+            else { openSchedule(for: summary.id) }
+        }
         if engine is EmbeddedEngine { pendingAddSelection = summary.id }
         else { selectedIDs = [summary.id] }
         refresh()
@@ -860,6 +926,7 @@ final class ListViewModel {
 
     func confirmRemoval(deleteFiles: Bool = false) {
         guard let ids = pendingRemoval, !ids.isEmpty, let engine, isConnected else { return }
+        for id in ids { TorrentScheduleStore.shared.setSchedule(.init(), for: id) }
         engine.remove(ids: Array(ids), deleteFiles: deleteFiles)
         selectedIDs.subtract(ids)
         for id in ids { detailsCache.removeValue(forKey: id) }
@@ -1102,6 +1169,7 @@ final class ListViewModel {
                         try await embedded.setGlobalLimits(limits)
                     } else {
                         speed.migrate(standard: try await embedded.globalLimits())
+                        if speed.powerThrottled { speedLimitsPending = true }
                     }
                     speed.errorMessage = nil
                 } catch {

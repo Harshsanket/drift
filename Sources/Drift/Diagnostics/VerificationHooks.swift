@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AppKit
+import IOKit
+import IOKit.ps
 import Foundation
 
 /// Arg-gated verification hooks used by packaging/probe runs. Production
@@ -24,6 +26,7 @@ enum VerificationHooks {
 
     static func runIfNeeded(model: ListViewModel, openWindow: @escaping (String) -> Void) {
         let arguments = ProcessInfo.processInfo.arguments
+        closedLidDownload(model: model, arguments: arguments)
         frontendLayout(model: model)
         showDetails(model: model, arguments: arguments)
         peers(model: model, arguments: arguments)
@@ -33,6 +36,48 @@ enum VerificationHooks {
         details(model: model, arguments: arguments)
         runtimeHooks(model: model, arguments: arguments)
         captureWindows(model: model, arguments: arguments)
+    }
+
+    private static var didRunLidDownload = false
+    static func closedLidDownload(model: ListViewModel, arguments: [String]) {
+        guard !didRunLidDownload,
+              let index = arguments.firstIndex(of: "--test-lid-download"),
+              index + 1 < arguments.count,
+              let url = URL(string: arguments[index + 1]),
+              url.scheme == "http", url.host == "127.0.0.1" else { return }
+        didRunLidDownload = true
+        Task { @MainActor in
+            AppSettings.shared.preventIdleSleep = true
+            AppSettings.shared.runInBackground = true
+            AppSettings.shared.showMenuBarItem = false
+            BoosterSettings.shared.enabled = false
+            BoosterSettings.shared.allowCellular = true
+            BoosterSettings.shared.mode = .fixed
+            BoosterSettings.shared.fixedStreams = 1
+            let transfer = DownloadCenter.shared.startDirectDownload(url: url, destinationFolder: ProbeLog.directory.path)
+            try? await Task.sleep(for: .seconds(2))
+            model.setWindowVisible(false)
+            for window in NSApp.windows { window.orderOut(nil) }
+            for _ in 0..<180 {
+                let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+                var closed = false
+                if service != 0 {
+                    closed = (IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
+                    IOObjectRelease(service)
+                }
+                var battery = false
+                if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+                   let source = IOPSGetProvidingPowerSourceType(info)?.takeRetainedValue() as String? {
+                    battery = source == kIOPSBatteryPowerValue
+                }
+                writeProbeLog("[lid-qa] battery=\(battery) time=\(Date.now.timeIntervalSince1970) bytes=\(transfer.writtenBytes) status=\(transfer.status.rawValue) closed=\(closed) protected=\(ClosedLidController.shared.isActive)")
+                if transfer.status == .done || transfer.status == .failed {
+                    writeProbeLog("[lid-qa-result] error=\(transfer.errorMessage)")
+                    break
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     private static var didRunCapture = false

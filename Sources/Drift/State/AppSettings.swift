@@ -207,6 +207,8 @@ final class AppSettings {
         }
     }
 
+
+
     var runInBackground: Bool =
         UserDefaults.standard.object(forKey: "app.runInBackground") as? Bool ?? true {
         didSet {

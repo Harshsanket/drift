@@ -82,6 +82,8 @@ echo "== assembling $APP =="
 rm -rf "$APP" "$DMG" "$ZIP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/Drift"
+cp "$SWIFT_PRODUCTS/drift-power-helper" "$APP/Contents/MacOS/drift-power-helper"
+codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-power-helper"
 cp "$HELPER" "$APP/Contents/MacOS/drift-tunnel-helper"
 cp "$ENGINE" "$APP/Contents/MacOS/drift-engine"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -105,6 +107,7 @@ for EXE in "$APP/Contents/MacOS/Drift" "$APP/Contents/MacOS/drift-tunnel-helper"
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$EXE" 2>/dev/null || true
 done
 
+mkdir -p "$APP/Contents/Resources"
 cp Support/Info.plist "$APP/Contents/Info.plist"
 if [[ -n "${DRIFT_TELEMETRY_URL:-}" ]]; then
     plutil -replace DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"
@@ -257,8 +260,12 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Restores the optional usage and diagnostic sharing switches in Settings and setup, keeping both preferences independent and opt-in.
-- Includes Drift Engine 0.2.0, faster large libraries, safer saves, expanded search options, and the refreshed Liquid Glass dock.
+- Choose networks for direct downloads and torrent web seeds. Auto adjusts parallel requests to server and disk conditions.
+- Schedule downloads by weekday, with an optional end time and Home countdowns.
+- Keep active downloads running with the lid closed through the Prevent idle sleep option. Settings shows the protection state.
+- Pause or throttle transfers on battery and in Low Power Mode without changing your saved speed profile.
+- Test an iPhone USB connection in Statistics, including IPv6/NAT64 networks.
+- Check for duplicates, pause on low disk space and see why a transfer may be stalled.
 
 ## Install
 
@@ -286,7 +293,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION includes Drift Engine 0.2.0, faster large libraries, safer saves, expanded search options, a refreshed Liquid Glass dock, and restored optional usage and diagnostic sharing.]]></description>
+      <description><![CDATA[Drift $VERSION adds network selection, adaptive downloads, weekday schedules, closed-lid transfer protection and storage checks.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

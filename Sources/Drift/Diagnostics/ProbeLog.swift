@@ -16,10 +16,23 @@ enum ProbeLog {
             || arguments.contains(where: { $0.hasPrefix("--test-") })
     }()
 
+    static var directory: URL {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--test-lid-download"),
+           let index = args.firstIndex(of: "--test-lid-directory"), index + 1 < args.count {
+            let path = URL(fileURLWithPath: args[index + 1], isDirectory: true).resolvingSymlinksInPath()
+            if (path.path.hasPrefix("/private/tmp/drift-lid-qa-") || path.path.hasPrefix("/tmp/drift-lid-qa-")),
+               let attributes = try? FileManager.default.attributesOfItem(atPath: path.path),
+               (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+               attributes[.type] as? FileAttributeType == .typeDirectory { return path }
+        }
+        return FileManager.default.temporaryDirectory
+    }
+
     static let fileURL: URL? = {
         guard isEnabled else { return nil }
         let manager = FileManager.default
-        let url = manager.temporaryDirectory.appendingPathComponent("drift-probe.log")
+        let url = directory.appendingPathComponent("drift-probe.log")
         let path = url.path
         if let attributes = try? manager.attributesOfItem(atPath: path),
            let size = attributes[.size] as? NSNumber,

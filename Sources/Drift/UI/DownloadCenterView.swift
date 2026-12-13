@@ -48,7 +48,7 @@ struct DownloadCenterView: View {
         if !center.downloads.isEmpty {
             Divider().padding(.horizontal, 14).padding(.top, 8)
             VStack(spacing: 8) {
-                Text("Earlier direct downloads")
+                Text("Direct downloads")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -151,7 +151,15 @@ private struct DownloadRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(download.fileName)
                     .lineLimit(1)
+                if let rule = TorrentScheduleStore.shared.allSchedules["direct:" + download.id] {
+                    TimelineView(.everyMinute) { tick in
+                        if let label = rule.status(at: tick.date, paused: download.status == .paused) {
+                            Label(label, systemImage: "clock").font(.caption)
+                        }
+                    }
+                }
                 Text(rowStatusText)
+                    .help(rowStatusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

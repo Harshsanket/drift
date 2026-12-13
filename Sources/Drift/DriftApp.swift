@@ -26,7 +26,10 @@ struct DriftApp: App {
             object: nil,
             queue: .main
         ) { _ in
-            MainActor.assumeIsolated { DriftTelemetry.shared.markCleanExit() }
+            MainActor.assumeIsolated {
+                DriftTelemetry.shared.markCleanExit()
+                PowerManagementManager.shared.shutdown()
+            }
             EmbeddedEngine.shared.terminateNow()
         }
         // Supply-chain self-check: when a release manifest is embedded,
@@ -186,6 +189,7 @@ final class DriftAppDelegate: NSObject, NSApplicationDelegate {
     private var shuttingDown = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let model { VerificationHooks.closedLidDownload(model: model, arguments: ProcessInfo.processInfo.arguments) }
         CompletionMonitor.shared.install()
         if LaunchPresentation.shared.sheet != .welcome, AppSettings.shared.completionNotifications {
             CompletionMonitor.shared.requestPermission()

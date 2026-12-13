@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Send to Drift",
+  "version": "3.3.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzF00cAAJcg5TySBPqsKWEXChIKwDcskFGsPt7MqBRYRRelj8QfDW+rpJO+XyMkxNH/ytZOFVlWdIAo3lW+rynpYt7nG8EFRmbE1/nmhl6w/vQUKkHexWh0Tchg2pO8ihf8b/2PWqlk2Xih4kNOn7+kwRmM3agVeNb6jWwyQGgcxnrWE+mif7S0y4HXxnisIMKumI/i94wurch8AbRDX7cuISovt9hEQ2z3fqrtAyefwLXo11vaIH7Jijn29+nmi0cQ8R12ToCk2zlBRLTb80TDildTih1XDc9zNMuM3lPvItTP/67eFJ5zuqWXdY8mcHdB/kbIsbpn3Bsg1d8qsuPwIDAQAB",
+  "description": "Review a link in Drift before downloading or scheduling it.",
+  "action": {
+    "default_title": "Send this page to Drift"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "activeTab",
+    "contextMenus",
+    "nativeMessaging"
+  ]
+}

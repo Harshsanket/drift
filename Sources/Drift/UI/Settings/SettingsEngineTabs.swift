@@ -56,6 +56,7 @@ struct DownloadsSettingsTab: View {
 
     var body: some View {
         Form {
+            DownloadSchedulerSection(model: model)
             Section("Files & Incomplete Transfers") {
                 Toggle("Pre-allocate disk space for all files", isOn: $store.draft.preallocateDisk)
                 Toggle("Append .!drift extension to incomplete files", isOn: $store.draft.appendIncompleteExtension)
@@ -474,13 +475,14 @@ struct ConnectionBoosterSectionView: View {
     let showConnectionTab: () -> Void
     @Bindable private var booster = BoosterSettings.shared
     @State private var tether: NetworkInterfaceChoice?
+    @State private var boosterNetworks: [NetworkInterfaceChoice] = []
     @State private var androidDeviceName: String?
     @State private var showingSetup = false
 
     private var boosterEnabledBinding: Binding<Bool> {
         Binding(
             get: { booster.enabled },
-            set: { booster.enabled = $0; booster.save() }
+            set: { booster.enabled = $0; TunnelProxy.cancelPinned(); booster.save() }
         )
     }
 
@@ -496,7 +498,8 @@ struct ConnectionBoosterSectionView: View {
         }
         .task {
             while !Task.isCancelled {
-                tether = await NetworkInterfaces.activeChoices().first(where: \.isTetherOrCellular)
+                boosterNetworks = await NetworkInterfaces.activeChoices()
+                tether = boosterNetworks.first(where: \.isTetherOrCellular)
                 androidDeviceName = tether == nil ? NetworkInterfaces.connectedAndroidUSBDeviceName() : nil
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }
@@ -516,20 +519,24 @@ struct ConnectionBoosterSectionView: View {
             .padding(8)
             .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
         }
-        Picker("Streams", selection: $booster.mode) {
-            ForEach(BoosterSettings.StreamMode.allCases) { mode in
-                Text(mode.label).tag(mode)
+        if booster.enabled { BoosterNetworkRows(choices: boosterNetworks) }
+        Picker("Parallel streams", selection: Binding(
+            get: { booster.mode == .auto ? 0 : booster.fixedStreams },
+            set: { value in
+                booster.mode = value == 0 ? .auto : .fixed
+                if value > 0 { booster.fixedStreams = value }
+                booster.save()
+            }
+        )) {
+            Text("Auto").tag(0)
+            ForEach([1, 2, 4, 8], id: \.self) { Text("\($0)×").tag($0) }
+            if booster.mode == .fixed && ![1, 2, 4, 8].contains(booster.fixedStreams) {
+                Text("\(booster.fixedStreams)×").tag(booster.fixedStreams)
             }
         }
         .pickerStyle(.segmented)
-
-        if booster.mode == .fixed {
-            Stepper(
-                "Fixed streams: \(booster.fixedStreams)",
-                value: $booster.fixedStreams,
-                in: 2...16
-            )
-        }
+        Text("Applies to new direct downloads and torrent web seeds. Servers without range support use one stream.")
+            .font(.caption).foregroundStyle(.secondary)
         HStack {
             Text("Slow mode cap (Mbps, 0 = off)")
                 .font(.callout)
@@ -541,13 +548,13 @@ struct ConnectionBoosterSectionView: View {
         }
         Toggle("Use cellular-dependent interfaces", isOn: $booster.allowCellular)
         Toggle("Auto-boost torrents with web seeds", isOn: $booster.autoBoostWebSeeds)
-        Text("Booster fetches pieces from HTTP web seeds or a direct link. It uses the Mac’s selected route. To use a phone on that route, enable Personal Hotspot and allow cellular-dependent interfaces.")
+        Text("Auto adjusts parallel requests as the server and disk respond. Regular torrent peers use Connection settings.")
             .font(.caption)
             .foregroundStyle(.secondary)
             .onChange(of: booster.mode) { booster.save() }
             .onChange(of: booster.fixedStreams) { booster.save() }
             .onChange(of: booster.slowModeMbps) { booster.save() }
-            .onChange(of: booster.allowCellular) { booster.save() }
+            .onChange(of: booster.allowCellular) { TunnelProxy.cancelPinned(); booster.save() }
             .onChange(of: booster.autoBoostWebSeeds) { booster.save() }
         HStack {
             Text("Using an Android phone via USB? Some Android devices require TetherKit drivers on macOS.")
@@ -626,6 +633,10 @@ struct SpeedSettingsTab: View {
                     speedRow("Upload limit (KiB/s)", value: $speed.uploadLimit)
                     speedRow("Alternative download limit (KiB/s)", value: $speed.alternativeDownloadLimit)
                     speedRow("Alternative upload limit (KiB/s)", value: $speed.alternativeUploadLimit)
+                    if speed.powerThrottled {
+                        Text("Power saving is using alternative limits until the power condition clears.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("Use alternative speed limits", isOn: Binding(
                         get: { speed.alternativeEnabled },
                         set: { if $0 != speed.alternativeEnabled { model.toggleAlternativeSpeed() } }
@@ -1009,4 +1020,47 @@ private func chooseDirectory(initial: String) -> String? {
     }
     guard panel.runModal() == .OK, let url = panel.url else { return nil }
     return url.path
+}
+
+private struct BoosterNetworkRows: View {
+    let choices: [NetworkInterfaceChoice]
+    @Bindable private var routes = BoosterRoutes.shared
+    @Bindable private var booster = BoosterSettings.shared
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Download networks").font(.headline)
+                    Spacer()
+                    let total = choices.reduce(Int64(0)) { $0 + routes.rate($1.id, at: context.date) }
+                    Text(DesignSystem.Format.speed(total)).monospacedDigit()
+                }
+                ForEach(choices) { choice in
+                    let blocked = choice.isTetherOrCellular && !booster.allowCellular
+                    HStack {
+                        Toggle(choice.displayName, isOn: Binding(
+                            get: { routes.selected.contains(choice.id) },
+                            set: { if $0 { routes.selected.insert(choice.id) } else { routes.selected.remove(choice.id) } }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .disabled(blocked && !routes.selected.contains(choice.id))
+                        Spacer()
+                        Text(blocked ? "Metered · disabled" : DesignSystem.Format.speed(routes.rate(choice.id, at: context.date)))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(routes.selected.subtracting(choices.map(\.id)).sorted(), id: \.self) { id in
+                    HStack {
+                        Text("\(id) · Offline").foregroundStyle(.orange)
+                        Spacer()
+                        Button("Forget") { routes.selected.remove(id) }
+                    }
+                }
+                Text(TunnelProxy.isRequired ? "Privacy Shield controls routing. Network selection is suspended." :
+                    "Select independent connections to share direct downloads and HTTP web seeds. Existing outgoing interface restrictions still apply. Clear all selections for default routing.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
 }

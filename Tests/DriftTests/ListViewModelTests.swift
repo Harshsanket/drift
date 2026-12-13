@@ -179,6 +179,70 @@ struct ListViewModelTests {
         }
     }
 
+    @Test func schedulerTargetsFilesOutsideHomeSelection() async throws {
+        let model = connectedModel()
+        model.selectedIDs = ["a"]
+        let rows = await model.schedulerFiles(for: "b")
+        let file = try #require(rows.first)
+        model.setFilePriority(file: file, priority: .ignored, torrentID: "b")
+        #expect(model.details(for: "b")?.files.first?.priority == .ignored)
+        #expect(model.details(for: "a")?.files.first?.priority == .normal)
+        #expect(model.selectedIDs == ["a"])
+    }
+
+    @Test func untilFinishedStartsPausedDownloadButLeavesSeedingAlone() throws {
+        let suite = "drift.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = TorrentScheduleStore(defaults: defaults)
+        let midnight = Calendar.current.startOfDay(for: .now)
+        let rule = TorrentSchedule(enabled: true, startMinutes: 60, durationMinutes: 0, scheduledFrom: midnight)
+        for id in ["paused", "seed", "finished"] { store.setSchedule(rule, for: id) }
+        let rows = [summary("paused", "partial", .stopped, progress: 0.4),
+                    summary("seed", "seeding", .seeding, progress: 1),
+                    summary("finished", "complete", .stopped, progress: 1)]
+        var started: [String] = []
+        for offset in [0.0, 3600, 3700] {
+            store.evaluate(torrents: rows, at: midnight.addingTimeInterval(offset),
+                           start: { started += $0 }, stop: { _ in Issue.record("Unexpected stop") })
+            #expect(started == (offset == 0 ? [] : ["paused"]))
+        }
+    }
+
+    @Test func settingsEditingLeavesFieldsOnOutsideClick() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let field = NSTextField(string: "example")
+        let time = NSDatePicker()
+        time.datePickerElements = .hourMinute
+        window.contentView?.addSubview(field)
+        window.contentView?.addSubview(time)
+        for control: NSControl in [field, time] {
+            control.sizeToFit()
+            try #require(window.makeFirstResponder(control))
+            #expect(!SettingsView.finishEditing(in: window, unlessInside: control))
+            #expect(SettingsView.finishEditing(in: window, unlessInside: window.contentView))
+            #expect(!SettingsView.finishEditing(in: window))
+        }
+        #expect(field.stringValue == "example")
+    }
+
+    @Test func scheduleStopsOnlySelectedDownloadsAtEnd() throws {
+        let suite = "drift.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = TorrentScheduleStore(defaults: defaults)
+        store.setSchedule(TorrentSchedule(enabled: true, startMinutes: 0, durationMinutes: 1), for: "a")
+        let midnight = Calendar.current.startOfDay(for: .now)
+        var stopped: [String] = []
+        for seconds in [0.0, 60, 61] {
+            store.evaluate(torrents: stubTorrents, at: midnight.addingTimeInterval(seconds),
+                           start: { _ in Issue.record("Already running") }, stop: { stopped += $0 })
+            #expect(stopped == (seconds == 0 ? [] : ["a"]))
+        }
+    }
+
     @Test func scheduleHonorsManualStopUntilNextWindow() throws {
         let suite = "drift.test.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))

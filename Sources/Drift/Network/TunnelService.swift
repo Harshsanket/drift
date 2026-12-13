@@ -662,6 +662,25 @@ enum TunnelProxy {
     nonisolated(unsafe) private static var relayPort: UInt16?
     nonisolated(unsafe) private static let sessions = NSHashTable<URLSession>.weakObjects()
 
+    nonisolated(unsafe) private static var pinned: [UUID:NWConnection] = [:]
+
+    static func registerPinned(_ connection: NWConnection) throws -> UUID {
+        try lock.withLock {
+            guard !isRequired else { throw RouteError.tunnelUnavailable }
+            let id = UUID()
+            pinned[id] = connection
+            return id
+        }
+    }
+
+    static func unregisterPinned(_ id: UUID) {
+        _ = lock.withLock { pinned.removeValue(forKey: id) }
+    }
+
+    static func cancelPinned() {
+        lock.withLock { pinned.values.forEach { $0.cancel() } }
+    }
+
     static var isRequired: Bool {
         UserDefaults.standard.bool(forKey: enabledKey)
     }
@@ -690,6 +709,7 @@ enum TunnelProxy {
     }
 
     private static func drainSessions() -> [URLSession] {
+        pinned.values.forEach { $0.cancel() }
         let obsoleteSessions = sessions.allObjects
         sessions.removeAllObjects()
         return obsoleteSessions

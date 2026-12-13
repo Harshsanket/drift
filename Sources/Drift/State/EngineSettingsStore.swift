@@ -132,6 +132,7 @@ final class EngineSettingsStore {
     }
 
     private func applyResolved(_ payload: SessionSettingsPayload, persist: Bool) {
+        if applied.outgoingInterface != payload.outgoingInterface { TunnelProxy.cancelPinned() }
         applied = payload
         draft = payload
         if persist, let data = try? JSONEncoder().encode(payload) {

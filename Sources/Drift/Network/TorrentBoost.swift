@@ -35,6 +35,21 @@ enum Bencode: Equatable, Sendable {
         return nil
     }
 
+    static func infoHash(_ data: Data) throws -> String? {
+        guard data.first == 100 else { return nil }
+        var cursor = 1
+        while cursor < data.count, data[data.startIndex + cursor] != 101 {
+            let key = try parseString(data, &cursor)
+            let start = cursor
+            _ = try parse(data, &cursor, depth: 1)
+            if key == Data("info".utf8) {
+                let info = data[(data.startIndex + start)..<(data.startIndex + cursor)]
+                return Insecure.SHA1.hash(data: info).map { String(format: "%02x", $0) }.joined()
+            }
+        }
+        return nil
+    }
+
     static func decode(_ data: Data) throws -> Bencode {
         var cursor = 0
         let value = try parse(data, &cursor, depth: 0)
@@ -518,6 +533,7 @@ final class TorrentBoostTask: Identifiable {
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 90
         configuration.allowsCellularAccess = BoosterSettings.shared.allowCellular
+        configuration.allowsExpensiveNetworkAccess = BoosterSettings.shared.allowCellular || TunnelProxy.isRequired
         return try TunnelProxy.makeSession(configuration)
     }
 
@@ -602,9 +618,14 @@ final class TorrentBoostTask: Identifiable {
     }
 
     nonisolated static func fetchRange(_ range: TorrentBoostSource.Range, using session: URLSession) async throws -> Data {
+        try await PowerManagementManager.shared.paceHTTP(bytes: Int64(range.length))
         var request = URLRequest(url: range.url)
         request.setValue("bytes=\(range.offset)-\(range.end)", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let (data, response) = try await BoosterRoutes.shared.pinned(request, limit: Int(range.length)) {
+            guard range.matches(response), data.count == range.length else { throw DownloadError.rangeRejected }
+            return data
+        }
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
         guard let response = response as? HTTPURLResponse, range.matches(response) else {

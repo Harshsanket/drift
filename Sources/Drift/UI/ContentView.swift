@@ -36,9 +36,11 @@ struct ContentView: View {
         if url.isFileURL {
             return url.pathExtension.lowercased() == "torrent" ? .torrentFile(url) : nil
         }
-        if let scheme = url.scheme?.lowercased(),
-           scheme == "magnet" || scheme == "http" || scheme == "https" {
-            return .magnetOrURL(url.absoluteString)
+        if let scheme = url.scheme?.lowercased() {
+            if scheme == "magnet" || scheme == "http" || scheme == "https" {
+                return .magnetOrURL(url.absoluteString)
+            }
+
         }
         return nil
     }

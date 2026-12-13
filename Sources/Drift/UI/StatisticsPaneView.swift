@@ -948,6 +948,7 @@ struct StatisticsPaneView: View {
     }
 
     private func runSpeedTest() async {
+        defer { runningSpeedTest = false }
         let ifaceID = activeTestInterfaceID
         let ifaceLabel = ifaceID.flatMap { id in
             availableInterfaces.first { $0.id == id }?.displayName
@@ -961,7 +962,6 @@ struct StatisticsPaneView: View {
             speedTestError = (error as? TunnelProxy.RouteError)?.errorDescription
                 ?? error.localizedDescription
         }
-        runningSpeedTest = false
     }
 
     // MARK: - Download Activity Heatmap

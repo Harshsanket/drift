@@ -54,7 +54,7 @@ struct BoostSourceSheet: View {
 
             Text(hasExistingWebSeeds
                  ? "This torrent already has web seeds configured. Click Boost to start, or add another HTTP(S) mirror URL."
-                 : "No web seed URL is attached yet. Enter a direct HTTP(S) file URL or a web seed directory URL ending in / to boost this download.")
+                 : "To use Wi-Fi and USB without a web seed, select both in Settings → Connection → Outgoing peer networks. For an HTTP boost, enter a matching file URL or web seed directory ending in /.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

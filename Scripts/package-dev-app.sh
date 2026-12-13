@@ -19,6 +19,8 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/Drift"
+cp "$SWIFT_PRODUCTS/drift-power-helper" "$APP/Contents/MacOS/drift-power-helper"
+codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-power-helper"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp Resources/MenuBarIcon.png "$APP/Contents/Resources/MenuBarIcon.png"
@@ -66,6 +68,7 @@ if [[ -d "$SPARKLE" ]]; then
     codesign --force -s - "$APP/Contents/Frameworks/Sparkle.framework"
 fi
 
+mkdir -p "$APP/Contents/Resources"
 cp Support/Info.plist "$APP/Contents/Info.plist"
 if [[ -n "${DRIFT_TELEMETRY_URL:-}" ]]; then
     plutil -replace DriftTelemetryURL -string "$DRIFT_TELEMETRY_URL" "$APP/Contents/Info.plist"

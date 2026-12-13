@@ -115,13 +115,6 @@ struct TorrentListView: View {
                 model.cancelDialog()
             }
         }
-        .sheet(item: $model.scheduleControlsTarget) { torrent in
-            TorrentControlsSheet(
-                model: model,
-                torrent: torrent,
-                targets: model.scheduleControlsTargets.isEmpty ? [torrent.id] : model.scheduleControlsTargets
-            )
-        }
     }
 
     @ViewBuilder
@@ -272,11 +265,11 @@ func rowForegroundStyle(_ style: some ShapeStyle, selected: Bool) -> AnyShapeSty
 
     TableColumn("Status", sortUsing: KeyPathComparator(\TorrentSummary.status)) { torrent in
         let selected = model.selectedIDs.contains(torrent.id)
-        Text(torrent.status.label)
+        TransferStatusLabel(torrent: torrent)
             .foregroundStyle(rowForegroundStyle(torrent.status.tint, selected: selected))
             .tableCell(.leading)
     }
-    .width(min: 78, ideal: 94)
+    .width(min: 94, ideal: 132)
     .customizationID("status")
 
     TableColumn("Progress", sortUsing: KeyPathComparator(\TorrentSummary.progress)) { torrent in
@@ -622,9 +615,9 @@ private struct TorrentRowMenu: View {
 
             Button {
                 model.scheduleControlsTargets = targets
-                model.scheduleControlsTarget = torrent
+                WindowOpener.openSettings?()
             } label: {
-                Label("Speed & Schedule…", systemImage: "timer")
+                Label("Schedule Downloads…", systemImage: "timer")
             }
             .disabled(!model.isConnected)
 
@@ -828,113 +821,6 @@ private struct TorrentRowMenu: View {
     }
 }
 
-private struct TorrentControlsSheet: View {
-    @Bindable var model: ListViewModel
-    let torrent: TorrentSummary
-    let targets: [String]
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var downloadKiB: Int
-    @State private var uploadKiB: Int
-    @State private var schedule: TorrentSchedule
-    @State private var startDate: Date
-
-    init(model: ListViewModel, torrent: TorrentSummary, targets: [String]) {
-        self.model = model
-        self.torrent = torrent
-        self.targets = targets
-        _downloadKiB = State(initialValue: max(0, torrent.downloadLimit / 1024))
-        _uploadKiB = State(initialValue: max(0, torrent.uploadLimit / 1024))
-        let existing = TorrentScheduleStore.shared.schedule(for: torrent.id)
-        _schedule = State(initialValue: existing)
-        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
-        comps.hour = existing.startMinutes / 60
-        comps.minute = existing.startMinutes % 60
-        _startDate = State(initialValue: Calendar.current.date(from: comps) ?? Date())
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Speed & Schedule").font(.title3.bold())
-                Text(targets.count > 1 ? "\(targets.count) selected torrents" : torrent.name)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(.secondary)
-            }
-
-            Form {
-                Section("Per-Torrent Speed Limits (KB/s, 0 = unlimited)") {
-                    HStack {
-                        Text("Download limit (KB/s)")
-                        Spacer()
-                        TextField("", value: $downloadKiB, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 100)
-                            .multilineTextAlignment(.trailing)
-                    }
-                    HStack {
-                        Text("Upload limit (KB/s)")
-                        Spacer()
-                        TextField("", value: $uploadKiB, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 100)
-                            .multilineTextAlignment(.trailing)
-                    }
-                }
-
-                Section("Run Timing Schedule") {
-                    Toggle("Enable automatic schedule", isOn: $schedule.enabled)
-                    if schedule.enabled {
-                        DatePicker("When to run", selection: $startDate, displayedComponents: .hourAndMinute)
-                        Picker("How long to run", selection: $schedule.durationMinutes) {
-                            Text("15 minutes").tag(15)
-                            Text("30 minutes").tag(30)
-                            Text("1 hour").tag(60)
-                            Text("2 hours").tag(120)
-                            Text("4 hours").tag(240)
-                            Text("8 hours").tag(480)
-                        }
-                        Picker("Repeat every", selection: $schedule.intervalHours) {
-                            Text("1 hour").tag(1)
-                            Text("2 hours").tag(2)
-                            Text("4 hours").tag(4)
-                            Text("6 hours").tag(6)
-                            Text("12 hours").tag(12)
-                            Text("24 hours (daily)").tag(24)
-                        }
-                    }
-                }
-            }
-            .formStyle(.grouped)
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Apply") {
-                    let comps = Calendar.current.dateComponents([.hour, .minute], from: startDate)
-                    schedule.startMinutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
-                    model.setTorrentLimits(
-                        ids: targets,
-                        downloadBytesPerSec: max(0, downloadKiB) * 1024,
-                        uploadBytesPerSec: max(0, uploadKiB) * 1024
-                    )
-                    for id in targets {
-                        TorrentScheduleStore.shared.setSchedule(schedule, for: id)
-                    }
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(20)
-        .frame(width: 440, height: 420)
-    }
-}
-
 @MainActor
 private final class QuickLookPreviewController: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     static let shared = QuickLookPreviewController()
@@ -960,5 +846,31 @@ private final class QuickLookPreviewController: NSObject, QLPreviewPanelDataSour
 
     nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
         MainActor.assumeIsolated { previewURL as NSURL? }
+    }
+}
+
+private struct TransferStatusLabel: View {
+    let torrent: TorrentSummary
+    var body: some View {
+        if let rule = TorrentScheduleStore.shared.allSchedules[torrent.id], torrent.progress < 1 {
+            TimelineView(.everyMinute) { tick in
+                let text = rule.status(at: tick.date, paused: torrent.status == .stopped)
+                Text(text ?? torrent.status.label).lineLimit(1)
+                    .help([torrent.status.label, text, stallHint].compactMap { $0 }.joined(separator: " · "))
+            }
+        } else if let stallHint {
+            Label("Stalled", systemImage: "info.circle").help(stallHint)
+        } else { Text(torrent.status.label) }
+    }
+
+    private var stallHint: String? {
+        guard torrent.status == .stalled else { return nil }
+        var reasons: [String] = []
+        if torrent.peers == 0 && torrent.seeds == 0 { reasons.append("No connected peers. Check tracker status and network settings.") }
+        if torrent.availability >= 0 && torrent.availability < 1 { reasons.append("A complete copy is not currently visible.") }
+        if torrent.downloadLimit > 0 || (SpeedSettings.shared.activeLimits?.download ?? 0) > 0 {
+            reasons.append("A speed limit is active. Check Speed settings.")
+        }
+        return reasons.isEmpty ? "Peers are connected but no data is arriving. Check file priorities and peer activity." : reasons.joined(separator: " ")
     }
 }

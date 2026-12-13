@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.2.0](https://img.shields.io/badge/version-3.2.0-blue)
+![Version 3.3.0](https://img.shields.io/badge/version-3.3.0-blue)
 
 ## Screenshots
 
@@ -22,14 +22,15 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.2.0** is in active development. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.3.0** (build 330) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
-## What’s new in 3.2.0
+## What’s new in 3.3.0
 
-- **Faster large libraries.** Drift Engine 0.2.0 batches status checks and reduces background work when torrents are paused.
-- **Safer saves.** Drift checks that new torrents and speed limits are saved, reports failed removals and lets you cancel quitting if a checkpoint fails.
-- **Home and Details.** The column header matches the toolbar, and the table background continues behind the expanded Liquid Glass dock.
-- **Search.** Built-in search providers and support for local Python search plugins expand the available search options.
+- **Connection Booster** can distribute direct HTTP ranges and torrent web-seed requests across selected connections. Auto adjusts concurrency as requests succeed or slow down. Fixed settings cap parallel streams per transfer. Peer traffic retains its own Connection settings.
+- **Closed-lid transfers** use the Prevent idle sleep option in General. Battery and Low Power Mode can independently pause transfers or temporarily use Alt Speed.
+- **USB tether speed tests** in Statistics bind to the selected connection without forcing IPv4 on IPv6/NAT64 iPhone hotspots.
+- **Scheduler** supports individual files, weekdays, overnight windows and an explicit option to run until the download finishes. Home shows the next scheduled start or end.
+- **Reliability** improvements include duplicate detection, low-storage pauses, byte-range checks and explanations for stalled transfers.
 
 ## Features
 
@@ -77,6 +78,13 @@ Drift **v3.2.0** is in active development. Please report any issues via [Issues]
 - **Import from qBittorrent** — point Drift at a `BT_backup` folder
   (auto-detected when present) to bring torrents, progress, file priorities,
   category, tags and trackers into the embedded engine.
+- **Download Scheduler** in Settings → Downloads lets you select torrents,
+  choose their files, and schedule direct downloads. Choose weekdays and a
+  start time. Set an end time to pause automatically, including overnight.
+  Without an end time, downloads continue until finished or paused. Drift
+  must stay running. Enable background operation in General to close its window.
+- **Parallel streams** in Speed offers Auto, 1×, 2×, 4× and 8× for new
+  direct transfers and web-seed boosts, subject to server support.
 - **Speed control, scheduler & speed test** — global and alternative
   transfer profiles, scheduled speed-limit windows by time and weekday,
   network interface selection, and a built-in speed test.
@@ -224,8 +232,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.2.0-arm64.dmg
-# → dist/Drift-3.2.0-arm64.zip
+# → dist/Drift-3.3.0-arm64.dmg
+# → dist/Drift-3.3.0-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 
@@ -243,6 +251,14 @@ Run the unit suite with `swift test --arch arm64`.
 > Building needs Xcode 26.4 or later (Swift 6.3+), CMake, and
 > Homebrew `boost` + `openssl@3` (the engine links them statically).
 
+## Background downloads
+
+Enable Run Drift in background in General to keep Drift running after closing its window. Enable Prevent idle sleep and keep downloads running with lid closed to protect active direct downloads, torrent downloads and seeding uploads. The display may turn off. A separate helper maintains the lid-sleep control while transfers are active and restores normal lid sleep when activity stops, the option is disabled, or Drift exits. Settings shows whether closed-lid protection is active or unavailable. Wait for protection to become active before closing the lid. Keep the Mac on a ventilated surface during closed-lid transfers. Choosing Sleep still requests system sleep. Lid control uses a private macOS interface tested on macOS 27.2.1. Compatibility may vary with system updates.
+
+For uninterrupted downloads, leave **On battery power** and **In macOS Low Power Mode** set to **Off**. Pause takes precedence over throttle and releases sleep protection when transfers stop. Automatic resume requires Drift to be running and the Mac awake. Throttle temporarily applies the alternative limits from Speed without changing your saved selection. HTTP transfers share one download budget, separate from the torrent engine’s limits. A limit of zero is unlimited.
+
+Browser extension integration is deferred to 3.4. See [the release plan](ROADMAP.md).
+
 ## Use Wi-Fi and iPhone USB together
 
 1. On your iPhone, turn on cellular data. In **Settings → Personal Hotspot**,
@@ -253,8 +269,12 @@ Run the unit suite with `swift test --arch arm64`.
    **System Settings → Network → iPhone USB → Details**, turn off
    **Disable Unless Needed**, and confirm that **iPhone USB** shows **Connected**.
 4. In Drift, open **Settings → Speed → Connection Booster → Setup…** to
-   check the tether status. In **Settings → Connection → Outgoing peer networks**,
+   check the tether status. Allow metered interfaces if appropriate and select both networks in Speed for HTTP transfers. If you also want to bind torrent peers, in **Settings → Connection → Outgoing peer networks**,
    select both **Wi-Fi** and **iPhone USB**, then click **Apply Engine Settings**.
+
+Privacy Shield takes precedence over network selection. With no selected networks, the system route applies subject to outgoing interface restrictions. Explicitly bound HTTP requests require a direct URL with a known file size. Redirects and chunked transfer encoding may require using the normal system route. Multiple adapters on a single internet connection may share one bottleneck.
+
+In **Statistics**, run the USB speed test to check the tether independently. It consumes mobile data. Direct downloads can use multiple connections when the server honors byte ranges. Single-stream downloads use one connection. HTTP acceleration for a torrent requires a matching web seed or mirror. Without one, use **Outgoing peer networks** for BitTorrent connections.
 
 Drift can transfer torrent data over both connections when peers are available
 on each. The torrent's **Peers** tab shows the local IP for each connection.

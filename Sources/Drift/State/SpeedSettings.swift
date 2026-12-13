@@ -80,9 +80,10 @@ final class SpeedSettings {
 
     var loaded: Bool { profiles != nil }
     var alternativeEnabled: Bool { profiles?.alternativeEnabled ?? false }
+    var powerThrottled = false
     var activeLimits: Limits? {
         guard let profiles else { return nil }
-        return profiles.alternativeEnabled ? profiles.alternative : profiles.standard
+        return powerThrottled || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
     }
 
     init(defaults: UserDefaults = .standard) {

@@ -15,11 +15,13 @@ struct DetailsPanelView: View {
                         .frame(width: 7, height: 7)
                 }
 
-                MarqueeTitle(
-                    text: model.selectedTorrent?.name ?? "No selection",
-                    isPlaceholder: model.selectedTorrent == nil
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(model.selectedTorrent?.name ?? "No selection")
+                    .font(.headline)
+                    .foregroundStyle(model.selectedTorrent == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.selectedTorrent?.name ?? "No selection")
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if model.selectedIDs.count > 1 {
                     Text("\(model.selectedIDs.count) selected")
@@ -278,65 +280,6 @@ struct DetailsPanelView: View {
         case .files:
             FilesTabView(rows: details.files) { row, priority in
                 model.setFilePriority(file: row, priority: priority)
-            }
-        }
-    }
-}
-
-private struct MarqueeTitle: View {
-    let text: String
-    let isPlaceholder: Bool
-
-    @State private var containerWidth: CGFloat = 0
-    @State private var textWidth: CGFloat = 0
-    @State private var offset: CGFloat = 0
-
-    private var overflow: CGFloat {
-        max(0, textWidth - containerWidth)
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Text(text)
-                    .font(.headline)
-                    .foregroundStyle(isPlaceholder ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .background(
-                        GeometryReader { textGeo in
-                            Color.clear
-                                .onAppear { textWidth = textGeo.size.width }
-                                .onChange(of: textGeo.size.width) { _, w in textWidth = w }
-                                .onChange(of: text) { _, _ in textWidth = textGeo.size.width }
-                        }
-                    )
-                    .offset(x: offset)
-            }
-            .frame(width: proxy.size.width, alignment: .leading)
-            .clipped()
-            .onAppear { containerWidth = proxy.size.width }
-            .onChange(of: proxy.size.width) { _, w in containerWidth = w }
-        }
-        .frame(height: 20)
-        .help(text)
-        .task(id: "\(text)|\(Int(containerWidth))|\(Int(textWidth))") {
-            offset = 0
-            let travel = overflow
-            guard travel > 4 else { return }
-            let duration = min(8.0, max(2.0, Double(travel) / 40.0))
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1.2))
-                guard !Task.isCancelled else { break }
-                withAnimation(.easeInOut(duration: duration)) {
-                    offset = -travel
-                }
-                try? await Task.sleep(for: .seconds(duration + 1.2))
-                guard !Task.isCancelled else { break }
-                withAnimation(.easeInOut(duration: duration)) {
-                    offset = 0
-                }
-                try? await Task.sleep(for: .seconds(duration))
             }
         }
     }

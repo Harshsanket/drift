@@ -131,6 +131,26 @@ struct SettingsView: View {
         return .general
     }
 
+    // Date pickers and text fields can keep their selection after a click on
+    // non-focusable form chrome. Leave clicks inside editors to AppKit.
+    static func finishEditing(in window: NSWindow, unlessInside hit: NSView? = nil) -> Bool {
+        var view = hit
+        while let current = view {
+            if current is NSTextView || current is NSTextField || current is NSDatePicker { return false }
+            view = current.superview
+        }
+        guard let responder = window.firstResponder as? NSView else { return false }
+        view = responder
+        while let current = view {
+            if current is NSTextView || current is NSTextField || current is NSDatePicker {
+                window.makeFirstResponder(nil)
+                return true
+            }
+            view = current.superview
+        }
+        return false
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if !screenshotMode {
@@ -140,6 +160,9 @@ struct SettingsView: View {
 
             ScrollViewReader { proxy in
                 tabContent(scrollProxy: proxy)
+                    .onChange(of: model.scheduleControlsTargets, initial: true) { _, ids in
+                        if !ids.isEmpty { selectedTab = .downloads }
+                    }
                     .onChange(of: model.setupSettingsDestination, initial: true) { _, destination in
                         guard let destination else { return }
                         selectedTab = destination == .booster ? .speed : .security
@@ -162,11 +185,19 @@ struct SettingsView: View {
                     }
             }
         }
+        .simultaneousGesture(TapGesture().onEnded {
+            guard let window = NSApp.keyWindow, window.attachedSheet == nil,
+                  let content = window.contentView else { return }
+            let point = content.superview?.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                ?? window.mouseLocationOutsideOfEventStream
+            _ = Self.finishEditing(in: window, unlessInside: content.hitTest(point))
+        })
         .frame(minWidth: 720, idealWidth: 780, minHeight: 540, idealHeight: 700)
         .preferredColorScheme(app.appearance.colorScheme)
         .background {
             if !showingLicenses && !showingManualProfile && !confirmUninstall && !isRecordingShortcut {
                 Button("") {
+                    if let window = NSApp.keyWindow, Self.finishEditing(in: window) { return }
                     dismissWindow(id: "settings")
                 }
                 .keyboardShortcut(.cancelAction)
@@ -314,10 +345,15 @@ struct SettingsView: View {
                         }
                     }
                 }
-                Toggle("Prevent idle sleep while transfers are active", isOn: $app.preventIdleSleep)
-                Text("While enabled and transfers are actively moving data, this Mac will not enter idle sleep automatically. Display sleep, Apple-menu Sleep, and closing your MacBook lid are not affected. This protection exists only while this app is running.")
+                Toggle("Prevent idle sleep and keep downloads running with lid closed", isOn: $app.preventIdleSleep)
+                Text("While Drift is running, active downloads and seeding uploads keep your Mac awake, including with the lid closed. The display can turn off. Enable Run Drift in background to close its window. Normal lid sleep returns when transfers stop or you turn this off. Keep your Mac on a ventilated surface while downloading with the lid closed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if app.preventIdleSleep {
+                    Text(ClosedLidController.shared.statusText)
+                        .font(.caption)
+                        .foregroundStyle(ClosedLidController.shared.isActive ? Color.secondary : Color.orange)
+                }
                 Picker("On battery power", selection: $app.batteryAction) {
                     ForEach(PowerSavingAction.allCases) { action in
                         Text(action.label).tag(action)
@@ -328,7 +364,7 @@ struct SettingsView: View {
                         Text(action.label).tag(action)
                     }
                 }
-                Text("By default, Drift does not pause or throttle transfers on battery or Low Power Mode.")
+                Text("Pause takes priority over Alt Speed and Prevent idle. Off keeps transfers running. Alt Speed applies to torrent peers and HTTP downloads.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Picker("When all downloads finish", selection: $app.onAllDownloadsComplete) {
