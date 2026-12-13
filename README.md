@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.3.0](https://img.shields.io/badge/version-3.3.0-blue)
+![Version 3.2.1](https://img.shields.io/badge/version-3.2.1-blue)
 
 ## Screenshots
 
@@ -22,9 +22,11 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.3.0** (build 330) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.2.1** (build 321) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
-## What’s new in 3.3.0
+## What’s new in 3.2.1
+
+- **Peer discovery** reuses DHT contacts after a clean restart when DHT is enabled and proxy and anonymous modes are off. New TCP connections favor less busy adapters once both have peers. Select Wi-Fi and iPhone USB under **Connection → Outgoing peer networks**, then apply the settings. No web seed is required for peer traffic. Results depend on reachable peers on each network.
 
 - **Connection Booster** can distribute direct HTTP ranges and torrent web-seed requests across selected connections. Auto adjusts concurrency as requests succeed or slow down. Fixed settings cap parallel streams per transfer. Peer traffic retains its own Connection settings.
 - **Closed-lid transfers** use the Prevent idle sleep option in General. Battery and Low Power Mode can independently pause transfers or temporarily use Alt Speed.
@@ -232,8 +234,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.3.0-arm64.dmg
-# → dist/Drift-3.3.0-arm64.zip
+# → dist/Drift-3.2.1-arm64.dmg
+# → dist/Drift-3.2.1-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 

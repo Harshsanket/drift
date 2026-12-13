@@ -295,7 +295,7 @@ struct NetworkConnectionTab: View {
                 }
                 Text(outgoingInterfaces.isEmpty
                     ? "macOS routing is active. Select Wi-Fi and iPhone USB to distribute new TCP peer connections across both networks."
-                    : "New TCP peer connections rotate across the selected interfaces. Keep both networks online. Clear the selection to restore macOS routing.")
+                    : "Drift distributes new TCP peers across selected networks and favors the one with fewer connections. Keep both networks online. Clear the selection to restore macOS routing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

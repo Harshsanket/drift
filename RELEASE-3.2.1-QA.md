@@ -1,8 +1,41 @@
-# Drift 3.3.0 · Build 330
+# Drift 3.2.1 · Build 321
+
+The public upgrade path is 3.2.0 (320) to 3.2.1 (321). Builds 330 and 331 were local experiments. The package is ad-hoc signed and unnotarized.
+
+## Peer discovery and connection balancing
+
+The initial test created a fresh profile on each attempt and changed the listening port after startup. It sometimes observed zero DHT contacts and an unreachable tracker. These observations do not establish a single cause. The old engine also succeeded in a later run with 17 independently verified pieces. The test now distinguishes ordinary restarts with saved torrent state from repeated fresh adds.
+
+The engine stores DHT routing contacts on clean shutdown, omits node identities, and skips this cache in anonymous mode, with a proxy or with DHT off. If the table is empty eight seconds after startup or a listener change, the engine restarts DHT once to reconnect to configured routers and tries up to 16 cached contacts. Once contacts return within 45 seconds, it requests a fresh lookup for up to four stalled downloads, excluding known private torrents and paused transfers. The cache is optional. No contacts are available on a first launch.
+
+[Plexo’s peer selection](https://github.com/anmolkapil/plexo/blob/a5f97209a0a5253d783894819800c22146a36c45/src/main/download/torrent/torrentTransfer.ts#L301) favors networks with fewer peers and can dial the same remote peer using different identities. Drift applies the selection principle to new direct TCP connections within the configured outgoing interfaces. It rotates ties, keeps probing empty routes and retains libtorrent’s single peer identity and shared piece picker. It does not duplicate connections to a single seeder. The build generates a modified copy of the pinned libtorrent session source without editing the submodule.
+
+## December 13 validation
+
+The Debian 13.8.0 amd64 netinst torrent had its URL list removed. Its original info hash was retained (e75a1a6b922815d64cfa9b8904208d3a85143495). The engine reported no web seeds. Each trial sampled peer byte counters by local address and checked interface receive counters on Wi-Fi en0 and iPhone USB en5. Overlap means both had positive peer payload deltas and interface traffic during the same approximately one-second sample. Totals exclude peers that disconnected between samples. The test stopped after sampling and checked SHA-1 against the torrent piece list. It did not download the entire ISO.
+
+Three fresh adds using the rebuilt engine changed the listening port after launch and carried over only the DHT contacts between runs. Each had zero DHT nodes at the first five-second sample and recovered to 255, 322 and 121 nodes at the next sample, respectively. All three produced overlapping payload. One trial had only three overlapping intervals in a minute, so performance is swarm dependent.
+
+The packaged engine also completed three consecutive launches with one saved torrent and normal port settings. Verified pieces are cumulative for the saved profile. Peer totals include all measured intervals in each trial.
+
+| Trial | Wi-Fi bytes | USB bytes | Overlapping samples | Verified pieces |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh add 1 | 4160409 | 726133 | 5 | 11 |
+| Fresh add 2 | 1643688 | 10954109 | 3 | 32 |
+| Fresh add 3 | 1690125 | 1925849 | 5 | 5 |
+| Saved profile 1 | 2234135 | 1097428 | 5 | 5 |
+| Saved profile 2 | 2343593 | 1196928 | 5 | 10 |
+| Saved profile 3 | 2610900 | 819318 | 5 | 21 |
+
+The offline suite passed 32 XCTest cases and reported 126 Swift Testing cases with three opt-in fixtures skipped. The final packaged engine passed nine reliability tests. The hidden app completed a local transfer with the expected checksum after a forced helper exit. Physical lid closure was tested on the earlier build with the same power code. The DMG and ZIP checksums and strict bundle signature passed. Sparkle verified the DMG with the 3.2.0 key and installed build 321 over 320. The updated binaries and manifest matched. A corrupted signature failed with 4005 and preserved 320.
+
+## Earlier test evidence
+
+### Superseded candidate 3.3.0 · Build 330
 
 ## December 13 release audit
 
-Drift 3.3.0 build 330 is ad-hoc signed and unnotarized. Distribution is scheduled for 11 AM IST subject to successful checks. Earlier candidate results below are historical.
+Drift 3.3.0 build 330 is ad-hoc signed and unnotarized. This candidate was superseded before distribution. Earlier candidate results below are historical.
 
 - The rebuilt app passed the physical test using an isolated copy with a QA bundle identifier and local 32 MiB fixture. With Prevent idle active and both power actions off it wrote 8 MiB over 33.01 seconds closed on AC and 8 MiB over 29.55 seconds closed on battery. Maximum sampling gap was 1.08 seconds. SHA-256 matched 7afc2b529a56b19cf66dafc2dad28a07943a002ae551fb0d6e2dc3add175898e. The helper exited cleanly and sleep protection was released after completion. This test used the direct downloader on localhost.
 - The Statistics test timed out on an iPhone USB NAT64 route when it forced an IPv4 source address alongside the interface. Binding to the interface alone measured 8.16 Mbps down and 1.30 Mbps up through en5. These are single samples from the Statistics networking code.

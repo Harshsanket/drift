@@ -37,6 +37,23 @@ endif()
 
 add_subdirectory(third_party/libtorrent EXCLUDE_FROM_ALL)
 
+# Generate a patched source in the build directory, leaving the pinned checkout clean.
+set(session_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libtorrent/src/session_impl.cpp")
+set(route_source "${CMAKE_CURRENT_SOURCE_DIR}/src/peer_routes.inc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${session_source}" "${route_source}")
+file(READ "${session_source}" session_code)
+file(READ "${route_source}" route_code)
+set(binding "std::string const& ifname = m_outgoing_interfaces[m_interface_index++];")
+string(FIND "${session_code}" "${binding}" binding_position)
+if(binding_position EQUAL -1)
+  message(FATAL_ERROR "Review the peer binding hook for this libtorrent version")
+endif()
+string(REPLACE "${binding}" "${route_code}" session_code "${session_code}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp" CONTENT "@session_code@" @ONLY)
+get_target_property(torrent_sources torrent-rasterbar SOURCES)
+list(FILTER torrent_sources EXCLUDE REGEX "src/session_impl[.]cpp$")
+set_property(TARGET torrent-rasterbar PROPERTY SOURCES "${torrent_sources};${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp")
+
 add_executable(drift-engine
   src/main.cpp
   src/engine.cpp

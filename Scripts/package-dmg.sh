@@ -260,6 +260,7 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
+- Reuse DHT contacts across restarts and balance new TCP peers across selected networks without requiring web seeds.
 - Choose networks for direct downloads and torrent web seeds. Auto adjusts parallel requests to server and disk conditions.
 - Schedule downloads by weekday, with an optional end time and Home countdowns.
 - Keep active downloads running with the lid closed through the Prevent idle sleep option. Settings shows the protection state.
@@ -293,7 +294,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds network selection, adaptive downloads, weekday schedules, closed-lid transfer protection and storage checks.]]></description>
+      <description><![CDATA[Drift $VERSION improves peer discovery and balancing across networks and includes adaptive downloads, weekday schedules, closed-lid transfer protection and storage checks.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

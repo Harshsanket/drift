@@ -1,8 +1,8 @@
-# Drift 3.3–3.6 release plan
+# Drift 3.2.1–3.6 release plan
 
-The next release is 3.3. Ship a small working increment, measure it against the last stable build, and resolve regressions before starting the next increment. The items below are planned unless marked verified. No release or rollout is implied.
+The next release is 3.2.1. Ship a small working increment, measure it against the last stable build, and resolve regressions before starting the next increment. The items below are planned unless marked verified. No release or rollout is implied.
 
-## 3.3 · Connection Booster and reliable downloads
+## 3.2.1 · Connection Booster and reliable downloads
 
 ### Pre-release priority · Background transfers and lid closure
 
@@ -13,7 +13,7 @@ Implement and verify before the planned December 13, 2026, 11 AM IST release. Th
 - Use the separate IOKit clamshell-sleep control through an unprivileged leased helper under the same Prevent idle setting. Idle-sleep assertions alone do not provide this behavior. Show helper startup, active and failure states in Settings. Restore normal lid sleep after completion, disable, quit, app crash or expired lease. Recover after a helper crash and retry failed protection. This uses a private kernel API and requires revalidation on OS updates. Verify actual lid closure on AC and battery, including a power transition while closed. The December 13 physical test passed on Mac16,13, including closed-lid byte progress on AC, battery and across unplugging. Revalidate on other supported machines and OS updates.
 - If macOS sleeps, checkpoint transfers safely and reconnect on wake without losing bytes, duplicating writes or overriding manual pauses. Resume only transfers still allowed by the scheduler and route policy.
 - Verify with real direct and torrent transfers. Record byte progress before closure, during the closed-lid interval and after reopening, plus power assertions and macOS sleep logs. Test background window closure, display off, explicit sleep, power changes, schedule boundaries and completion. Validate final file hashes, CPU and memory, and confirm the assertion disappears after the last eligible download stops.
-- Save evidence and limitations in RELEASE-3.3-QA.md. Rebuild the candidate after implementation, run the affected regression tests and repeat package and update validation before pushing. The December 13 implementation and automated results are recorded there. Physical lid-closure transfer verification passed on the tested Mac. Broader repeated sleep/wake checks remain open.
+- Save evidence and limitations in RELEASE-3.2.1-QA.md. Rebuild the candidate after implementation, run the affected regression tests and repeat package and update validation before pushing. The December 13 implementation and automated results are recorded there. Physical lid-closure transfer verification passed on the tested Mac. Broader repeated sleep/wake checks remain open.
 
 Platform references include [Apple sleep and wake behavior](https://support.apple.com/en-euro/guide/mac-help/mh10330/27/mac/27) and [Apple sleep settings](https://support.apple.com/en-euro/guide/mac-help/mchle41a6ccd/mac).
 
@@ -33,7 +33,7 @@ Platform references include [Apple sleep and wake behavior](https://support.appl
 
 ### 3. Defer browser extension integration
 
-Browser extension settings, native messaging host, extension resources and drift URL handoffs are removed from 3.3. The prototype is preserved under Deferred/BrowserIntegration outside shipped targets. Ordinary magnet links, torrent files and pasted download URLs remain available.
+Browser extension settings, native messaging host, extension resources and drift URL handoffs are removed from 3.2.1. The prototype is preserved under Deferred/BrowserIntegration outside shipped targets. Ordinary magnet links, torrent files and pasted download URLs remain available.
 
 ### 4. Finish high-priority quality-of-life work
 
@@ -76,7 +76,7 @@ These are proposed acceptance targets. Record actual results for each build, inc
 | Check | Method | Proposed pass condition |
 |---|---|---|
 | Correctness | Unit and integration suites, local range server, controlled torrent swarm, pause and relaunch | No unexpected failures, corrupt files, duplicate writes or lost resume state |
-| Stability | 100 start/pause/resume cycles, 20 network interruptions, 10 sleep/wake cycles and an 8-hour mixed workload before release (3.3 uses a shortened downloader test documented in [QA](RELEASE-3.3-QA.md)) | No crash, hang, leaked transfer or unbounded memory growth |
+| Stability | 100 start/pause/resume cycles, 20 network interruptions, 10 sleep/wake cycles and an 8-hour mixed workload before release (3.2.1 uses a shortened downloader test documented in [QA](RELEASE-3.2.1-QA.md)) | No crash, hang, leaked transfer or unbounded memory growth |
 | Responsiveness | Five repeated runs with 0, 100 and 1,000 transfers. Measure launch and p95 interaction latency | No more than 10% slower than the prior release on the same machine |
 | Resource use | Sample idle CPU over 10 minutes, memory after each cycle and peak memory during transfers | Idle CPU within one percentage point of baseline. Investigate peak memory growth over 10% |
 | Throughput | Compare the same payload at 1×, 2×, 4×, 8× and Auto. Record median rates, disk waits and hashes | No more than 5% single-route regression, correct bytes and demonstrable use of both eligible routes |

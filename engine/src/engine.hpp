@@ -307,6 +307,8 @@ class Engine {
   std::map<std::string, int> metricIdx_;
   std::int64_t startedAt_ = 0;
   std::int64_t lastStatsPostedAt_ = 0;
+  std::int64_t discoveryAnnounceUntil_ = 0;
+  std::int64_t discoveryRetryAt_ = 0;
   bool configDirty_ = false;
   std::uint64_t rid_ = 0;
   bool initialized_ = false;

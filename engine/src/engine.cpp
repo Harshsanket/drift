@@ -14,6 +14,7 @@
 #include <libtorrent/peer_info.hpp>
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session_stats.hpp>
+#include <libtorrent/session_params.hpp>
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/version.hpp>
@@ -148,6 +149,7 @@ bool Engine::init(std::string& error) {
 
   loadConfig();
   startedAt_ = unixNow();
+  discoveryRetryAt_ = startedAt_ + 8;
   initMetricIndices();
 
   if (config_.listenPort > 0 && config_.session.listenPort == 0 && !config_.session.randomPort) {
@@ -166,6 +168,19 @@ bool Engine::init(std::string& error) {
   applySessionSettings(settings, true);
 
   lt::session_params params(settings);
+  // Restore only routing contacts. Keep fresh identities and current settings.
+  if (config_.session.enableDHT && !config_.session.anonymousMode && config_.session.proxyType == "none") {
+    if (auto bytes = readBoundedFile(fs::path(stateDir_) / "dht.nodes", 256 * 1024)) {
+      try {
+        auto cached = lt::read_session_params(lt::span<char const>(bytes->data(), bytes->size()),
+                                              lt::session_handle::save_dht_state);
+        params.dht_state.nodes = std::move(cached.dht_state.nodes);
+        params.dht_state.nodes6 = std::move(cached.dht_state.nodes6);
+      } catch (std::exception const&) {
+        emitLog("Ignoring invalid DHT cache");
+      }
+    }
+  }
   session_ = std::make_unique<lt::session>(params);
   config_.listenPort = session_->listen_port();
   config_.session.listenPort = config_.listenPort;
@@ -819,6 +834,50 @@ void Engine::tick() {
   if (now == lastStatsPostedAt_) return;
   session_->post_session_stats();
   lastStatsPostedAt_ = now;
+  // A listener change can discard an in-flight DHT bootstrap. Retry once
+  // after the replacement sockets have settled, only for an empty table.
+  if (discoveryRetryAt_ && now >= discoveryRetryAt_) {
+    discoveryRetryAt_ = 0;
+    auto const& s = config_.session;
+    if (s.enableDHT && !s.anonymousMode && s.proxyType == "none" && !sessionStats_.dhtNodes) {
+      // Replacing listen sockets in libtorrent creates new DHT nodes with
+      // an empty bootstrap list. Restarting DHT reattaches configured routers,
+      // including when no routing cache exists yet.
+      lt::settings_pack toggle;
+      toggle.set_bool(lt::settings_pack::enable_dht, false);
+      session_->apply_settings(toggle);
+      toggle.set_bool(lt::settings_pack::enable_dht, true);
+      session_->apply_settings(toggle);
+      discoveryAnnounceUntil_ = now + 45;
+      if (auto bytes = readBoundedFile(fs::path(stateDir_) / "dht.nodes", 256 * 1024)) {
+        try {
+          auto state = lt::read_session_params(lt::span<char const>(bytes->data(), bytes->size()),
+                                               lt::session_handle::save_dht_state);
+          int remaining = 16;
+          for (auto const& node : state.dht_state.nodes) {
+            if (!remaining--) break;
+            session_->add_dht_node({node.address().to_string(), node.port()});
+          }
+        } catch (std::exception const&) { emitLog("Ignoring invalid DHT cache"); }
+      }
+    }
+  }
+  // The first lookup may have run before any routing contacts answered.
+  // Once recovered, give stalled public downloads a single new lookup.
+  if (discoveryAnnounceUntil_ && sessionStats_.dhtNodes > 0) {
+    auto const& s = config_.session;
+    if (now <= discoveryAnnounceUntil_ && s.enableDHT && !s.anonymousMode && s.proxyType == "none") {
+      int budget = 4;
+      for (auto const& status : statuses) {
+        if (status.num_peers || status.is_finished || status.flags & lt::torrent_flags::paused) continue;
+        auto info = status.handle.torrent_file();
+        if (info && info->priv()) continue;
+        status.handle.force_dht_announce();
+        if (--budget == 0) break;
+      }
+    }
+    discoveryAnnounceUntil_ = 0;
+  }
   int const resumeInterval = std::max(5, config_.session.resumeSaveInterval);
   for (auto const& status : statuses) {
     auto const& handle = status.handle;
@@ -2494,6 +2553,22 @@ float Engine::progress(std::string const& hash) const {
 bool Engine::shutdown() {
   if (!session_) return true;
   bool const saved = saveAllResume();
+  if (config_.session.enableDHT && !config_.session.anonymousMode && config_.session.proxyType == "none") {
+    auto const flags = lt::session_handle::save_dht_state;
+    auto state = session_->session_state(flags);
+    state.dht_state.nids.clear();
+    if (!state.dht_state.nodes.empty() || !state.dht_state.nodes6.empty()) {
+      auto const data = lt::write_session_params_buf(state, flags);
+      auto path = fs::path(stateDir_) / "dht.nodes";
+      auto tmp = path.string() + ".tmp";
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      out.write(data.data(), data.size());
+      out.close();
+      std::error_code ec;
+      if (out) fs::rename(tmp, path, ec);
+      if (!out || ec) fs::remove(tmp, ec);
+    }
+  }
   emitLog("engine stop");
   session_->pause();
   session_.reset();
@@ -2999,6 +3074,8 @@ boost::json::object Engine::setSessionSettings(boost::json::object const& reques
   applySessionSettings(pack, listenChanged);
   session_->apply_settings(pack);
   if (listenChanged) {
+    discoveryAnnounceUntil_ = 0;
+    discoveryRetryAt_ = unixNow() + 8;
     config_.listenPort = session_->listen_port();
     config_.session.listenPort = config_.listenPort;
   }
