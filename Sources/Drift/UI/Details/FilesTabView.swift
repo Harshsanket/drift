@@ -3,6 +3,7 @@ import SwiftUI
 
 struct FilesTabView: View {
     let rows: [FileRow]
+    var root = ""
     var onPriority: (FileRow, FilePriority) -> Void = { _, _ in }
 
     var body: some View {
@@ -11,10 +12,13 @@ struct FilesTabView: View {
         } else {
             Table(rows) {
                 TableColumn("Name") { row in
-                    Text(row.name)
+                    HStack {
+                        if row.progress >= 1 { SpotlightButton(root: root, name: row.name, size: row.size) }
+                        Text(row.name)
                         .help(row.name)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    }
                 }
                 .width(min: 200, ideal: 300)
 

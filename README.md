@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.2.3](https://img.shields.io/badge/version-3.2.3-blue)
+![Version 3.2.4](https://img.shields.io/badge/version-3.2.4-blue)
 
 ## Screenshots
 
@@ -22,13 +22,22 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.2.3** (build 323) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.2.4** (build 324) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
-[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.2.3/Drift-3.2.3-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.2.3/Drift-3.2.3-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.2.3)
+[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.2.4/Drift-3.2.4-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.2.4/Drift-3.2.4-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.2.4)
 
-Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.2.3-QA.md) for test results and limitations.
+Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.2.4-QA.md) for test results and limitations.
 
-## What’s new in 3.2.3
+## What’s new in 3.2.4
+
+- **Control transfers from the menu bar.** Check combined speeds, the last minute of activity and the next scheduled start. Pause or resume individual transfers and apply Alt Speed for 15, 30 or 60 minutes. The menu shows up to five direct downloads and eight incomplete torrents.
+- **Check torrent health.** Hover over the swarm icon or open General to see connected peers, visible copies and speed limits. Partial availability means the currently visible swarm is missing some pieces.
+- **Get steadier time estimates.** Drift smooths speed changes and resets the estimate after a pause or a long interruption. Time spent connecting no longer lowers the first speed sample.
+- **Find completed files in Spotlight.** Enable the option in Settings → Security. Click the magnifying glass in Downloads or a torrent’s Files tab, then search for the filename with ⌘ Space. Open the Drift result to reveal the original in Finder.
+
+Spotlight is off by default. Drift creates shortcuts in `~/Drift Spotlight`. The shortcut name includes the filename and its contents hold a random identifier. Allow time for macOS to index the folder. Turning off the feature removes managed shortcuts and keeps your downloads.
+
+## Recovery and organization in 3.2.3
 
 - **Recover a torrent.** Remove a single torrent while keeping its files and choose Undo within 20 seconds. It returns paused. Resume to verify its data. Deleting files, closing Drift or making another removal ends the opportunity to undo. Schedules are cleared on removal.
 - **Relink files.** Stop the torrent, right-click it and select Relink Existing Files. Choose the parent of the original file or torrent folder. Keep the original names and relative paths. Drift checks the files on resume. Use Set Location instead if Drift should move them.
@@ -37,7 +46,7 @@ Existing users can choose **Settings → About → Check for Updates**. This bui
 - **Organize torrents.** Smart Folders match names and tags. Enable automatic tagging for new matches. Review existing matches before applying a tag, a download cap or super seeding. Choose among matching destinations in Add Download. A destination choice only affects that addition.
 - **Use macOS controls.** Press ⇧⌘K for the command palette. Reveal downloads from Finder actions and completion notifications. Choose Full speed, Balanced or Save battery in General, or customize the battery and Low Power Mode actions separately.
 
-## Previous release · 3.2.2
+## Network and queue improvements in 3.2.2
 
 - **Shared download queue** — In Downloads → Queue, choose 1, 2, 4 or 8 simultaneous downloads across torrents and direct files. Seeding stays separate. Unlimited disables the shared limit.
 - **Network limits** — Set torrent upload and download limits per adapter in Settings → Connection. In Speed, choose networks and set daily budgets for selected HTTP transfers and web seeds. HTTP budgets exclude peer traffic and reset at local midnight.
@@ -245,8 +254,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.2.3-arm64.dmg
-# → dist/Drift-3.2.3-arm64.zip
+# → dist/Drift-3.2.4-arm64.dmg
+# → dist/Drift-3.2.4-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 

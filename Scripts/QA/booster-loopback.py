@@ -20,6 +20,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             setattr(self.server,self.path,True)
             self.send_error(503)
             return
+        if self.path.startswith('/menu-test'): time.sleep(.25)
         if self.path == '/pause': time.sleep(.025)
         self.send_response(206)
         if self.path == '/invalid': a += 1; b += 1

@@ -92,6 +92,7 @@ enum ConnectionState: Equatable {
 @MainActor
 @Observable
 final class ListViewModel {
+    @ObservationIgnored private var estimates = RollingETA()
     private var engine: (any TorrentEngine)?
     private(set) var connectionState: ConnectionState = .disconnected
     var isConnected: Bool { connectionState.isConnected }
@@ -259,6 +260,7 @@ final class ListViewModel {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 guard let self else { return }
                 TransferLibrary.shared.pruneIfDue()
+                SpotlightLibrary.shared.pruneIfDue()
                 self.evaluateDownloadSchedules()
                 if SpeedSettings.shared.evaluateSchedule() { self.synchronizeSpeedLimits() }
             }
@@ -542,6 +544,7 @@ final class ListViewModel {
             }
             updated[index].includeBoostRate(Int64(boost.liveSpeedBps))
         }
+        estimates.update(&updated)
         if updated != torrents { torrents = updated }
         if let embedded = engine as? EmbeddedEngine {
             PowerManagementManager.shared.synchronizeActivity()

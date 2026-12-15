@@ -265,6 +265,13 @@ func rowForegroundStyle(_ style: some ShapeStyle, selected: Bool) -> AnyShapeSty
             Text(torrent.name)
                 .lineLimit(1)
                 .truncationMode(.tail)
+            if let health = torrent.swarmHealth {
+                Image(systemName: health.symbol)
+                    .font(.caption)
+                    .foregroundStyle(rowForegroundStyle(health.tint, selected: selected))
+                    .accessibilityLabel(health.rawValue)
+                    .help(torrent.swarmExplanation(globalLimit: SpeedSettings.shared.activeLimits?.download ?? 0))
+            }
             if DownloadCenter.shared.eligibility(for: torrent.id)?.boostable == true {
                 Image(systemName: "bolt.horizontal.fill")
                     .foregroundStyle(rowForegroundStyle(Color.orange, selected: selected))
@@ -886,12 +893,6 @@ private struct TransferStatusLabel: View {
 
     private var stallHint: String? {
         guard torrent.status == .stalled else { return nil }
-        var reasons: [String] = []
-        if torrent.peers == 0 && torrent.seeds == 0 { reasons.append("No connected peers. Check tracker status and network settings.") }
-        if torrent.availability >= 0 && torrent.availability < 1 { reasons.append("A complete copy is not currently visible.") }
-        if torrent.downloadLimit > 0 || (SpeedSettings.shared.activeLimits?.download ?? 0) > 0 {
-            reasons.append("A speed limit is active. Check Speed settings.")
-        }
-        return reasons.isEmpty ? "Peers are connected but no data is arriving. Check file priorities and peer activity." : reasons.joined(separator: " ")
+        return torrent.swarmExplanation(globalLimit: SpeedSettings.shared.activeLimits?.download ?? 0)
     }
 }

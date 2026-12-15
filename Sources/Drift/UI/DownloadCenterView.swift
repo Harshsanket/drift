@@ -203,6 +203,7 @@ private struct DownloadRow: View {
                     } message: { Text("Check the URL. Partial downloads require the same server, path and strong ETag. Import a new URL to start separately.") }
             }
             if download.status == .done {
+                SpotlightButton(root: download.destination, name: download.fileName, size: download.totalBytes)
                 Button("Show in Finder", systemImage: "folder") { LibraryActions.reveal(download) }
                     .labelStyle(.iconOnly).buttonStyle(.plain).help("Show in Finder")
             }
@@ -225,6 +226,7 @@ private struct DownloadRow: View {
         var parts = [progressText]
         if download.status == .running {
             parts.append(DesignSystem.Format.speed(Int64(download.liveSpeedBps)))
+            if let eta = download.estimatedSeconds { parts.append(DesignSystem.Format.eta(eta) + " left") }
         }
         switch download.status {
         case .failed: parts.append(download.errorMessage)

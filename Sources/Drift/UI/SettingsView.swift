@@ -293,6 +293,7 @@ struct SettingsView: View {
             Section("Connection Booster") {
                 ConnectionBoosterSectionView { selectedTab = .connection }
             }
+            SpotlightSection()
             Section("Peer Protection") {
                 peerProtectionSection
             }
@@ -484,6 +485,7 @@ struct SettingsView: View {
 
     private var securityForm: some View {
         Form {
+            SpotlightSection()
             Section("Peer Protection") {
                 peerProtectionSection
             }

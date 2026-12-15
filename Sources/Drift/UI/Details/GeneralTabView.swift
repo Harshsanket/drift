@@ -9,6 +9,16 @@ struct GeneralTabView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 progressStrip
+                if let health = torrent.swarmHealth {
+                    Label {
+                        Text(torrent.swarmExplanation(globalLimit: SpeedSettings.shared.activeLimits?.download ?? 0))
+                    } icon: {
+                        Image(systemName: health.symbol).foregroundStyle(health.tint)
+                    }
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                }
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 310), spacing: 12, alignment: .top)], spacing: 12) {
                     sectionCard("Transfer") {

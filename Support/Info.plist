@@ -17,9 +17,9 @@
 	<key>CFBundleExecutable</key>
 	<string>Drift</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.2.3</string>
+	<string>3.2.4</string>
 	<key>CFBundleVersion</key>
-	<string>323</string>
+	<string>324</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleURLTypes</key>
@@ -35,8 +35,34 @@
 			</array>
 		</dict>
 	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.harshsanket.drift.shortcut</string>
+			<key>UTTypeDescription</key>
+			<string>Drift Download Shortcut</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.data</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array><string>driftlink</string></array>
+			</dict>
+		</dict>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Drift Download Shortcut</string>
+			<key>LSItemContentTypes</key>
+			<array><string>com.harshsanket.drift.shortcut</string></array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>BitTorrent Document</string>

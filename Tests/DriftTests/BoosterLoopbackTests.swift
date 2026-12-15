@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CryptoKit
 import Network
@@ -108,6 +109,44 @@ import Testing
         power.applyPowerAction(batteryMode: .off, lowPowerMode: .off)
     }
     power.directDownloads = previousFiles
+    // Drive the real AppKit actions against the isolated HTTP fixture.
+    _ = NSApplication.shared
+    let menuCenter = DownloadCenter.shared
+    let menuURL = localURL.deletingLastPathComponent().appendingPathComponent("menu-test")
+    let menuFile = menuCenter.startDirectDownload(url: menuURL, destinationFolder: directory.path, startImmediately: false)
+    let sibling = menuCenter.startDirectDownload(
+        url: menuURL.appendingPathComponent("parallel"), destinationFolder: directory.path, startImmediately: false)
+    let menuModel = ListViewModel(completionMonitor: nil)
+    menuModel.setWindowVisible(false)
+    let controller = StatusItemController()
+    controller.bindModel(menuModel)
+    let menu = controller.menu
+    controller.menuWillOpen(menu)
+    let actions = try #require(menu.items.first { $0.title.hasPrefix("menu-test") }?.submenu)
+    #expect(actions.items.first?.title == "Resume")
+    actions.performActionForItem(at: 0)
+    let other = try #require(menu.items.first { $0.title.hasPrefix("parallel") }?.submenu)
+    other.performActionForItem(at: 0)
+    for _ in 0..<100 where menuFile.status == .probing || sibling.status == .probing { try await Task.sleep(for: .milliseconds(2)) }
+    try #require(menuFile.status == .running && sibling.status == .running)
+    NotificationCenter.default.post(name: .driftRefreshed, object: menuModel)
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(actions.items.first?.title == "Pause")
+    actions.performActionForItem(at: 0)
+    try #require(menuFile.status == .paused && sibling.status == .running)
+    try await Task.sleep(for: .milliseconds(300))
+    actions.performActionForItem(at: 0)
+    for _ in 0..<500 where menuFile.status != .done || sibling.status != .done { try await Task.sleep(for: .milliseconds(10)) }
+    try #require(menuFile.status == .done && sibling.status == .done)
+    let siblingData = try Data(contentsOf: directory.appendingPathComponent(sibling.fileName))
+    #expect(SHA256.hash(data: siblingData) == expected)
+    let menuData = try Data(contentsOf: directory.appendingPathComponent(menuFile.fileName))
+    #expect(SHA256.hash(data: menuData) == expected)
+    controller.menuDidClose(menu)
+    menuCenter.remove(menuFile)
+    menuCenter.remove(sibling)
+    print("Menu pause, resume and hash verified with hidden window")
+
     let center = DownloadCenter.shared
     center.admissionLimit = 1
     center.torrentCount = { 1 }

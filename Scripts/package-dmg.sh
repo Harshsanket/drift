@@ -260,11 +260,10 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Undo a single torrent removal when files were kept, or relink moved files.
-- Check SHA-256 digests locally and opt in to download history.
-- Organize torrents with smart folders, automatic tags and reviewed speed and seeding changes.
-- Use power profiles, Finder actions and the command palette (Shift-Command-K).
-- Restore temporary speed limits on time when Drift is busy.
+- See combined speeds, recent activity and scheduled starts from the menu bar. Pause or resume downloads and set temporary speed limits.
+- Check swarm health and visible availability in the torrent list and General tab.
+- Get smoother time estimates for direct downloads and torrents.
+- Choose completed files to find in Spotlight. Enable this optional feature in Settings → Security.
 
 ## Install
 
@@ -292,7 +291,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds torrent recovery, SHA-256 checks, optional history, smart folders, power profiles and a command palette.]]></description>
+      <description><![CDATA[Drift $VERSION adds menu bar transfer controls, torrent health, smoother time estimates and optional Spotlight indexing.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

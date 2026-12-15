@@ -448,6 +448,8 @@ final class DirectDownload {
     private(set) var writtenBytes: Int64 = 0
     private(set) var totalBytes: Int64 = 0
     private(set) var liveSpeedBps: Double = 0
+    private var estimate = RateEstimate()
+    private(set) var estimatedSeconds: TimeInterval?
     private(set) var errorMessage: String = ""
     /// Number of successful ranged agent pulls (parallelism evidence).
     private(set) var completedFetches = 0
@@ -685,6 +687,11 @@ final class DirectDownload {
             return
         }
         writeHandle = handle
+        // Exclude probing and time spent paused from the first rate sample.
+        state.withLock {
+            $0.speedMarkDate = Date()
+            $0.speedMarkBytes = 0
+        }
         status = .running
         budget = StreamBudget(maximum: supportsRanges ? streams : 1,
                               automatic: BoosterSettings.shared.mode == .auto)
@@ -697,6 +704,8 @@ final class DirectDownload {
         try? handle.close()
         writeHandle = nil
         liveSpeedBps = 0
+        estimate = RateEstimate()
+        estimatedSeconds = nil
         if Task.isCancelled || status != .running {
             if status == .running { status = .paused }
             return
@@ -719,7 +728,6 @@ final class DirectDownload {
             errorMessage = errorMessage.isEmpty ? "chunk pool dropped out" : errorMessage
             status = .failed
         }
-        liveSpeedBps = 0
     }
 
     private func fail(_ error: Error) {
@@ -930,7 +938,11 @@ final class DirectDownload {
             writeProbeLog("[lid-write] index=\(chunk.index) received=\(landed) retained=\(total)")
         }
         writtenBytes = total
-        if speed > 0 { liveSpeedBps = speed }
+        if speed > 0 {
+            liveSpeedBps = speed
+            estimatedSeconds = estimate.sample(rate: speed, remaining: totalBytes - total, size: totalBytes,
+                                               now: ProcessInfo.processInfo.systemUptime)
+        }
         if now.timeIntervalSince(lastCheckpoint) >= 1 {
             persist()
             lastCheckpoint = now

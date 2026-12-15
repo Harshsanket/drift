@@ -34,6 +34,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var hiddenLogged = false
     private var isMenuOpen = false
     private var needsRebuildAfterClose = false
+    private var liveTimer: Timer?
+    private var directItems: [String: NSMenuItem] = [:]
+    private var scheduleItem = NSMenuItem()
+    private var speedItem = NSMenuItem()
+    private var graphItem = NSMenuItem()
+    private var history: [SpeedSample] = []
     private var statsItem: NSMenuItem?
     private var torrentItems: [String: (item: NSMenuItem, pause: NSMenuItem, stop: NSMenuItem, resume: NSMenuItem)] = [:]
     private var displayedTorrentIDs: [String] = []
@@ -172,11 +178,20 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         isMenuOpen = true
+        liveTimer?.invalidate()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.updateOpenMenuInPlace() }
+        }
+        liveTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         isMenuOpen = false
+        liveTimer?.invalidate()
+        liveTimer = nil
         if needsRebuildAfterClose {
             needsRebuildAfterClose = false
             rebuildMenu()
@@ -193,32 +208,100 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func update() {
         if let statusItem, let model {
-            let down = DesignSystem.Format.speed(model.globalDownloadSpeed)
-            let up = DesignSystem.Format.speed(model.globalUploadSpeed)
+            let rate = combinedDownload
+            let upload = model.globalUploadSpeed
+            let down = DesignSystem.Format.speed(rate)
+            let up = DesignSystem.Format.speed(upload)
+            if !isMenuOpen { sample(down: rate, up: upload) }
+            statusItem.button?.toolTip = "↓ " + down + "   ↑ " + up
             statusItem.button?.setAccessibilityLabel("Drift. Download \(down). Upload \(up).")
         }
-        if isMenuOpen {
-            updateOpenMenuInPlace()
-        } else {
-            rebuildMenu()
+        if isMenuOpen { updateOpenMenuInPlace() }
+        // AppKit asks for a fresh menu on opening. Avoid rebuilding hidden rows.
+    }
+
+    private var combinedDownload: Int64 {
+        DownloadCenter.shared.downloads.reduce(model?.globalDownloadSpeed ?? 0) {
+            $0 + ($1.status == .running ? Int64($1.liveSpeedBps) : 0)
         }
     }
 
     private func downloadingTorrents() -> [TorrentSummary] {
-        (model?.torrents ?? [])
-            .filter { $0.progress < 1.0 && $0.status != .completed && $0.status != .seeding }
-            .sorted { lhs, rhs in
-                if lhs.status == .downloading, rhs.status != .downloading { return true }
-                if lhs.status != .downloading, rhs.status == .downloading { return false }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        let rows = model?.torrents ?? []
+        var result = Array(rows.lazy.filter { $0.status == .downloading && $0.progress < 1 }.prefix(8))
+        if result.count < 8 {
+            result += rows.lazy.filter { $0.progress < 1 && ![.downloading, .completed, .seeding].contains($0.status) }.prefix(8 - result.count)
+        }
+        return result
+    }
+
+    private var files: [DirectDownload] {
+        Array(DownloadCenter.shared.downloads.lazy.filter { $0.status != .done }.prefix(5))
+    }
+
+    private let graphHost = NSHostingView(rootView: MenuRateGraph(samples: []))
+    private var graphTimestamp: UUID?
+    private func sample(down: Int64, up: Int64) {
+        let now = Date()
+        if let last = history.last, last.at > now { history.removeAll() }
+        guard history.last.map({ now.timeIntervalSince($0.at) >= 0.95 }) ?? true else { return }
+        history.removeAll { now.timeIntervalSince($0.at) > 60 }
+        history.append(SpeedSample(at: now, down: down, up: up))
+    }
+
+    private func refreshHeader() {
+        let now = Date()
+        let down = combinedDownload
+        let up = model?.globalUploadSpeed ?? 0
+        statsItem?.title = "↓ \(DesignSystem.Format.speed(down))   ↑ \(DesignSystem.Format.speed(up))"
+        sample(down: down, up: up)
+        if graphItem.view == nil || graphTimestamp != history.last?.id {
+            graphTimestamp = history.last?.id
+            graphHost.rootView = MenuRateGraph(samples: history)
+            if graphItem.view == nil {
+                graphHost.sizingOptions = []
+                graphHost.frame.size = NSSize(width: 272, height: 48)
+                graphItem.view = graphHost
             }
+        }
+        let next = Set(TorrentScheduleStore.shared.allSchedules.values).compactMap { $0.nextStart(after: now) }.min()
+        scheduleItem.title = next.map { "Next start · " + $0.formatted(date: .abbreviated, time: .shortened) } ?? "No upcoming schedule"
+        let expiry = SpeedSettings.shared.temporaryUntil
+        speedItem.title = expiry.map { "Alt Speed until " + $0.formatted(date: .omitted, time: .shortened) } ?? "Temporary Alt Speed"
+        speedItem.submenu?.items.last?.isEnabled = expiry != nil
+    }
+
+    private func configure(_ item: NSMenuItem, file: DirectDownload) {
+        let active = file.status == .running || file.status == .probing
+        let state = active ? file.speedLabel : (file.status == .idle ? "Queued" : file.status.rawValue.capitalized)
+        item.title = "\(Self.shortName(file.fileName)) · \(Int(file.progress * 100))% · \(state)"
+        item.submenu?.items.first?.title = (active || file.status == .idle) ? "Pause" : "Resume"
+    }
+
+    @objc private func toggleFile(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let file = DownloadCenter.shared.downloads.first(where: { $0.id == id }) else { return }
+        if file.status == .running || file.status == .probing || file.status == .idle { file.pause() }
+        else { file.start() }
+    }
+
+    @objc private func timedSpeed(_ sender: NSMenuItem) {
+        SpeedSettings.shared.temporaryAlternative(seconds: sender.tag * 60) { [weak self] in
+            self?.model?.synchronizeSpeedLimits()
+        }
+    }
+
+    @objc private func openFiles() {
+        NSApp.activate(ignoringOtherApps: true)
+        WindowOpener.openDownloads?()
     }
 
     private static func torrentTitle(_ torrent: TorrentSummary) -> String {
         let shortName = Self.shortName(torrent.name)
         let pct = Int((torrent.progress * 100).rounded())
-        let suffix = torrent.status == .stopped ? "Paused · \(pct)%" : "\(pct)%"
-        return "\(shortName) (\(suffix))"
+        let suffix = "\(pct)%"
+        let detail = torrent.status == .downloading ? DesignSystem.Format.speed(torrent.downloadSpeed) : torrent.status.label
+        return "\(shortName) (\(suffix)) · \(detail)"
     }
 
     static func tunnelMenuPresentation(
@@ -251,13 +334,22 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func updateOpenMenuInPlace() {
-        let down = model.map { DesignSystem.Format.speed($0.globalDownloadSpeed) } ?? DesignSystem.Format.speed(0)
-        let up = model.map { DesignSystem.Format.speed($0.globalUploadSpeed) } ?? DesignSystem.Format.speed(0)
-        statsItem?.title = "↓ \(down)   ↑ \(up)"
-
+        refreshHeader()
+        let current = files
+        for (id, item) in directItems {
+            if let file = current.first(where: { $0.id == id }) {
+                item.isEnabled = true
+                configure(item, file: file)
+            }
+            else { item.isEnabled = false }
+        }
+        if Set(current.map(\.id)) != Set(directItems.keys) { needsRebuildAfterClose = true }
         let downloading = downloadingTorrents()
         if downloading.map(\.id) != displayedTorrentIDs {
             needsRebuildAfterClose = true
+        }
+        for (id, entry) in torrentItems {
+            entry.item.isEnabled = downloading.contains { $0.id == id }
         }
         for torrent in downloading {
             guard let entry = torrentItems[torrent.id] else { continue }
@@ -279,17 +371,47 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         torrentItems.removeAll()
         needsRebuildAfterClose = false
 
-        let down = model.map { DesignSystem.Format.speed($0.globalDownloadSpeed) } ?? DesignSystem.Format.speed(0)
-        let up = model.map { DesignSystem.Format.speed($0.globalUploadSpeed) } ?? DesignSystem.Format.speed(0)
-        let statsItem = NSMenuItem(title: "↓ \(down)   ↑ \(up)", action: nil, keyEquivalent: "")
+        let statsItem = NSMenuItem()
         statsItem.isEnabled = false
         self.statsItem = statsItem
         menu.addItem(statsItem)
+        menu.addItem(graphItem)
+        scheduleItem.isEnabled = false
+        menu.addItem(scheduleItem)
+        let durations = NSMenu()
+        durations.autoenablesItems = false
+        for minutes in [15, 30, 60, 0] {
+            let choice = NSMenuItem(title: minutes == 0 ? "End timer" : "\(minutes) minutes", action: #selector(timedSpeed(_:)), keyEquivalent: "")
+            choice.tag = minutes
+            choice.target = self
+            durations.addItem(choice)
+        }
+        speedItem.submenu = durations
+        menu.addItem(speedItem)
+        refreshHeader()
+        directItems.removeAll()
+        if !files.isEmpty { menu.addItem(.sectionHeader(title: "Direct downloads")) }
+        for file in files {
+            let item = NSMenuItem()
+            let sub = NSMenu()
+            let toggle = NSMenuItem(title: "", action: #selector(toggleFile(_:)), keyEquivalent: "")
+            toggle.target = self
+            toggle.representedObject = file.id
+            sub.addItem(toggle)
+            item.submenu = sub
+            configure(item, file: file)
+            directItems[file.id] = item
+            menu.addItem(item)
+        }
+        let center = NSMenuItem(title: "Open Downloads…", action: #selector(openFiles), keyEquivalent: "")
+        center.target = self
+        menu.addItem(center)
         menu.addItem(.separator())
 
         let downloading = downloadingTorrents()
         displayedTorrentIDs = downloading.map(\.id)
 
+        menu.addItem(.sectionHeader(title: "Torrents"))
         if downloading.isEmpty {
             let emptyItem = NSMenuItem(title: "No downloading files", action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
@@ -327,12 +449,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let pauseAll = makeActionItem("Pause All", action: #selector(pauseAllAction), shortcut: .pauseAll)
+        let pauseAll = makeActionItem("Pause All Torrents", action: #selector(pauseAllAction), shortcut: .pauseAll)
         pauseAll.isEnabled = model?.canPauseAll ?? false
         self.pauseAllItem = pauseAll
         menu.addItem(pauseAll)
 
-        let resumeAll = makeActionItem("Resume All", action: #selector(resumeAllAction), shortcut: .resumeAll)
+        let resumeAll = makeActionItem("Resume All Torrents", action: #selector(resumeAllAction), shortcut: .resumeAll)
         resumeAll.isEnabled = model?.canResumeAll ?? false
         self.resumeAllItem = resumeAll
         menu.addItem(resumeAll)
@@ -486,5 +608,29 @@ private final class StatusBarDropView: NSView {
             return handoff
         }
         return nil
+    }
+}
+
+struct MenuRateGraph: View {
+    let samples: [SpeedSample]
+    var body: some View {
+        Canvas { context, size in
+            guard let end = samples.last?.at else { return }
+            let peak = Double(max(1, samples.map { max($0.down, $0.up) }.max() ?? 0))
+            for upload in [false, true] {
+                var line = Path()
+                var previous = Date.distantPast
+                for point in samples {
+                    let x = size.width * max(0, 1 - end.timeIntervalSince(point.at) / 60)
+                    let y = size.height * (1 - Double(upload ? point.up : point.down) / peak)
+                    let position = CGPoint(x: x, y: y)
+                    if point.at.timeIntervalSince(previous) > 3 { line.move(to: position) }
+                    line.addLine(to: position)
+                    previous = point.at
+                }
+                context.stroke(line, with: .color(upload ? .orange : .blue), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            }
+        }.padding(.horizontal, 15).padding(.vertical, 5)
+        .accessibilityLabel("Last minute of transfers. Blue download, orange upload.")
     }
 }

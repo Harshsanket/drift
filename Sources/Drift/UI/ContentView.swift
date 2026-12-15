@@ -84,6 +84,7 @@ struct ContentView: View {
             }
             .modifier(ContentAlertsModifier(model: model))
             .onOpenURL { url in
+                if SpotlightLibrary.shared.reveal(url) { return }
                 if let handoff = Self.handoff(for: url) {
                     model.handleOSHandoff(handoff)
                 }
@@ -104,6 +105,7 @@ struct ContentView: View {
                 if launchPresentation.sheet != .welcome, AppSettings.shared.completionNotifications {
                     CompletionMonitor.shared.requestPermission()
                 }
+                WindowOpener.openDownloads = { openWindow(id: "downloads") }
                 WindowOpener.openMain = { openWindow(id: "main") }
                 WindowOpener.openSettings = { openWindow(id: "settings") }
                 WindowOpener.openQuickAdd = { openWindow(id: "quick-add") }
