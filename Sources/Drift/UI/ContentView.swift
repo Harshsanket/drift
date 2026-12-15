@@ -72,6 +72,7 @@ struct ContentView: View {
                     CompletionMonitor.shared.requestPermission()
                 }
             }
+            .sheet(item: $model.libraryTool) { LibraryTools(model: model, tool: $0) }
             .sheet(isPresented: $model.showAddSheet) {
                 AddTorrentSheet(model: model)
             }

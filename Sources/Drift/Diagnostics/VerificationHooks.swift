@@ -67,7 +67,7 @@ enum VerificationHooks {
                 }
                 var battery = false
                 if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-                   let source = IOPSGetProvidingPowerSourceType(info)?.takeRetainedValue() as String? {
+                   let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? {
                     battery = source == kIOPSBatteryPowerValue
                 }
                 writeProbeLog("[lid-qa] battery=\(battery) time=\(Date.now.timeIntervalSince1970) bytes=\(transfer.writtenBytes) status=\(transfer.status.rawValue) closed=\(closed) protected=\(ClosedLidController.shared.isActive)")

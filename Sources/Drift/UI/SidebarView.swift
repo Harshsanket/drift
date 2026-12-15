@@ -9,6 +9,21 @@ struct SidebarView: View {
         List {
             searchSection
             statusSection
+            Section("Library") {
+                ForEach(TransferLibrary.shared.folders) { folder in
+                    Button {
+                        navigate {
+                            model.clearTorrentFilters()
+                            model.activeFolder = folder.id
+                        }
+                    } label: {
+                        Label(folder.name, systemImage: model.activeFolder == folder.id ? "folder.fill" : "folder")
+                    }
+                }
+                Button { model.libraryTool = .folders } label: { Label("Smart Folders", systemImage: "folder.badge.gearshape") }
+                Button { model.libraryTool = .history } label: { Label("History", systemImage: "clock.arrow.circlepath") }
+                Button { model.libraryTool = .verify } label: { Label("Verify File", systemImage: "checkmark.shield") }
+            }
             if model.showCategories { categoriesSection }
             if model.showTags { tagsSection }
             if AppSettings.shared.statsEnabled || AppSettings.shared.rssEnabled {
@@ -43,7 +58,7 @@ struct SidebarView: View {
     private var statusSection: some View {
         Section("Status") {
             ForEach(StatusFilter.sidebarCases) { filter in
-                let selected = !model.showSearchPane && !model.showStatsPane && !model.showRSSPane && model.statusFilter == filter
+                let selected = !model.showSearchPane && !model.showStatsPane && !model.showRSSPane && model.activeFolder == nil && model.statusFilter == filter
                 Button {
                     navigate { model.selectStatus(filter) }
                 } label: {

@@ -767,6 +767,10 @@ void Engine::popAlerts() {
       emitDiagnostic("file_rename_failed");
       continue;
     }
+    if (auto* moved = lt::alert_cast<lt::storage_moved_alert>(alert)) {
+      if (moved->handle.is_valid()) saveResume(moved->handle);
+      continue;
+    }
     if (auto* moveErr = lt::alert_cast<lt::storage_moved_failed_alert>(alert)) {
       emitLog("storage move failed " + torrentHash(moveErr->handle) + ": " + moveErr->error.message());
       emitDiagnostic("storage_move_failed");
@@ -834,6 +838,7 @@ void Engine::popAlerts() {
 }
 
 void Engine::tick() {
+  if (removal_ && std::chrono::steady_clock::now() >= removal_->expires) removal_.reset();
   if (!session_) return;
   popAlerts();
   auto const now = unixNow();
@@ -1378,6 +1383,8 @@ boost::json::object Engine::remove(boost::json::object const& request) {
   if (auto const* value = request.if_contains("deleteFiles"); value && value->is_bool()) {
     deleteFiles = value->as_bool();
   }
+  removal_.reset();
+  auto const* token = request.if_contains("undoToken");
   boost::json::array removed, failed;
   for (auto const& id : ids) {
     auto it = torrents_.find(id);
@@ -1396,6 +1403,14 @@ boost::json::object Engine::remove(boost::json::object const& request) {
       }
       failed.push_back(boost::json::value(id));
       continue;
+    }
+    if (!deleteFiles && ids.size() == 1 && handle.is_valid() && token &&
+        token->is_string() && token->as_string().size() == 36) {
+      auto params = handle.get_resume_data(lt::torrent_handle::save_info_dict);
+      if (!params.save_path.empty()) {
+        removal_.emplace(Removal{id, token->as_string().c_str(), std::move(params),
+                                 meta_[id], std::chrono::steady_clock::now() + std::chrono::seconds(30)});
+      }
     }
     pendingSaves_.erase(handle);
     failedSaves_.erase(handle);
@@ -1421,8 +1436,35 @@ boost::json::object Engine::remove(boost::json::object const& request) {
         " torrent(s). Check storage permissions and retry. Their files were kept.";
     out["failed"] = std::move(failed);
   }
+  if (removal_) out["undoToken"] = removal_->token;
   out["removed"] = std::move(removed);
   return out;
+}
+
+boost::json::object Engine::undoRemoval(boost::json::object const& request) {
+  auto const* token = request.if_contains("undoToken");
+  if (!removal_ || !token || !token->is_string() || token->as_string() != removal_->token.c_str() ||
+      std::chrono::steady_clock::now() >= removal_->expires)
+    return errorResponse("undo_remove", "Undo is no longer available.");
+  auto saved = std::move(*removal_);
+  removal_.reset();
+  auto& params = saved.params;
+  // The files may have changed outside Drift. Never trust checkpoint piece claims.
+  params.have_pieces.clear();
+  params.verified_pieces.clear();
+  params.unfinished_pieces.clear();
+  params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::seed_mode);
+  params.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
+  lt::error_code ec;
+  auto handle = session_->add_torrent(std::move(params), ec);
+  if (ec) return errorResponse("undo_remove", ec.message());
+  registerTorrent(handle, saved.id);
+  meta_[saved.id] = std::move(saved.meta);
+  configDirty_ = true;
+  applyTorrentSessionDefaults(handle);
+  saveResume(handle);
+  broadcastState(false);
+  return {{"op", "undo_remove"}, {"ok", true}, {"id", saved.id}};
 }
 
 boost::json::object Engine::startStop(boost::json::object const& request, bool start) {
@@ -2565,6 +2607,7 @@ boost::json::object Engine::handle(boost::json::object const& request) {
     if (name == "boost_piece") return boostPiece(request, true);
     if (name == "boost_piece_status") return boostPiece(request, false);
     if (name == "add") return add(request);
+    if (name == "undo_remove") return undoRemoval(request);
     if (name == "remove") return remove(request);
     if (name == "start") return startStop(request, true);
     if (name == "stop") return startStop(request, false);
@@ -2590,6 +2633,46 @@ boost::json::object Engine::handle(boost::json::object const& request) {
     if (name == "recheck") return recheck(request);
     if (name == "queue") return queue(request);
     if (name == "rename") return rename(request);
+    if (name == "relink") {
+      auto ids = idsFrom(request);
+      auto path = request.if_contains("location");
+      if (ids.size() != 1 || !path || !path->is_string())
+        return errorResponse(name, "Select a torrent and its new parent folder.");
+      auto h = find(ids.front());
+      if (!h.is_valid() || !(h.flags() & lt::torrent_flags::paused) ||
+          (h.flags() & lt::torrent_flags::auto_managed))
+        return errorResponse(name, "Stop the torrent before relinking.");
+      auto info = h.torrent_file();
+      if (!info) return errorResponse(name, "Torrent metadata is not available.");
+      fs::path root(path->as_string().c_str());
+      std::error_code ec;
+      if (!root.is_absolute() || !fs::is_directory(root, ec))
+        return errorResponse(name, "Select an accessible folder.");
+      auto const renamed = h.get_renamed_files();
+      auto const& layout = info->layout();
+      lt::filenames const names(layout, renamed);
+      bool found = false;
+      for (lt::file_index_t i{0}; static_cast<int>(i) < layout.num_files(); ++i) {
+        fs::path rel(names.file_path(i));
+        if (rel.is_absolute()) return errorResponse(name, "Expected relative file paths.");
+        auto candidate = root;
+        for (auto const& part : rel) {
+          candidate /= part;
+          if (part == ".." || fs::is_symlink(candidate, ec))
+            return errorResponse(name, "Cannot relink through an indirect path.");
+        }
+        if (fs::is_regular_file(candidate, ec)) {
+          if (fs::file_size(candidate, ec) > static_cast<std::uintmax_t>(layout.file_size(i)))
+            return errorResponse(name, "A file is larger than expected.");
+          found = true;
+        }
+      }
+      if (!found) return errorResponse(name, "No matching files. Select the parent of the original download.");
+      h.move_storage(root.string(), lt::move_flags_t::reset_save_path);
+      meta_[ids.front()].finalSavePath.clear();
+      configDirty_ = true;
+      return {{"op","relink"},{"ok",true}};
+    }
     if (name == "set_location") return setLocation(request);
     if (name == "set_torrent_limits") return setTorrentLimits(request);
     if (name == "file_priority") return setFilePriority(request);

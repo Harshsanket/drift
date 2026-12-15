@@ -354,6 +354,19 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(ClosedLidController.shared.isActive ? Color.secondary : Color.orange)
                 }
+                Picker("Power profile", selection: Binding(
+                    get: { PowerProfile.current(app.batteryAction, app.lowPowerAction) },
+                    set: { profile in
+                        if let pair = profile.actions {
+                            app.batteryAction = pair.0
+                            app.lowPowerAction = pair.1
+                        }
+                    }
+                )) {
+                    ForEach(PowerProfile.allCases, id: \.self) { profile in
+                        Text(profile.rawValue).tag(profile).disabled(profile == .custom)
+                    }
+                }
                 Picker("On battery power", selection: $app.batteryAction) {
                     ForEach(PowerSavingAction.allCases) { action in
                         Text(action.label).tag(action)

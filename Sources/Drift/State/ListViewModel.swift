@@ -96,6 +96,45 @@ final class ListViewModel {
     private(set) var connectionState: ConnectionState = .disconnected
     var isConnected: Bool { connectionState.isConnected }
 
+    var libraryTool: LibraryTool?
+    var activeFolder: UUID?
+    private var awaitingMetadata = Set<String>()
+
+    func applyFolder(_ folder: SmartFolder, to rows: [TorrentSummary]) {
+        guard isConnected, let engine, folder.valid, !rows.isEmpty else { return }
+        let matches = rows.filter(folder.matches)
+        if !folder.addTag.isEmpty {
+            let ids = matches.filter { !$0.tags.contains(folder.addTag) }.map(\.id)
+            if !ids.isEmpty { engine.addTags(ids: ids, tags: [folder.addTag]) }
+        }
+        if folder.limit > 0 {
+            for (upload, group) in Dictionary(grouping: matches, by: \.uploadLimit) {
+                engine.setTorrentLimits(ids: group.map(\.id), downloadBytesPerSec: folder.limit * 1024, uploadBytesPerSec: upload)
+            }
+        }
+        if folder.superSeed { engine.setSuperSeeding(ids: matches.map(\.id), enabled: true) }
+    }
+
+    // Process additions once. Magnets may acquire their real name later.
+    private func organize(_ row: TorrentSummary) {
+        let rules = TransferLibrary.shared.folders.filter { $0.automatic && $0.valid }
+        if row.size == 0 && !rules.isEmpty { awaitingMetadata.insert(row.id) }
+        let tags = Set(rules.filter { $0.matches(row) }.map(\.addTag)).subtracting(row.tags)
+        if !tags.isEmpty { engine?.addTags(ids: [row.id], tags: tags.sorted()) }
+    }
+
+    func relink(_ torrent: TorrentSummary) {
+        guard let embedded = engine as? EmbeddedEngine, isConnected else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Relink"
+        panel.message = "Choose the parent folder containing the original files. Drift will check them on resume without moving them."
+        if panel.runModal() == .OK, let url = panel.url {
+            embedded.relink(id: torrent.id, location: url.path)
+        }
+    }
+
     var torrents: [TorrentSummary] = []
     var selectedIDs: Set<String> = []
     var statusFilter: StatusFilter = .all
@@ -140,6 +179,15 @@ final class ListViewModel {
     /// Sources handed over from the OS (magnet URLs, dropped .torrent files)
     /// that the add sheet should present pre-filled.
     var pendingAddHandoff: AddSource?
+    private var removalGeneration = UUID()
+    private(set) var removalToken: String?
+
+    func undoRemoval() {
+        guard let token = removalToken, let engine, isConnected else { return }
+        removalToken = nil
+        engine.undoRemoval(token: token)
+    }
+
     var pendingRemoval: Set<String>?
     /// Whether the confirmation was opened from a “delete files” affordance,
     /// so the alert leads with file deletion.
@@ -210,6 +258,7 @@ final class ListViewModel {
                 let delay = 60 - Date.now.timeIntervalSince1970.truncatingRemainder(dividingBy: 60)
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 guard let self else { return }
+                TransferLibrary.shared.pruneIfDue()
                 self.evaluateDownloadSchedules()
                 if SpeedSettings.shared.evaluateSchedule() { self.synchronizeSpeedLimits() }
             }
@@ -224,6 +273,9 @@ final class ListViewModel {
         }
         embedded.onTorrentAdded = { [weak self] pendingID, id in
             guard let self else { return }
+            if let row = self.engine?.loadTorrents().first(where: { $0.id == id }) {
+                self.organize(row)
+            }
             let schedule = self.pendingScheduleIDs.remove(pendingID) != nil
             guard self.pendingAddSelection == pendingID || schedule else { return }
             self.pendingAddSelection = nil
@@ -328,9 +380,11 @@ final class ListViewModel {
     }
 
     var filtered: [TorrentSummary] {
-        torrents
+        let folder = activeFolder.flatMap { id in TransferLibrary.shared.folders.first { $0.id == id } }
+        return torrents
             .filter { torrent in
                 statusFilter.matches(torrent)
+                    && (folder?.matches(torrent) ?? true)
                     && matchesCategory(torrent)
                     && matchesTags(torrent)
                     && (searchText.isEmpty
@@ -525,6 +579,12 @@ final class ListViewModel {
                 if !unsafe.isEmpty {
                     stopTorrents(unsafe)
                     commandError = "Paused \(unsafe.count) transfer(s) due to low disk space. Free space or move the downloads, then resume."
+                }
+            }
+            if !awaitingMetadata.isEmpty {
+                awaitingMetadata.formIntersection(torrents.map(\.id))
+                for row in torrents where row.size > 0 && awaitingMetadata.remove(row.id) != nil {
+                    organize(row)
                 }
             }
             ActivityTracker.shared.recordActivity()
@@ -931,7 +991,17 @@ final class ListViewModel {
     func confirmRemoval(deleteFiles: Bool = false) {
         guard let ids = pendingRemoval, !ids.isEmpty, let engine, isConnected else { return }
         for id in ids { TorrentScheduleStore.shared.setSchedule(.init(), for: id) }
-        engine.remove(ids: Array(ids), deleteFiles: deleteFiles)
+        let generation = UUID()
+        removalGeneration = generation
+        removalToken = nil
+        engine.remove(ids: Array(ids), deleteFiles: deleteFiles) { [weak self] token in
+            guard let self, removalGeneration == generation else { return }
+            removalToken = token
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(20))
+                if self?.removalToken == token { self?.removalToken = nil }
+            }
+        }
         selectedIDs.subtract(ids)
         for id in ids { detailsCache.removeValue(forKey: id) }
         pendingRemoval = nil
@@ -967,6 +1037,7 @@ final class ListViewModel {
     }
 
     func selectStatus(_ filter: StatusFilter) {
+        activeFolder = nil
         statusFilter = filter
         dismissSidebarPanes()
     }

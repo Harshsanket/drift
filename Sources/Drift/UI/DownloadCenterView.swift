@@ -202,6 +202,10 @@ private struct DownloadRow: View {
                         Button("OK") {}
                     } message: { Text("Check the URL. Partial downloads require the same server, path and strong ETag. Import a new URL to start separately.") }
             }
+            if download.status == .done {
+                Button("Show in Finder", systemImage: "folder") { LibraryActions.reveal(download) }
+                    .labelStyle(.iconOnly).buttonStyle(.plain).help("Show in Finder")
+            }
             rowButton
         }
         .padding(.vertical, 4)

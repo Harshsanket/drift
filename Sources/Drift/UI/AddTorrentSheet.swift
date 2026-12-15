@@ -117,8 +117,19 @@ struct AddTorrentSheet: View {
         (sourceFile != nil || textIsValid) && !readingFile && existingFile == nil && duplicateTorrent == nil
     }
 
+    @State private var selectedPreset: UUID?
+    private var presets: [SmartFolder] {
+        let url = URL(string: trimmed)
+        let displayName = URLComponents(string: trimmed)?.queryItems?.first { $0.name == "dn" }?.value
+        let name = sourceFile?.deletingPathExtension().lastPathComponent ?? displayName ?? url?.lastPathComponent ?? ""
+        let tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        return TransferLibrary.shared.folders.filter {
+            !$0.destination.isEmpty && $0.matches(name: name, tags: tags)
+        }
+    }
     private var destinationDisplay: String {
-        NSString(string: destination).expandingTildeInPath
+        if let selectedPreset, let preset = presets.first(where: { $0.id == selectedPreset }) { return preset.destination }
+        return NSString(string: destination).expandingTildeInPath
     }
 
     private var availableFreeSpaceText: String? {
@@ -176,6 +187,14 @@ struct AddTorrentSheet: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
+                if !presets.isEmpty {
+                    Menu("Matching Folders") {
+                        Button("Default folder") { selectedPreset = nil }
+                        ForEach(presets) { folder in
+                            Button(folder.name) { selectedPreset = folder.id }
+                        }
+                    }.fixedSize()
+                }
                 Button("Choose Folder…") { showDestinationImporter = true }
             }
 
@@ -190,7 +209,6 @@ struct AddTorrentSheet: View {
                 .foregroundStyle(.secondary)
 
             optionsGrid
-
             if showValidationError {
                 Label("Enter a valid magnet link or HTTP(S) URL.", systemImage: "exclamationmark.circle")
                     .font(.caption)
@@ -223,7 +241,7 @@ struct AddTorrentSheet: View {
                     model.confirmAdd(
                         source: source,
                         options: AddOptions(
-                            savePath: destination,
+                            savePath: destinationDisplay,
                             category: selectedCategory,
                             tags: tags,
                             startAutomatically: startTorrent && !schedule,
@@ -289,6 +307,7 @@ struct AddTorrentSheet: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
+                selectedPreset = nil
                 destination = url.path
             }
         }

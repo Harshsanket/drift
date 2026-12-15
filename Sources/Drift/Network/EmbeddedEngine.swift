@@ -1391,13 +1391,20 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         mutate(["op": "stop", "ids": ids])
     }
 
-    func remove(ids: [String], deleteFiles: Bool) {
+    func undoRemoval(token: String) {
+        mutate(["op": "undo_remove", "undoToken": token], refresh: true)
+    }
+
+    func remove(ids: [String], deleteFiles: Bool, onUndo: @escaping @MainActor @Sendable (String) -> Void = { _ in }) {
         guard !ids.isEmpty else { return }
         Task { [weak self] in
             guard let self else { return }
             do {
-                let response = try await self.request(["op": "remove", "ids": ids, "deleteFiles": deleteFiles])
+                var command: [String: Any] = ["op": "remove", "ids": ids, "deleteFiles": deleteFiles]
+                if !deleteFiles && ids.count == 1 { command["undoToken"] = UUID().uuidString }
+                let response = try await self.request(command)
                 self.store.remove(response["removed"] as? [String] ?? [])
+                if let token = response["undoToken"] as? String { await onUndo(token) }
                 self.notifyUpdate()
             } catch {
                 // A batch may have succeeded for only a subset of the IDs.
@@ -1435,6 +1442,10 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     func queue(ids: [String], move: QueueMove) {
         guard !ids.isEmpty else { return }
         mutate(["op": "queue", "ids": ids, "move": move.rawValue])
+    }
+
+    func relink(id: String, location: String) {
+        mutate(["op": "relink", "ids": [id], "location": location], refresh: true)
     }
 
     func setLocation(ids: [String], location: String) {

@@ -28,7 +28,10 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
     func install() {
         guard Self.isAppBundle, !installed else { return }
         installed = true
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let reveal = UNNotificationAction(identifier: "drift.reveal", title: "Show in Finder", options: [.foreground])
+        center.setNotificationCategories([UNNotificationCategory(identifier: "drift.done", actions: [reveal], intentIdentifiers: [])])
         refreshAuthorizationStatus()
     }
 
@@ -115,10 +118,11 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
             guard Self.isTransitionToComplete(previous: previous, current: torrent),
                   !notifiedIDs.contains(torrent.id) else { continue }
             notifiedIDs.insert(torrent.id)
+            TransferLibrary.shared.record(torrent.name)
             anyCompletedThisTick = true
             let sched = TorrentScheduleStore.shared.schedule(for: torrent.id)
             if notifyEnabled || (sched.enabled && sched.notifyOnCompletion) {
-                sendCompletion(torrent)
+                sendCompletion(id: torrent.id, name: torrent.name)
             }
             if scriptEnabled, !scriptCommand.isEmpty {
                 Self.runExternalProgram(command: scriptCommand, torrent: torrent)
@@ -185,11 +189,9 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    private func sendCompletion(_ torrent: TorrentSummary) {
+    func sendCompletion(id torrentID: String, name torrentName: String) {
         guard Self.isAppBundle else { return }
         install()
-        let torrentID = torrent.id
-        let torrentName = torrent.name
         Task { @MainActor [weak self] in
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
@@ -218,11 +220,13 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
                 break
             }
         }
-        writeProbeLog("[polish] completion notify \(torrent.name)")
+        writeProbeLog("[polish] completion notify \(torrentName)")
     }
 
     private nonisolated static func enqueueCompletionNotification(id: String, name: String) async {
         let content = UNMutableNotificationContent()
+        content.categoryIdentifier = "drift.done"
+        content.userInfo = ["torrent": id]
         content.title = "Download complete"
         content.body = name
         content.sound = .default
@@ -233,6 +237,7 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
         )
         do {
             try await UNUserNotificationCenter.current().add(request)
+            await MainActor.run { writeProbeLog("[polish] completion notification accepted") }
         } catch {
             await MainActor.run {
                 writeProbeLog("[polish] notification failed \(error.localizedDescription)")
@@ -252,14 +257,32 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
-    ) {
-        Task { @MainActor in
-            NSApp.activate(ignoringOtherApps: true)
-            WindowOpener.openMain?()
+        didReceive response: UNNotificationResponse
+    ) async {
+        let notification = response.notification.request
+        let action = response.actionIdentifier
+        let id = notification.content.userInfo["torrent"] as? String
+        guard notification.content.categoryIdentifier == "drift.done",
+              action == "drift.reveal" || action == UNNotificationDefaultActionIdentifier else { return }
+        // Keep the response alive until the main actor has handed off to Finder.
+        await showCompletion(id: id)
+    }
+
+    func showCompletion(id: String?) {
+        writeProbeLog("[polish] completion action received")
+        if let id, let file = DownloadCenter.shared.downloads.first(where: { "direct:" + $0.id == id }) {
+            LibraryActions.reveal(file)
+            writeProbeLog("[polish] direct download Finder action")
+            return
         }
-        completionHandler()
+        if let id, let row = EngineHolder.shared.current?.loadTorrents().first(where: { $0.id == id }) {
+            LibraryActions.reveal(row)
+            writeProbeLog("[polish] torrent Finder action")
+            return
+        }
+        writeProbeLog("[polish] completion target unavailable")
+        NSApp.activate(ignoringOtherApps: true)
+        WindowOpener.openMain?()
     }
 }
 

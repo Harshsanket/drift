@@ -277,6 +277,93 @@ class Persistence(unittest.TestCase):
         self.e.start()
         self.assertEqual(self.e.ids(), {key})
 
+    def test_relink_existing_without_moving(self):
+        old = self.e.root / 'downloads'
+        new = self.e.root / 'moved'
+        new.mkdir()
+        info = (b'd4:infod6:lengthi7e4:name8:test.bin12:piece lengthi16384e6:pieces20:'
+                + hashlib.sha1(b'fixture').digest() + b'ee')
+        key = self.e.call('add', torrent=base64.b64encode(info).decode(),
+                          options={'stopped': True, 'savePath': str(old)})['id']
+        def relink():
+            return self.e.call('relink', ids=[key], location=str(new))['ok']
+        self.assertFalse(relink())
+        original = old / 'test.bin'
+        original.write_bytes(b'olddata')
+        target = new / 'test.bin'
+        target.symlink_to(original)
+        self.assertFalse(relink())
+        target.unlink()
+        target.write_bytes(b'fixture')
+        self.assertTrue(relink())
+        for _ in range(100):
+            row = self.e.call('list')['torrents'][key]
+            if row['savePath'] == str(new):
+                break
+            time.sleep(.05)
+        self.assertEqual(row['savePath'], str(new))
+        self.assertEqual(row['status'], 'stopped')
+        self.e.call('start', ids=[key])
+        for _ in range(100):
+            row = self.e.call('list')['torrents'][key]
+            if row['progress'] == 1:
+                break
+            time.sleep(.05)
+        self.assertEqual(row['progress'], 1)
+        self.assertFalse(relink())
+        self.e.restart()
+        self.assertEqual(self.e.call('list')['torrents'][key]['savePath'], str(new))
+        self.assertEqual(original.read_bytes(), b'olddata')
+        self.assertEqual(target.read_bytes(), b'fixture')
+
+    def test_undo_cannot_replace_readded_torrent(self):
+        key = self.e.add(42)['id']
+        token = 'b' * 36
+        self.assertEqual(self.e.call('remove', ids=[key], undoToken=token)['undoToken'], token)
+        self.assertEqual(self.e.add(42)['id'], key)
+        self.assertFalse(self.e.call('undo_remove', undoToken=token)['ok'])
+        self.assertEqual(self.e.ids(), {key})
+
+    def test_undo_keeps_files_and_restores_paused(self):
+        token = 'a' * 36
+        payload = self.e.root / 'downloads/test.bin'
+        payload.write_bytes(b'fixture')
+        info = (b'd4:infod6:lengthi7e4:name8:test.bin12:piece lengthi16384e6:pieces20:'
+                + hashlib.sha1(payload.read_bytes()).digest() + b'ee')
+        key = self.e.call('add', torrent=base64.b64encode(info).decode(),
+                          options={'stopped': True, 'category': 'work'})['id']
+        self.e.call('start', ids=[key])
+        for _ in range(50):
+            if self.e.call('list')['torrents'][key]['progress'] == 1:
+                break
+            time.sleep(.1)
+        else:
+            self.fail('Existing fixture never verified')
+        result = self.e.call('remove', ids=[key], undoToken=token)
+        self.assertEqual(result['undoToken'], token)
+        self.assertEqual(self.e.ids(), set())
+        self.assertFalse(self.e.call('undo_remove', undoToken='bad')['ok'])
+        payload.write_bytes(b'changed')
+        self.assertTrue(self.e.call('undo_remove', undoToken=token)['ok'])
+        self.assertFalse(self.e.call('undo_remove', undoToken=token)['ok'])
+        self.e.restart()
+        row = self.e.call('list')['torrents'][key]
+        self.assertEqual(row['category'], 'work')
+        self.assertEqual(row['status'], 'stopped')
+        self.assertEqual(payload.read_bytes(), b'changed')
+        self.e.call('start', ids=[key])
+        for _ in range(50):
+            row = self.e.call('list')['torrents'][key]
+            if row['status'] in ('downloading', 'stalled'):
+                break
+            time.sleep(.1)
+        else:
+            self.fail(str(row))
+        self.assertEqual(row['progress'], 0)
+        result = self.e.call('remove', ids=[key], deleteFiles=True, undoToken=token)
+        self.assertNotIn('undoToken', result)
+        self.assertFalse(self.e.call('undo_remove', undoToken=token)['ok'])
+
     def test_delete_payload_only_after_persistent_removal(self):
         root = self.e.root / 'downloads'
         payload = root / 'test.bin'

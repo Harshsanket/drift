@@ -260,11 +260,11 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Share a download queue across torrents and direct files.
-- Set upload and download limits for torrent peers by adapter. Save HTTP network selections and daily budgets separately.
-- Recover peer discovery after network changes and distinguish skipped tracker routes from failures.
-- Import URL batches, retry failed files and replace expired links with identity checks.
-- Temporarily apply alternative speed limits for 15, 30 or 60 minutes.
+- Undo a single torrent removal when files were kept, or relink moved files.
+- Check SHA-256 digests locally and opt in to download history.
+- Organize torrents with smart folders, automatic tags and reviewed speed and seeding changes.
+- Use power profiles, Finder actions and the command palette (Shift-Command-K).
+- Restore temporary speed limits on time when Drift is busy.
 
 ## Install
 
@@ -292,7 +292,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds a shared download queue, per-network limits, improved peer recovery, batch imports and temporary speed limits.]]></description>
+      <description><![CDATA[Drift $VERSION adds torrent recovery, SHA-256 checks, optional history, smart folders, power profiles and a command palette.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

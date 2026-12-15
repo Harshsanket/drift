@@ -68,6 +68,19 @@ struct TorrentListView: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) {
+            if model.removalToken != nil && model.isConnected {
+                HStack(spacing: 12) {
+                    Text("Torrent removed. Files kept.")
+                    Button("Undo", action: model.undoRemoval)
+                        .help("Restore paused and check files on resume")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, dockClearance + 12)
+            }
+        }
         .alert(
             model.pendingRemovalDeletesFiles ? "Delete Files?" : "Remove Torrent?",
             isPresented: Binding(
@@ -520,6 +533,14 @@ private struct TorrentRowMenu: View {
         }
         Divider()
 
+        if targets.count == 1 {
+            Button("Show Download Folder in Finder") { LibraryActions.reveal(torrent) }
+            Button("Copy Download Folder Path") { LibraryActions.copy(torrent.savePath) }
+            Button("Relink Existing Files…") { model.relink(torrent) }
+                .disabled(torrent.status != .stopped && torrent.status != .error)
+                .help("Stop the torrent before relinking")
+            Divider()
+        }
         Button {
             model.startTorrents(targets)
         } label: {

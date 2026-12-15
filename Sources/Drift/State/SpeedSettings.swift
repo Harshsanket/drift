@@ -84,12 +84,16 @@ final class SpeedSettings {
     private(set) var temporaryUntil: Date?
     func temporaryAlternative(seconds: Int, sync: @escaping @MainActor () -> Void) {
         timer?.cancel()
+        // Start the interval at the user's action, even if the main actor
+        // is busy rendering a large library before the task starts.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(max(0, seconds)))
         temporaryUntil = seconds > 0 ? Date().addingTimeInterval(Double(seconds)) : nil
         sync()
         guard seconds > 0 else { return }
         timer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(seconds), clock: .continuous) } catch { return }
-            self?.temporaryUntil = nil
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.temporaryUntil = nil
             sync()
         }
     }

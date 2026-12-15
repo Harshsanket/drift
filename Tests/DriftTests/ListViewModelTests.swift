@@ -83,8 +83,33 @@ private final class StubEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    func remove(ids: [String], deleteFiles: Bool) {
+    func addTags(ids: [String], tags: [String]) {
+        lock.withLock {
+            for i in store.indices where ids.contains(store[i].id) { store[i].tags += tags }
+        }
+    }
+
+    func setTorrentLimits(ids: [String], downloadBytesPerSec: Int, uploadBytesPerSec: Int) {
+        lock.withLock {
+            for i in store.indices where ids.contains(store[i].id) {
+                store[i].downloadLimit = downloadBytesPerSec
+                store[i].uploadLimit = uploadBytesPerSec
+            }
+        }
+    }
+
+    func setSuperSeeding(ids: [String], enabled: Bool) {
+        lock.withLock {
+            for i in store.indices where ids.contains(store[i].id) { store[i].superSeeding = enabled }
+        }
+    }
+
+    func undoRemoval(token: String) {}
+    func remove(ids: [String], deleteFiles: Bool, onUndo: @escaping @MainActor @Sendable (String) -> Void) {
         lock.withLock { store.removeAll { ids.contains($0.id) } }
+        if !deleteFiles && ids.count == 1 {
+            Task { @MainActor in onUndo("test-token") }
+        }
     }
 }
 
@@ -127,6 +152,39 @@ private func connectedModel() -> ListViewModel {
 @MainActor
 @Suite("ListViewModel")
 struct ListViewModelTests {
+    @Test func recoveryRuleOnlyChangesMatchesAndKeepsUploadCaps() {
+        var rows = stubTorrents
+        rows[0].uploadLimit = 999
+        rows[1].uploadLimit = 123
+        rows[1].tags = ["images"]
+        let engine = StubEngine(rows)
+        let model = ListViewModel(engine: engine, connectionState: .connected(version: "test"), completionMonitor: nil)
+        let rule = SmartFolder(name: "Images", contains: "desktop", addTag: "images", limit: 42, superSeed: true)
+        model.applyFolder(rule, to: rows)
+        let result = engine.loadTorrents()
+        #expect(result[0].tags == ["images"])
+        #expect(result[0].downloadLimit == 42 * 1024)
+        #expect(result[0].uploadLimit == 999)
+        #expect(result[0].superSeeding)
+        #expect(result.dropFirst() == rows.dropFirst())
+    }
+
+    @Test func undoIsSingleUseAndInvalidatedByDeletion() async {
+        let model = connectedModel()
+        model.pendingRemoval = ["a"]
+        model.confirmRemoval()
+        for _ in 0..<100 where model.removalToken == nil { await Task.yield() }
+        #expect(model.removalToken == "test-token")
+        model.undoRemoval()
+        #expect(model.removalToken == nil)
+        model.pendingRemoval = ["b"]
+        model.confirmRemoval()
+        model.pendingRemoval = ["c"]
+        model.confirmRemoval(deleteFiles: true)
+        await Task.yield()
+        #expect(model.removalToken == nil)
+    }
+
     @Test func detailsRequireASelectedTorrent() {
         let model = connectedModel()
         model.openDetails()

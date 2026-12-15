@@ -704,6 +704,12 @@ final class DirectDownload {
         let complete = state.withLock { $0.sidecar.isComplete }
         if complete {
             status = .done
+            TransferLibrary.shared.record(fileName)
+            let key = "direct:" + id
+            let schedule = TorrentScheduleStore.shared.schedule(for: key)
+            if AppSettings.shared.completionNotifications || (schedule.enabled && schedule.notifyOnCompletion) {
+                CompletionMonitor.shared.sendCompletion(id: key, name: fileName)
+            }
             phase = "complete"
             let sidecar = state.withLock { $0.sidecar }
             DownloadSidecar.forget(id: sidecar.id)

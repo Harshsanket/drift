@@ -1,6 +1,6 @@
 # Drift release roadmap
 
-**3.2.1 shipped. The next patch is 3.2.2.** Start with network accounting because both cellular budgets and torrent routing depend on knowing which connection carried the bytes. Work through each release in order and run the checks below between stages. Minor updates increment the patch number. Reserve a 0.1 bump for major updates. Later stage numbers are provisional.
+**3.2.3 covers recovery and organization.** Minor updates increment the patch number. Reserve a 0.1 bump for major updates. Later stage numbers are provisional.
 
 ## 3.2.1 · Released December 13, 2026 · Build 321
 
@@ -15,9 +15,9 @@
 
 Six Debian torrent trials showed simultaneous peer downloads on both interfaces. Results depend on the swarm. Closed-lid tests passed on the tested Mac. Recheck the private lid-control API on new macOS versions and hardware.
 
-## 3.2.2 · Network controls, torrent routing and download workflows
+## 3.2.2 · Released December 14, 2026 · Build 322
 
-Release candidate checks and limitations are recorded in the [3.2.2 test report](RELEASE-3.2.2-QA.md).
+The following were planning targets. See the [release](https://github.com/Harshsanket/drift/releases/tag/v3.2.2) for shipped features. Checks and limitations are recorded in the [3.2.2 test report](RELEASE-3.2.2-QA.md).
 
 ### 1. Measure usage and enforce network controls first
 
@@ -39,7 +39,9 @@ Release candidate checks and limitations are recorded in the [3.2.2 test report]
 - Let users replace expired URLs. Resume only when a strong validator or trusted digest establishes file identity. Otherwise offer a clean restart.
 - Test mixed queues, cancellation, changed content, relaunch and expired timers. Verify final hashes and ensure retries never duplicate files.
 
-## 3.4 · Recovery and organization
+## 3.2.3 · Recovery and organization · December 15, 2026 · Build 323
+
+See the [development checks and remaining release tests](RELEASE-3.2.3-QA.md).
 
 1. Start with undo for removal that kept files, checksum verification and relinking moved files. Verify data before resuming. Add optional local history with retention and deletion controls.
 2. Add smart folders and tag rules for destination, speed and seeding. Preview affected transfers and resolve conflicting rules before applying changes.

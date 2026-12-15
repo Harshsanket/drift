@@ -10,6 +10,8 @@
 #include <libtorrent/torrent_status.hpp>
 
 #include <chrono>
+#include <optional>
+#include <libtorrent/add_torrent_params.hpp>
 #include <set>
 #include <cstdint>
 #include <functional>
@@ -175,6 +177,15 @@ class Engine {
     std::string finalSavePath;
     bool autoRechecked = false;
   };
+
+  struct Removal {
+    std::string id, token;
+    lt::add_torrent_params params;
+    TorrentMeta meta;
+    std::chrono::steady_clock::time_point expires;
+  };
+  std::optional<Removal> removal_;
+  boost::json::object undoRemoval(boost::json::object const& request);
 
   struct SessionStatsSnapshot {
     std::int64_t netSentPayload = 0;

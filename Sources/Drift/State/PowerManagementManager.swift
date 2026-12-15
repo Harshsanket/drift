@@ -272,9 +272,27 @@ final class PowerManagementManager {
 
     private static func isOnBatteryPower() -> Bool {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sourceType = IOPSGetProvidingPowerSourceType(info)?.takeRetainedValue() as String? else {
+              let sourceType = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else {
             return false
         }
         return sourceType == kIOPSBatteryPowerValue
+    }
+}
+
+enum PowerProfile: String, CaseIterable {
+    case performance = "Full speed"
+    case balanced = "Balanced"
+    case saver = "Save battery"
+    case custom = "Custom"
+    var actions: (PowerSavingAction, PowerSavingAction)? {
+        switch self {
+        case .performance: (.off, .off)
+        case .balanced: (.throttle, .pause)
+        case .saver: (.pause, .pause)
+        case .custom: nil
+        }
+    }
+    static func current(_ battery: PowerSavingAction, _ low: PowerSavingAction) -> Self {
+        allCases.first { $0.actions?.0 == battery && $0.actions?.1 == low } ?? .custom
     }
 }

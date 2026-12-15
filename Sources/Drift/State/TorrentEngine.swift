@@ -10,7 +10,9 @@ protocol TorrentEngine: Sendable {
     func addTorrent(source: AddSource, options: AddOptions) -> TorrentSummary
     func start(ids: [String])
     func stop(ids: [String])
-    func remove(ids: [String], deleteFiles: Bool)
+    func remove(ids: [String], deleteFiles: Bool, onUndo: @escaping @MainActor @Sendable (String) -> Void)
+
+    func undoRemoval(token: String)
 
     // Lifecycle (A1)
     func forceStart(ids: [String])

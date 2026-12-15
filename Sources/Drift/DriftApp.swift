@@ -8,6 +8,7 @@ struct DriftApp: App {
     @State private var model: ListViewModel
 
     init() {
+        CompletionMonitor.shared.install()
         LaunchPresentation.shared.presentOnLaunch()
         DriftTelemetry.shared.start()
         if LaunchPresentation.shared.didUpdate {
@@ -101,6 +102,10 @@ private struct DriftCommands: Commands {
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
+            Button("Command Palette…") {
+                WindowOpener.openMain?()
+                model.libraryTool = .commands
+            }.keyboardShortcut("k", modifiers: [.command, .shift])
             Button("Add Torrent…") {
                 if let openQuickAdd = WindowOpener.openQuickAdd {
                     openQuickAdd()
@@ -190,7 +195,6 @@ final class DriftAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let model { VerificationHooks.closedLidDownload(model: model, arguments: ProcessInfo.processInfo.arguments) }
-        CompletionMonitor.shared.install()
         if LaunchPresentation.shared.sheet != .welcome, AppSettings.shared.completionNotifications {
             CompletionMonitor.shared.requestPermission()
         }

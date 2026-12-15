@@ -7,6 +7,7 @@ The fixture and app use temporary state. Output evidence survives in --output.
 """
 import argparse
 import hashlib
+import itertools
 import http.server
 import json
 import os
@@ -59,6 +60,23 @@ class Origin(http.server.BaseHTTPRequestHandler):
 def lid_samples(text):
     pattern = r'\[lid-qa\] battery=(true|false) time=([\d.]+) bytes=(\d+) status=(\w+) closed=(true|false) protected=(true|false)'
     return [dict(battery=m[0]=='true',time=float(m[1]),bytes=int(m[2]),status=m[3],closed=m[4]=='true',protected=m[5]=='true') for m in re.findall(pattern,text)]
+
+def verify_closed_progress(samples):
+    # Check the entire closed interval, including power transitions. Comparing
+    # filtered AC timestamps across a battery interval creates a false gap.
+    intervals = [list(rows) for closed, rows in itertools.groupby(samples, key=lambda x: x['closed']) if closed]
+    assert intervals, 'lid did not close'
+    closed = max(intervals, key=len)
+    assert all(x['protected'] for x in closed), 'lost protection while closed'
+    assert all(b['time'] - a['time'] < 6 for a, b in zip(closed, closed[1:])), 'sampling gap while closed'
+    segments = [(battery, list(rows)) for battery, rows in itertools.groupby(closed, key=lambda x: x['battery'])]
+    for battery in (False, True):
+        rows = max((rows for mode, rows in segments if mode == battery), key=len, default=[])
+        assert len(rows) >= 20 and rows[-1]['time'] - rows[0]['time'] >= 20, f'need 20+ seconds closed on {"battery" if battery else "AC"}'
+        delta = rows[-1]['bytes'] - rows[0]['bytes']
+        assert delta > 0, 'no byte progress with lid closed'
+        print('battery=', battery, 'seconds=', rows[-1]['time'] - rows[0]['time'], 'bytes=', delta)
+
 
 with tempfile.TemporaryDirectory(prefix='drift-lid-qa-', dir='/private/tmp') as scratch, http.server.ThreadingHTTPServer(('127.0.0.1',0), Origin) as server:
     root = Path(scratch)
@@ -116,11 +134,7 @@ with tempfile.TemporaryDirectory(prefix='drift-lid-qa-', dir='/private/tmp') as 
                 assert '[power] lid recovery status=0' in text, 'helper crash recovery did not restore sleep'
                 assert 'protected=true' in text.split('[power] lid recovery status=0',1)[1], 'protection did not recover'
             if args.manual:
-                for battery in (False, True):
-                    closed=[x for x in samples if x['closed'] and x['protected'] and x['battery']==battery]
-                    assert len(closed)>=20 and closed[-1]['time']-closed[0]['time']>=20, f'need 20+ seconds closed on {"battery" if battery else "AC"}'
-                    assert closed[-1]['bytes']>closed[0]['bytes'], 'no byte progress with lid closed'
-                    assert max(b['time']-a['time'] for a,b in zip(closed,closed[1:]))<6, 'sampling gap while closed'
+                verify_closed_progress(samples)
                 print('PASS: real closed-lid progress on AC and battery, matching SHA-256.',flush=True)
             else: print('PASS: hidden-app transfer, live helper and matching SHA-256. Physical lid test still required.',flush=True)
             (args.output/'result.json').write_text(json.dumps(dict(physical=args.manual,samples=samples,sha256=hashlib.sha256(payload).hexdigest()),indent=2))
