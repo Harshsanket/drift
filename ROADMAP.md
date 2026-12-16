@@ -1,6 +1,6 @@
 # Drift release roadmap
 
-**3.2.4 covers the menu bar, torrent health, ETA and Spotlight.** Minor updates increment the patch number. Reserve a 0.1 bump for major updates. Later stage numbers are provisional.
+**3.2.5 focuses on performance and download diagnostics.** Minor updates increment the patch number. Reserve a 0.1 bump for major updates. Later stage numbers are provisional.
 
 ## 3.2.1 · Released December 13, 2026 · Build 321
 
@@ -47,13 +47,21 @@ See the [development checks and remaining release tests](RELEASE-3.2.3-QA.md).
 2. Add smart folders and tag rules for destination, speed and seeding. Preview affected transfers and resolve conflicting rules before applying changes.
 3. Add Finder actions, actionable notifications, battery-aware profiles and a command palette. Test external drive removal, interrupted moves, full disks, history deletion and searches across large libraries.
 
-## 3.2.4 · Menu bar, torrent health, ETA and Spotlight · Build 324 · Release candidate
+## 3.2.4 · Menu bar, torrent health, ETA and Spotlight · Build 324 · Released
 
 - The menu shows combined speeds, a minute of transfer history, upcoming starts, five direct downloads and up to eight incomplete torrents. Use the transfer submenus to pause or resume, or set Alt Speed for 15, 30 or 60 minutes.
 - Hover over the swarm icon or open General to see connected peers, visible copies and configured limits. Availability reflects the connected swarm and local pieces.
 - ETA uses a rolling speed estimate for direct downloads and torrents, including boosted torrent data. Check estimates after pauses, long stalls and changes in file selection.
 - Turn on Spotlight in Settings → Security, then select completed downloads individually with the magnifying glass in Downloads or Files. Drift creates local .driftlink shortcuts in ~/Drift Spotlight. Each contains only an identifier and reveals the validated original in Finder. Removing an entry leaves the file intact. Disabling integration clears Drift’s entries.
 - See [development checks](RELEASE-3.2.4-QA.md).
+
+## 3.2.5 · Performance and download intelligence · Build 325 · Release candidate
+
+- Protect productive peers and outstanding requests. Reduce new peer attempts when download limits, half-open connections or queued disk work indicate pressure.
+- Recover after path changes and wake without overriding network bindings, proxy policies or private tracker rules.
+- Explain likely transfer constraints in General and warn about estimated space shortfalls across concurrent downloads on the same volume.
+- Reuse library ordering for speed changes, bound cached detail tables and load saved transfers before reporting the engine ready.
+- See [measurements and remaining checks](RELEASE-3.2.5-QA.md).
 
 ## 3.5 · Advanced features
 

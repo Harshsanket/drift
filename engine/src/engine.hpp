@@ -263,7 +263,7 @@ class Engine {
   using Snapshot = std::vector<lt::torrent_status>;
   Snapshot snapshot() const;
   boost::json::object stats(Snapshot const& statuses);
-  boost::json::object summary(lt::torrent_status const& status) const;
+  boost::json::object summary(lt::torrent_status const& status, std::string const& hash) const;
   boost::json::object detailsFor(lt::torrent_handle const& handle) const;
   static boost::json::array peersFor(lt::torrent_handle const& handle);
 
@@ -326,6 +326,7 @@ class Engine {
   std::int64_t lastStatsPostedAt_ = 0;
   std::int64_t discoveryAnnounceUntil_ = 0;
   std::map<std::string, drift_discovery::Retry> discovery_;
+  drift_discovery::Pressure pressure_;
   unsigned networkGeneration_ = 0;
   std::int64_t discoveryRetryAt_ = 0;
   bool configDirty_ = false;

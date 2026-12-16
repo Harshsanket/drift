@@ -102,3 +102,39 @@ struct RollingETA {
         samples = next
     }
 }
+
+/// Evidence from the current snapshot. Avoid attributing an arbitrary low
+/// rate to the user's ISP or a single torrent on a shared disk.
+enum TransferConstraint: Equatable {
+    case storage(Int64), offline, diskQueue, torrentLimit, globalLimit, noPeers, missingPieces, waiting
+
+    @MainActor var message: String {
+        switch self {
+        case .storage(let bytes):
+            "Downloads on this volume may need another \(DesignSystem.Format.size(bytes)). Check free space or move a download."
+        case .offline: "No active network path. Check Wi-Fi or your VPN connection."
+        case .diskQueue: "Disk writes are backing up. Try pausing another transfer."
+        case .torrentLimit: "This torrent is near its download limit."
+        case .globalLimit: "Transfers are near the shared download limit. Check Speed settings."
+        case .noPeers: "No connected peers. Check tracker status and network settings."
+        case .missingPieces: "Connected peers are missing some pieces. Waiting for another source."
+        case .waiting: "Peers are connected but sending no data. Check file priorities."
+        }
+    }
+
+    static func detect(_ row: TorrentSummary, stats: EngineStatistics?, globalLimit: Int64,
+                       offline: Bool, shortfall: Int64?) -> Self? {
+        guard let health = row.swarmHealth else { return nil }
+        if let shortfall, shortfall > 0 { return .storage(shortfall) }
+        if offline && row.downloadSpeed == 0 { return .offline }
+        if let stats, stats.diskQueuedBytes >= 8 * 1024 * 1024 || stats.diskQueuedJobs >= 128 { return .diskQueue }
+        if row.downloadLimit > 0 && Double(row.downloadSpeed) >= 0.95 * Double(row.downloadLimit) { return .torrentLimit }
+        if globalLimit > 0, let stats, Double(stats.downloadSpeed) >= 0.95 * Double(globalLimit) { return .globalLimit }
+        if row.downloadSpeed == 0 {
+            if health == .searching { return .noPeers }
+            if health == .partial { return .missingPieces }
+            if row.status == .stalled && row.size > 0 { return .waiting }
+        }
+        return nil
+    }
+}

@@ -862,9 +862,17 @@ void Engine::tick() {
   if (now == lastStatsPostedAt_) return;
   session_->post_session_stats();
   lastStatsPostedAt_ = now;
+  std::int64_t payloadRate = 0;
+  for (auto const& status : statuses)
+    if (!(status.flags & lt::torrent_flags::paused)) payloadRate += status.download_payload_rate;
+  drift_discovery::attemptDivisor.store(pressure_.sample(payloadRate, config_.downloadLimit,
+      sessionStats_.peersHalfOpen, sessionStats_.diskQueuedBytes, sessionStats_.diskQueuedJobs,
+      config_.session.connectionsLimit));
   auto const generation = drift_discovery::networkChanges.load();
   if (generation != networkGeneration_) {
     networkGeneration_ = generation;
+    pressure_ = {};
+    drift_discovery::attemptDivisor.store(1);
     discoveryRetryAt_ = now + 8;
     discoveryAnnounceUntil_ = 0;
   }
@@ -979,7 +987,7 @@ void Engine::broadcastState(bool force, Snapshot const& statuses) {
   for (auto const& status : statuses) {
     auto const hash = torrentHash(status.handle);
     if (hash.empty()) continue;
-    auto object = summary(status);
+    auto object = summary(status, hash);
     auto it = lastSummary_.find(hash);
     if (force || it == lastSummary_.end() || it->second != object) {
       lastSummary_[hash] = object;
@@ -1006,9 +1014,9 @@ void Engine::broadcastState(bool force, Snapshot const& statuses) {
   emit_(std::move(event));
 }
 
-boost::json::object Engine::summary(lt::torrent_status const& status) const {
+boost::json::object Engine::summary(lt::torrent_status const& status, std::string const& hash) const {
   boost::json::object out;
-  auto const hash = torrentHash(status.handle);
+  out.reserve(30);
   out["id"] = hash;
   auto metaIt = meta_.find(hash);
   out["name"] = (metaIt != meta_.end() && !metaIt->second.displayName.empty())
@@ -1356,7 +1364,7 @@ boost::json::object Engine::add(boost::json::object const& request) {
   // after a dependent command (e.g. starting a boost).
   if (emit_) {
     auto const status = find(hash).status();
-    auto row = summary(status);
+    auto row = summary(status, hash);
     lastSummary_[hash] = row;
     boost::json::object changes;
     changes[hash] = std::move(row);
@@ -1536,9 +1544,10 @@ boost::json::object Engine::coordinateQueue(boost::json::object const& request) 
 boost::json::object Engine::list() {
   boost::json::object torrents;
   auto const statuses = snapshot();
+  torrents.reserve(statuses.size());
   for (auto const& status : statuses) {
     auto const hash = torrentHash(status.handle);
-    if (!hash.empty()) torrents[hash] = summary(status);
+    if (!hash.empty()) torrents[hash] = summary(status, hash);
   }
   boost::json::object out;
   out["op"] = "list";
@@ -2689,6 +2698,10 @@ boost::json::object Engine::handle(boost::json::object const& request) {
     if (name == "add_trackers") return addTrackers(request);
     if (name == "edit_tracker") return editTracker(request);
     if (name == "remove_trackers") return removeTrackers(request);
+    if (name == "network_changed") {
+      ++drift_discovery::networkChanges;
+      return {{"op", "network_changed"}, {"ok", true}};
+    }
     if (name == "reannounce") return reannounce(request);
     if (name == "add_web_seeds") return addWebSeeds(request);
     if (name == "edit_web_seed") return editWebSeed(request);

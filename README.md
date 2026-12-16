@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.2.4](https://img.shields.io/badge/version-3.2.4-blue)
+![Version 3.2.5](https://img.shields.io/badge/version-3.2.5-blue)
 
 ## Screenshots
 
@@ -22,13 +22,21 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.2.4** (build 324) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.2.5** (build 325) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
-[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.2.4/Drift-3.2.4-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.2.4/Drift-3.2.4-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.2.4)
+[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.2.5/Drift-3.2.5-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.2.5/Drift-3.2.5-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.2.5)
 
-Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.2.4-QA.md) for test results and limitations.
+Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.2.5-QA.md) for test results and limitations.
 
-## What’s new in 3.2.4
+## What’s new in 3.2.5
+
+- **See what’s slowing a torrent down.** Open General to check for missing pieces, unavailable peers, a connection interruption, queued disk writes or an active speed limit.
+- **Plan for disk space.** Drift estimates how much space active downloads on the same volume may need. A forecast is advisory. Drift pauses torrent writes when the immediate space check fails.
+- **Recover after interruptions.** Drift groups repeated network and wake events, retries stalled public torrent discovery and allows more time for interrupted direct downloads to reconnect.
+- **Keep productive peers.** Drift protects recent contributors and pending transfers while adjusting new connection attempts under load. Your configured limits still apply.
+- **Browse large libraries more smoothly.** Speed updates reuse the existing sort order. Drift bounds cached file and peer tables and loads saved transfers before reporting the engine ready.
+
+## Menu bar, torrent health and Spotlight in 3.2.4
 
 - **Control transfers from the menu bar.** Check combined speeds, the last minute of activity and the next scheduled start. Pause or resume individual transfers and apply Alt Speed for 15, 30 or 60 minutes. The menu shows up to five direct downloads and eight incomplete torrents.
 - **Check torrent health.** Hover over the swarm icon or open General to see connected peers, visible copies and speed limits. Partial availability means the currently visible swarm is missing some pieces.
@@ -254,8 +262,8 @@ Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
 ./Scripts/package-dmg.sh
-# → dist/Drift-3.2.4-arm64.dmg
-# → dist/Drift-3.2.4-arm64.zip
+# → dist/Drift-3.2.5-arm64.dmg
+# → dist/Drift-3.2.5-arm64.zip
 # → dist/appcast.xml + release notes + SHA-256 files
 ```
 

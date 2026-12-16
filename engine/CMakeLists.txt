@@ -60,6 +60,8 @@ function(drift_hook source anchor replacement)
   string(REPLACE "${anchor}" "${replacement}" patched "${${source}}")
   set(${source} "${patched}" PARENT_SCOPE)
 endfunction()
+drift_hook(session_code "int max_connections = m_settings.get_int(settings_pack::connection_speed);"
+  "int max_connections = drift_discovery::dialBudget(m_settings.get_int(settings_pack::connection_speed), drift_discovery::attemptDivisor.load(), num_connections(), m_settings.get_int(settings_pack::connections_limit));")
 set(idle_source "${CMAKE_CURRENT_SOURCE_DIR}/src/idle_peers.inc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${idle_source}")
 file(READ "${idle_source}" idle_code)

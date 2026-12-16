@@ -794,11 +794,28 @@ final class DirectDownload {
                     _ = state.withLock { $0.claimed.remove(chunk.index) }
                     budget.update(backPressure: true)
                     retries[chunk.index, default: 0] += 1
-                    guard retries[chunk.index, default: 0] < 3, !(error is DownloadError) else { throw error }
-                    try await Task.sleep(for: .milliseconds(500 * retries[chunk.index, default: 1]))
+                    let attempt = retries[chunk.index, default: 1]
+                    guard let delay = Self.retryDelay(error, attempt: attempt) else { throw error }
+                    phase = "Retrying connection…"
+                    try await Task.sleep(for: delay)
                 }
             }
         }
+    }
+
+    nonisolated static func retryDelay(_ error: Error, attempt: Int) -> Duration? {
+        guard attempt > 0, !(error is DownloadError), !(error is TunnelProxy.RouteError),
+              !(error is CancellationError) else { return nil }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost:
+                // Allow a route to settle. Keep retrying the same validated range.
+                return attempt <= 5 ? .milliseconds(500 << (attempt - 1)) : nil
+            case .cancelled, .serverCertificateUntrusted, .secureConnectionFailed: return nil
+            default: break
+            }
+        }
+        return attempt < 3 ? .milliseconds(500 * attempt) : nil
     }
 
     private func takeNext() -> DownloadSidecar.Chunk? {

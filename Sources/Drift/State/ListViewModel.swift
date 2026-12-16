@@ -174,7 +174,11 @@ final class ListViewModel {
     var showBoostSheet = false
     var boostTarget: TorrentSummary?
     var boostMirrorText = ""
+    private(set) var storageShortfalls: [String:Int64] = [:]
+    @ObservationIgnored private var checkingCapacity = false
     @ObservationIgnored private var lastCapacityCheck = Date.distantPast
+    private(set) var pathOffline = false
+    @ObservationIgnored private var recoveryClock: Task<Void, Never>?
     @ObservationIgnored private var scheduleClock: Task<Void, Never>?
     var scheduleControlsTargets: [String] = []
     /// Sources handed over from the OS (magnet URLs, dropped .torrent files)
@@ -250,6 +254,11 @@ final class ListViewModel {
         refresh()
     }
 
+    deinit {
+        recoveryClock?.cancel()
+        scheduleClock?.cancel()
+    }
+
     /// The supervisor owns reconnects. This wires callbacks and surfaces the first failure.
     func connectEngine() async {
         // A paused engine may deliver no deltas at a scheduled boundary.
@@ -268,6 +277,13 @@ final class ListViewModel {
         connectionState = .connecting
         let embedded = EmbeddedEngine.shared
         engine = embedded
+        recoveryClock?.cancel()
+        recoveryClock = Task { [weak self, weak embedded] in
+            let recovery = TransferRecovery(changed: { [weak self] available in
+                self?.pathOffline = !available
+            }, retry: { [weak embedded] in await embedded?.networkChanged() })
+            await recovery.monitor()
+        }
         embedded.onUpdate = { [weak self] in self?.refresh() }
         embedded.onCommandError = { [weak self] message in
             self?.pendingAddSelection = nil
@@ -423,7 +439,7 @@ final class ListViewModel {
         guard let engine else { return nil }
         scheduleDetailsFetch(for: id)
         let details = engine.loadDetails(for: id)
-        detailsCache[id] = details
+        cacheDetails(details, id: id)
         return details
     }
 
@@ -431,8 +447,16 @@ final class ListViewModel {
         guard let engine else { return [] }
         let details = await engine.fetchDetails(for: id)
         guard !Task.isCancelled, torrents.contains(where: { $0.id == id }) else { return [] }
-        detailsCache[id] = details
+        cacheDetails(details, id: id)
         return details.files
+    }
+
+    private func cacheDetails(_ details: TorrentDetails, id: String) {
+        if detailsCache.count >= 12, detailsCache[id] == nil,
+           let victim = detailsCache.keys.first(where: { $0 != selectedIDs.first }) {
+            detailsCache.removeValue(forKey: victim)
+        }
+        if detailsCache[id] != details { detailsCache[id] = details }
     }
 
     private func scheduleDetailsRefresh() {
@@ -447,7 +471,10 @@ final class ListViewModel {
             let fetched = await engine.fetchDetails(for: id)
             detailsFetching = false
             if selectedIDs.contains(id) || detailsCache[id] != nil {
-                detailsCache[id] = fetched
+                cacheDetails(fetched, id: id)
+            }
+            if let selection = selectedIDs.first, selection != id, windowVisible, !detailsCollapsed {
+                scheduleDetailsFetch(for: selection)
             }
             if !probedCommentHashes.contains(id) {
                 let candidates = TorrentMirrorDiscovery.candidateWebSeeds(
@@ -512,15 +539,20 @@ final class ListViewModel {
     }
 
     func count(for filter: StatusFilter) -> Int {
-        torrents.filter { filter.matches($0) }.count
+        torrents.count { filter.matches($0) }
     }
 
     /// Display name for a transient activity chip: the torrent currently in
     /// that state, collapsed with "+N" when several share the state at once.
     func leadingName(for status: TorrentStatus) -> String? {
-        let names = torrents.filter { $0.status == status }.map(\.name)
-        guard let first = names.first else { return nil }
-        return names.count > 1 ? "\(first) +\(names.count - 1)" : first
+        var first: String?
+        var count = 0
+        for row in torrents where row.status == status {
+            if first == nil { first = row.name }
+            count += 1
+        }
+        guard let first else { return nil }
+        return count > 1 ? "\(first) +\(count - 1)" : first
     }
 
     func evaluateDownloadSchedules() {
@@ -530,6 +562,32 @@ final class ListViewModel {
             stop: { [weak self] ids in self?.stopTorrents(ids) },
             downloads: DownloadCenter.shared.downloads
         )
+    }
+
+    private func checkCapacity(direct: [String:Int64]) {
+        let rows = torrents.filter { ($0.status == .downloading || $0.status == .stalled) && $0.remainingBytes > 0 }
+        guard !rows.isEmpty else {
+            if !storageShortfalls.isEmpty { storageShortfalls = [:] }
+            return
+        }
+        checkingCapacity = true
+        let work = Task.detached(priority: .utility) { DownloadCapacity.assess(rows, direct: direct) }
+        Task { [weak self] in
+            let report = await work.value
+            guard let self else { return }
+            checkingCapacity = false
+            guard isConnected else { return }
+            if storageShortfalls != report.shortfalls { storageShortfalls = report.shortfalls }
+            guard !report.endangered.isEmpty else { return }
+            let paths = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.savePath) })
+            let unsafe = torrents.filter {
+                report.endangered.contains($0.id) && $0.status == .downloading && paths[$0.id] == $0.savePath
+            }.map(\.id)
+            if !unsafe.isEmpty {
+                stopTorrents(unsafe)
+                commandError = "Paused \(unsafe.count) transfer(s) due to low disk space. Free space or move the downloads, then resume."
+            }
+        }
     }
 
     func refresh() {
@@ -544,7 +602,7 @@ final class ListViewModel {
             }
             updated[index].includeBoostRate(Int64(boost.liveSpeedBps))
         }
-        estimates.update(&updated)
+        if !updated.isEmpty || !torrents.isEmpty { estimates.update(&updated) }
         if updated != torrents { torrents = updated }
         if let embedded = engine as? EmbeddedEngine {
             PowerManagementManager.shared.synchronizeActivity()
@@ -571,18 +629,14 @@ final class ListViewModel {
             synchronizeSpeedLimits()
         }
         if isConnected {
-            if Date().timeIntervalSince(lastCapacityCheck) > 5 {
+            if !checkingCapacity && Date().timeIntervalSince(lastCapacityCheck) > 5 {
                 lastCapacityCheck = .now
                 var direct: [String:Int64] = [:]
                 for item in DownloadCenter.shared.downloads where item.status == .running {
                     let sum = direct[item.destination, default: 0].addingReportingOverflow(max(0, item.totalBytes - item.writtenBytes))
                     direct[item.destination] = sum.overflow ? .max : sum.partialValue
                 }
-                let unsafe = DownloadCapacity.endangered(torrents, direct: direct)
-                if !unsafe.isEmpty {
-                    stopTorrents(unsafe)
-                    commandError = "Paused \(unsafe.count) transfer(s) due to low disk space. Free space or move the downloads, then resume."
-                }
+                checkCapacity(direct: direct)
             }
             if !awaitingMetadata.isEmpty {
                 awaitingMetadata.formIntersection(torrents.map(\.id))

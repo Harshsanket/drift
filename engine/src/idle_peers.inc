@@ -14,10 +14,13 @@
             for (auto* p : t)
             {
                 if (p->is_connecting() || p->is_disconnecting() || p->is_seed()) continue;
+                if (drift_discovery::protectedPeer(total_seconds(now - p->last_received()),
+                        p->statistics().total_payload_download(), p->statistics().total_payload_upload())) continue;
                 if (!drift_discovery::replaceIdle(t.num_peers(), t.max_connections(),
                         m_settings.get_int(settings_pack::peer_turnover_cutoff), t.num_connect_candidates(),
                         total_seconds(now - p->connected_time()), p->statistics().download_payload_rate(),
-                        p->statistics().upload_payload_rate(), !p->download_queue().empty())) continue;
+                        p->statistics().upload_payload_rate(), !p->download_queue().empty() ||
+                        !p->request_queue().empty() || !p->upload_queue().empty())) continue;
                 if (!idle || p->last_received() < idle->last_received()) idle = p;
             }
             if (!idle) continue;

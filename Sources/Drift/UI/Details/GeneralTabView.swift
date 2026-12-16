@@ -4,6 +4,12 @@ import SwiftUI
 struct GeneralTabView: View {
     let torrent: TorrentSummary
     let general: GeneralInfo
+    var constraint: TransferConstraint? = nil
+
+    private var isStorageWarning: Bool {
+        if case .storage = constraint { return true }
+        return false
+    }
 
     var body: some View {
         ScrollView {
@@ -11,9 +17,19 @@ struct GeneralTabView: View {
                 progressStrip
                 if let health = torrent.swarmHealth {
                     Label {
-                        Text(torrent.swarmExplanation(globalLimit: SpeedSettings.shared.activeLimits?.download ?? 0))
+                        if let constraint {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(health.rawValue) · \(torrent.seeds) seeds · \(torrent.peers) peers total")
+                                Text(constraint.message)
+                                    .foregroundStyle(isStorageWarning ? Color.primary : Color.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else {
+                            Text(torrent.swarmExplanation(globalLimit: SpeedSettings.shared.activeLimits?.download ?? 0))
+                        }
                     } icon: {
-                        Image(systemName: health.symbol).foregroundStyle(health.tint)
+                        Image(systemName: isStorageWarning ? "exclamationmark.triangle.fill" : health.symbol)
+                            .foregroundStyle(isStorageWarning ? Color.orange : health.tint)
                     }
                         .font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)

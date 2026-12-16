@@ -14,32 +14,59 @@ enum DownloadCapacity {
         return true
     }
 
-    /// Resolve a volume once per destination. Use current free space, not
-    /// purgeable estimates. Only count peers that are actively downloading.
-    static func endangered(_ torrents: [TorrentSummary], direct: [String:Int64]) -> [String] {
+    struct Report: Sendable {
+        var endangered = Set<String>()
+        var shortfalls: [String:Int64] = [:]
+    }
+
+    static func volume(_ path: String) -> (String, Int64)? {
+        let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+        guard let values = try? url.resourceValues(forKeys: [.volumeURLKey, .volumeAvailableCapacityKey]),
+              let volume = values.volume, let free = values.volumeAvailableCapacity else { return nil }
+        return (volume.path, max(0, Int64(free)))
+    }
+
+    private static func sum(_ a: Int64, _ b: Int64) -> Int64 {
+        let result = a.addingReportingOverflow(b)
+        return result.overflow ? .max : result.partialValue
+    }
+
+    /// Forecast remaining writes per volume. Only the immediate write horizon
+    /// triggers a pause, since torrent files may already be preallocated.
+    static func assess(_ torrents: [TorrentSummary], direct: [String:Int64],
+                       resolve: (String) -> (String, Int64)? = volume) -> Report {
         var paths: [String:[String]] = [:]
-        var requirements = direct
-        for item in torrents where item.status == .downloading && item.remainingBytes > 0 && !item.savePath.isEmpty {
-            paths[item.savePath, default: []].append(item.id)
-            // Torrent data may already be preallocated. Reserve a short write
-            // horizon instead of counting the entire allocation twice.
+        var immediate = direct
+        var projected = direct
+        for item in torrents where (item.status == .downloading || item.status == .stalled)
+            && item.remainingBytes > 0 && !item.savePath.isEmpty {
+            let path = item.savePath
+            paths[path, default: []].append(item.id)
             let horizon = min(item.remainingBytes, min(512 * 1024 * 1024, max(0, item.downloadSpeed)) * 5)
-            let sum = requirements[item.savePath, default: 0].addingReportingOverflow(horizon)
-            requirements[item.savePath] = sum.overflow ? .max : sum.partialValue
+            immediate[path] = sum(immediate[path] ?? 0, horizon)
+            projected[path] = sum(projected[path] ?? 0, item.remainingBytes)
         }
-        guard !paths.isEmpty else { return [] }
+        guard !paths.isEmpty else { return Report() }
         var groups: [String:[String]] = [:]
         var capacities: [String:Int64] = [:]
-        for path in requirements.keys {
-            let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
-            guard let values = try? url.resourceValues(forKeys: [.volumeURLKey, .volumeAvailableCapacityKey]),
-                  let volume = values.volume, let free = values.volumeAvailableCapacity else { continue }
-            groups[volume.path, default: []].append(path)
-            capacities[volume.path] = Int64(free)
+        for path in projected.keys {
+            guard let (volume, free) = resolve(path) else { continue }
+            groups[volume, default: []].append(path)
+            capacities[volume] = min(capacities[volume] ?? .max, free)
         }
-        return groups.flatMap { volume, folders -> [String] in
-            guard !fits(free: capacities[volume] ?? 0, requests: folders.compactMap { requirements[$0] }) else { return [] }
-            return folders.flatMap { paths[$0] ?? [] }
+        var report = Report()
+        for (volume, folders) in groups {
+            let free = capacities[volume] ?? 0
+            let total = folders.compactMap { projected[$0] }.reduce(reserve, sum)
+            guard total > free else { continue }
+            let unsafe = !fits(free: free, requests: folders.compactMap { immediate[$0] })
+            for path in folders {
+                for id in paths[path] ?? [] {
+                    report.shortfalls[id] = total - free
+                    if unsafe { report.endangered.insert(id) }
+                }
+            }
         }
+        return report
     }
 }

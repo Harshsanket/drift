@@ -16,6 +16,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError,ConnectionResetError): pass
             return
         a,b=map(int,re.findall('[0-9]+',self.headers['Range']))
+        # Break the first range repeatedly, after HEAD succeeded.
+        if self.path == '/reconnect' and a == 0 and getattr(self.server, 'drops', 0) < 4:
+            self.server.drops = getattr(self.server, 'drops', 0) + 1
+            self.close_connection = True
+            return
         if self.path.startswith('/retry') and not hasattr(self.server,self.path):
             setattr(self.server,self.path,True)
             self.send_error(503)

@@ -260,10 +260,10 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- See combined speeds, recent activity and scheduled starts from the menu bar. Pause or resume downloads and set temporary speed limits.
-- Check swarm health and visible availability in the torrent list and General tab.
-- Get smoother time estimates for direct downloads and torrents.
-- Choose completed files to find in Spotlight. Enable this optional feature in Settings → Security.
+- Check the General tab for likely causes of slow transfers and estimated disk space shortages.
+- Recover from interrupted connections and wake events with fewer duplicate retries.
+- Preserve productive torrent peers and adjust new connection attempts under load.
+- Browse large libraries more smoothly and restore saved transfers at startup.
 
 ## Install
 
@@ -291,7 +291,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds menu bar transfer controls, torrent health, smoother time estimates and optional Spotlight indexing.]]></description>
+      <description><![CDATA[Drift $VERSION improves large library performance, peer selection and recovery after interruptions. Check General for transfer diagnostics and disk space warnings.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

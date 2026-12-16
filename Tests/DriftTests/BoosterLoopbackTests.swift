@@ -238,7 +238,7 @@ import Testing
     repeat {
         cycle += 1
         let retries = (0..<(stress ? 20 : 1)).map { "retry-\(cycle)-" + String($0) }
-        for mode in ["1","2","4","8","single","invalid","pause"] + retries {
+        for mode in ["1","2","4","8","single","invalid","pause"] + (cycle == 1 ? ["reconnect"] : []) + retries {
             let url = try #require(URL(string: "http://127.0.0.1:\(port)/\(mode)"))
             let transfer = DirectDownload(url: url, destination: directory.path, streams: Int(mode) ?? 8, allowCellular: false, slowModeMbps: nil)
             defer { try? FileManager.default.removeItem(at: directory.appendingPathComponent(mode)) }

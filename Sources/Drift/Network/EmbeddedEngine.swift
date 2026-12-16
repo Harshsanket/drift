@@ -61,6 +61,9 @@ struct EngineMessage: @unchecked Sendable {
 final class EmbeddedStore: @unchecked Sendable {
     private let lock = NSLock()
     private var torrentMap: [String: TorrentSummary] = [:]
+    // Speed-only deltas preserve the localized sort order.
+    private var orderedIDs: [String]?
+    private var orderLocale = ""
     private var detailMap: [String: TorrentDetails] = [:]
     private var categoryMap: [String: TorrentCategory] = [:]
     private var tagList: [String] = []
@@ -73,6 +76,7 @@ final class EmbeddedStore: @unchecked Sendable {
         stats: [String: Any]? = nil
     ) {
         var next: [String: TorrentSummary] = [:]
+        next.reserveCapacity(raw.count)
         for (id, value) in raw {
             guard let object = value as? [String: Any] else { continue }
             next[id] = Self.summary(id: id, object)
@@ -86,6 +90,8 @@ final class EmbeddedStore: @unchecked Sendable {
             )
         }
         lock.lock()
+        orderedIDs = nil
+        detailMap = detailMap.filter { next[$0.key] != nil }
         torrentMap = next
         if categories != nil { categoryMap = nextCategories }
         if let tags { tagList = tags }
@@ -97,10 +103,12 @@ final class EmbeddedStore: @unchecked Sendable {
         lock.lock()
         for (id, value) in raw {
             guard let object = value as? [String: Any] else { continue }
-            torrentMap[id] = Self.summary(id: id, object)
+            let row = Self.summary(id: id, object)
+            if torrentMap[id]?.name != row.name { orderedIDs = nil }
+            torrentMap[id] = row
         }
         for id in removed {
-            torrentMap.removeValue(forKey: id)
+            if torrentMap.removeValue(forKey: id) != nil { orderedIDs = nil }
             detailMap.removeValue(forKey: id)
         }
         if let stats { statsValue = Self.statistics(stats) }
@@ -132,10 +140,26 @@ final class EmbeddedStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    func hasActiveTransfers() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return torrentMap.values.contains {
+            $0.downloadSpeed > 0 || $0.uploadSpeed > 0 || $0.status == .downloading
+        }
+    }
+
     func summaries() -> [TorrentSummary] {
         lock.lock()
         defer { lock.unlock() }
-        return torrentMap.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let locale = Locale.current.identifier
+        if let orderedIDs, orderLocale == locale { return orderedIDs.compactMap { torrentMap[$0] } }
+        let rows = torrentMap.values.sorted {
+            let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+        orderedIDs = rows.map(\.id)
+        orderLocale = locale
+        return rows
     }
 
     func summary(_ id: String) -> TorrentSummary? {
@@ -147,7 +171,7 @@ final class EmbeddedStore: @unchecked Sendable {
     func remove(_ ids: [String]) {
         lock.lock()
         for id in ids {
-            torrentMap.removeValue(forKey: id)
+            if torrentMap.removeValue(forKey: id) != nil { orderedIDs = nil }
             detailMap.removeValue(forKey: id)
         }
         lock.unlock()
@@ -155,6 +179,10 @@ final class EmbeddedStore: @unchecked Sendable {
 
     func setDetails(_ details: TorrentDetails, for id: String) {
         lock.lock()
+        // A large files/peers table can occupy multiple megabytes.
+        if detailMap.count >= 12, detailMap[id] == nil, let victim = detailMap.keys.first {
+            detailMap.removeValue(forKey: victim)
+        }
         detailMap[id] = details
         lock.unlock()
     }
@@ -407,7 +435,7 @@ actor EmbeddedConnection {
     private var closeWaiters: [CheckedContinuation<Void, Never>] = []
     private var eventHandler: (@Sendable (EngineMessage) -> Void)?
     private var receiveTask: Task<Void, Never>?
-    private var lastInbound = Date()
+    private var lastInbound = SuspendingClock.now
 
     init(connection: NWConnection) {
         self.connection = connection
@@ -506,8 +534,9 @@ actor EmbeddedConnection {
         close(error: error)
     }
 
-    func secondsSinceInbound() -> TimeInterval {
-        Date().timeIntervalSince(lastInbound)
+    func heartbeatExpired() -> Bool {
+        // Sleep and wall-clock corrections must not expire a local socket.
+        lastInbound.duration(to: .now) > .seconds(20)
     }
 
     private func close(error: Error?) {
@@ -544,7 +573,7 @@ actor EmbeddedConnection {
                     throw EmbeddedEngineError.protocolError("invalid frame length \(length)")
                 }
                 let payload = try await receiveExactly(length)
-                lastInbound = Date()
+                lastInbound = SuspendingClock.now
                 guard let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
                     throw EmbeddedEngineError.protocolError("frame is not a JSON object")
                 }
@@ -812,6 +841,14 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
                 let libtorrent = hello.raw["libtorrent"] as? String ?? "unknown"
                 let engineVer = hello.raw["engineVersion"] as? String ?? "0.2.0"
                 let listenPort = (hello.raw["listenPort"] as? NSNumber)?.intValue ?? 0
+                // Publish readiness only once restored rows are available.
+                do {
+                    try await refresh(using: connection)
+                    try Task.checkCancellation()
+                } catch {
+                    await connection.close()
+                    throw error
+                }
                 backoff = 1
                 markConnected(
                     connection,
@@ -819,14 +856,13 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
                     libtorrent: libtorrent,
                     listenPort: listenPort
                 )
-                try await refresh(using: connection)
 
                 let heartbeat = Task { [weak self] in
                     while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 5_000_000_000)
-                        guard let self, let connection = self.currentConnection() else { return }
+                        do { try await Task.sleep(for: .seconds(5), clock: .suspending) } catch { return }
+                        guard let self, self.currentConnection() === connection else { return }
                         await connection.heartbeat()
-                        if await connection.secondsSinceInbound() > 20 {
+                        if await connection.heartbeatExpired() {
                             await connection.closeWithError(EmbeddedEngineError.timeout)
                             return
                         }
@@ -1076,6 +1112,13 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
 
     private func connectWithRetry() async throws -> EmbeddedConnection {
         var lastError: Error = EmbeddedEngineError.timeout
+        // Avoid starting a socket connection before the child has bound
+        // its path. NWConnection may otherwise wait a full second.
+        for _ in 0..<20 {
+            if FileManager.default.fileExists(atPath: socketPath) { break }
+            if isStopping() { throw EmbeddedEngineError.notRunning }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         for _ in 0..<30 {
             if isStopping() { throw EmbeddedEngineError.notRunning }
             do {
@@ -1236,11 +1279,7 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     }
 
     func transferActivity() -> Bool {
-        store.summaries().contains { summary in
-            summary.downloadSpeed > 0
-                || summary.uploadSpeed > 0
-                || summary.status == .downloading
-        }
+        store.hasActiveTransfers()
     }
 
     func engineStatistics() -> EngineStatistics? {
@@ -1562,6 +1601,12 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     func removeTrackers(id: String, urls: [String]) {
         guard !urls.isEmpty else { return }
         mutate(["op": "remove_trackers", "id": id, "urls": urls])
+    }
+
+    func networkChanged() async {
+        guard isConnected else { return }
+        // A reconnecting supervisor already starts fresh discovery.
+        _ = try? await request(["op": "network_changed"])
     }
 
     func reannounceTrackers(id: String) {

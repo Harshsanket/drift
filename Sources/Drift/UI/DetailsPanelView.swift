@@ -265,7 +265,10 @@ struct DetailsPanelView: View {
         switch model.selectedTab {
         case .general:
             if let torrent = model.selectedTorrent {
-                GeneralTabView(torrent: torrent, general: details.general)
+                GeneralTabView(torrent: torrent, general: details.general,
+                               constraint: TransferConstraint.detect(torrent, stats: model.statistics,
+                                   globalLimit: SpeedSettings.shared.activeLimits?.download ?? 0,
+                                   offline: model.pathOffline, shortfall: model.storageShortfalls[torrent.id]))
             } else {
                 DetailsEmptyState(title: "No torrent selected", systemImage: "cursor.arrow")
             }

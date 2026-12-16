@@ -243,13 +243,11 @@ final class EmbeddedEngineTests: XCTestCase {
         embedded = EmbeddedEngine(stateDir: dir, socketPath: socket, binaryURL: binary)
         engine = embedded
         _ = try await embedded.start()
-        let restored = try await waitUntil(timeout: 10) {
-            // Torrent events may arrive before the initial list populates the organizer cache.
-            guard let summary = embedded.loadTorrents().first(where: { $0.id == hash }) else { return false }
-            return summary.category == "Persisted" && summary.tags.contains("keep-me")
-                && embedded.categories().contains { $0.name == "Persisted" }
-        }
-        XCTAssertTrue(restored, "engine-owned category/tags did not survive restart")
+        // Ready means the initial list and its organizers have both arrived.
+        let restored = try XCTUnwrap(embedded.loadTorrents().first { $0.id == hash })
+        XCTAssertEqual(restored.category, "Persisted")
+        XCTAssertTrue(restored.tags.contains("keep-me"))
+        XCTAssertTrue(embedded.categories().contains { $0.name == "Persisted" })
         let bans = await embedded.bannedIPs()
         XCTAssertTrue(bans.contains("198.51.100.7"), "ban list did not survive restart")
 

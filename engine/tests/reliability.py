@@ -137,14 +137,15 @@ class Persistence(unittest.TestCase):
         self.assertEqual(row['status'], 'Skipped')
 
     def test_tracker_recovers_on_route_change(self):
-        seen = []
+        seen, private = [], []
         class LocalTracker(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
                 if 'event=stopped' not in self.path:
-                    seen.append(time.monotonic())
+                    requests = private if 'fixture=private' in self.path else seen
+                    requests.append(time.monotonic())
                 reply = b'd8:intervali600e12:min intervali1e5:peers0:e'
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(reply)))
@@ -176,6 +177,30 @@ class Persistence(unittest.TestCase):
         self.assertGreater(seen[-1], change + 3)
         self.assertLessEqual(len(seen), 5)
         self.assertEqual(self.e.call('details', id=result['id'])['torrent']['trackers'][0]['status'], 'Working')
+
+        # A route hint must not force extra announces for private torrents.
+        private_url = url + b'?fixture=private'
+        other = data.replace(b'fixture', b'private').replace(
+            str(len(url)).encode() + b':' + url, str(len(private_url)).encode() + b':' + private_url)
+        other = other[:-2] + b'7:privatei1eee'
+        protected = self.e.call('add', torrent=base64.b64encode(other).decode(), options={'stopped':False})
+        self.assertTrue(protected['ok'])
+        for _ in range(60):
+            if private: break
+            time.sleep(.1)
+        self.assertTrue(private, self.e.call("details", id=protected["id"])["torrent"]["trackers"])
+        initial = len(private)
+        for _ in range(int(os.environ.get('DRIFT_QA_ROUTE_CYCLES', '1'))):
+            change = time.monotonic()
+            start_count = len(seen)
+            for _ in range(5):
+                self.assertTrue(self.e.call('network_changed')['ok'])
+            for _ in range(120):
+                if seen[-1] > change + 3: break
+                time.sleep(.1)
+            self.assertGreater(seen[-1], change + 3)
+            self.assertEqual(len(seen), start_count + 1)
+            self.assertEqual(len(private), initial)
 
     def test_private_socket_and_safe_cleanup(self):
         path = Path(self.e.path)
