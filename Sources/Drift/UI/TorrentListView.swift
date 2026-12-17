@@ -569,6 +569,18 @@ private struct TorrentRowMenu: View {
         }
         .disabled(actionUnavailable(torrent.status == .stopped))
 
+        Menu("Seeding limit") {
+            ForEach(SeedPolicy.allCases, id: \.rawValue) { policy in
+                Button {
+                    EmbeddedEngine.shared.setSeedPolicy(policy, ids: targets)
+                } label: {
+                    if targets.count == 1 && torrent.seedPolicy == policy.rawValue {
+                        Label(policy.title, systemImage: "checkmark")
+                    } else { Text(policy.title) }
+                }
+            }
+        }.disabled(!model.isConnected)
+
         Button {
             model.requestRemoval(targets)
         } label: {

@@ -17,10 +17,11 @@ struct SidebarView: View {
                             model.activeFolder = folder.id
                         }
                     } label: {
-                        Label(folder.name, systemImage: model.activeFolder == folder.id ? "folder.fill" : "folder")
+                        Label { Text(folder.name).fontWeight(model.activeFolder == folder.id ? .bold : .regular) } icon: { Image(systemName: folder.filters.icon).foregroundStyle(folder.tint) }
                     }
                 }
                 Button { model.libraryTool = .folders } label: { Label("Smart Folders", systemImage: "folder.badge.gearshape") }
+                Button { model.libraryTool = .duplicates } label: { Label("Find Duplicates", systemImage: "square.on.square") }
                 Button { model.libraryTool = .history } label: { Label("History", systemImage: "clock.arrow.circlepath") }
                 Button { model.libraryTool = .verify } label: { Label("Verify File", systemImage: "checkmark.shield") }
             }

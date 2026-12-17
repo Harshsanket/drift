@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.2.5](https://img.shields.io/badge/version-3.2.5-blue)
+![Version 3.3.0](https://img.shields.io/badge/version-3.3.0-blue)
 
 ## Screenshots
 
@@ -22,13 +22,22 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.2.5** (build 325) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.3.0** (build 330) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
-[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.2.5/Drift-3.2.5-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.2.5/Drift-3.2.5-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.2.5)
+[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.3.0/Drift-3.3.0-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.3.0/Drift-3.3.0-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.3.0)
 
-Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.2.5-QA.md) for test results and limitations.
+Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.3.0-QA.md) for test results and limitations.
 
-## What’s new in 3.2.5
+## What’s new in 3.3.0
+
+- **Play while downloading.** Open a torrent’s Files tab and click the play icon beside a supported MP4, MOV, M4V, MP3, M4A, AAC or WAV file. Playback waits for verified pieces. Keep the transfer running to fetch missing data. Codec support depends on macOS.
+- **Organize with Smart Folders.** Start with a preset or combine all/any keywords, tag, status, size, age, tracker host and largest file type. Assign an icon and color. Choose a destination in Actions to route new downloads on add or move new matching torrents on completion.
+- **Keep files when cleaning up.** Optional cleanup removes stopped, completed matches from the library after 7, 30 or 90 days. It skips selected and scheduled torrents. Review the matches before enabling it.
+- **Find Duplicates** compares v1 piece hashes for equal-sized torrents with the same piece layout. Review the folders without deleting anything.
+- **Manage seeding and diagnose transfers.** Right-click a torrent for ratio, duration or unlimited seeding presets. Trackers shows the percentage of working observations while the tab is open. Peers shows active contributors, idle peers and the largest share of current download speed.
+- **Adapt to your network.** In Settings → Speed, choose automatic alternative limits for metered connections, Low Data Mode or either condition. Your regular profile returns when the condition clears.
+
+## Performance and recovery in 3.2.5
 
 - **See what’s slowing a torrent down.** Open General to check for missing pieces, unavailable peers, a connection interruption, queued disk writes or an active speed limit.
 - **Plan for disk space.** Drift estimates how much space active downloads on the same volume may need. A forecast is advisory. Drift pauses torrent writes when the immediate space check fails.
@@ -261,10 +270,10 @@ open .build/Drift.app
 Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
-./Scripts/package-dmg.sh
-# → dist/Drift-3.2.5-arm64.dmg
-# → dist/Drift-3.2.5-arm64.zip
-# → dist/appcast.xml + release notes + SHA-256 files
+DIST_DIR=dist/3.3.0 ./Scripts/package-dmg.sh
+# → dist/3.3.0/Drift-3.3.0-arm64.dmg
+# → dist/3.3.0/Drift-3.3.0-arm64.zip
+# → dist/3.3.0/appcast.xml + release notes + SHA-256 files
 ```
 
 Both packaging scripts use the bundled HTTPS relay. Set `DRIFT_TELEMETRY_URL` to override it or `DRIFT_SENTRY_DSN` to configure optional Sentry reporting.

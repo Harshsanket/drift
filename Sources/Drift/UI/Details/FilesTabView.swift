@@ -4,6 +4,7 @@ import SwiftUI
 struct FilesTabView: View {
     let rows: [FileRow]
     var root = ""
+    var torrentID = ""
     var onPriority: (FileRow, FilePriority) -> Void = { _, _ in }
 
     var body: some View {
@@ -13,6 +14,14 @@ struct FilesTabView: View {
             Table(rows) {
                 TableColumn("Name") { row in
                     HStack {
+                        if row.priority != .ignored && MediaPlayer.supports(row.name) && !torrentID.isEmpty {
+                            Button {
+                                if let index = rows.firstIndex(of: row) {
+                                    MediaPlayer.shared.open(id: torrentID, index: index, file: row)
+                                }
+                            } label: { Image(systemName: "play.circle") }
+                            .buttonStyle(.borderless).help("Play verified pieces").accessibilityLabel("Play " + row.name)
+                        }
                         if row.progress >= 1 { SpotlightButton(root: root, name: row.name, size: row.size) }
                         Text(row.name)
                         .help(row.name)

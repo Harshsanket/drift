@@ -298,6 +298,10 @@ void Engine::loadConfig() {
           firstLast && firstLast->is_bool()) {
         meta.firstLastPiecePriority = firstLast->as_bool();
       }
+      if (auto policy = m.if_contains("seedPolicy"); policy && policy->is_int64()
+          && policy->as_int64() >= -525600 && policy->as_int64() <= 100000)
+        meta.seedPolicy = static_cast<int>(policy->as_int64());
+      if (auto flag = m.if_contains("folderMove"); flag && flag->is_bool()) meta.folderMove = flag->as_bool();
       if (auto const* finalSave = m.if_contains("finalSavePath");
           finalSave && finalSave->is_string()) {
         meta.finalSavePath = finalSave->as_string().c_str();
@@ -342,6 +346,8 @@ bool Engine::saveConfig() const {
     if (!meta.category.empty()) entry["category"] = meta.category;
     if (!meta.displayName.empty()) entry["displayName"] = meta.displayName;
     if (meta.firstLastPiecePriority) entry["firstLastPiecePriority"] = true;
+    if (meta.seedPolicy) entry["seedPolicy"] = meta.seedPolicy;
+    if (meta.folderMove) entry["folderMove"] = true;
     if (!meta.finalSavePath.empty()) entry["finalSavePath"] = meta.finalSavePath;
     if (meta.autoRechecked) entry["autoRechecked"] = true;
     boost::json::array tags;
@@ -677,6 +683,7 @@ bool Engine::saveAllResume() {
 
 void Engine::saveResume(lt::torrent_handle const& handle) {
   if (!handle.is_valid() || !torrentIDs_.count(handle)) return;
+  if (playHandle_ == handle) restorePlayback();
   handle.save_resume_data(lt::torrent_handle::save_info_dict);
   ++pendingSaves_[handle];
 }
@@ -807,9 +814,16 @@ void Engine::popAlerts() {
           auto const st = finished->handle.status(lt::torrent_handle::query_save_path);
           if (st.save_path != metaIt->second.finalSavePath) {
             std::error_code ec;
-            fs::create_directories(metaIt->second.finalSavePath, ec);
-            finished->handle.move_storage(metaIt->second.finalSavePath);
+            if (metaIt->second.folderMove) {
+              if (fs::is_directory(metaIt->second.finalSavePath, ec))
+                finished->handle.move_storage(metaIt->second.finalSavePath, lt::move_flags_t::fail_if_exist);
+              else emitLog("Smart Folder destination unavailable");
+            } else {
+              fs::create_directories(metaIt->second.finalSavePath, ec);
+              finished->handle.move_storage(metaIt->second.finalSavePath);
+            }
           }
+          metaIt->second.folderMove = false;
           metaIt->second.finalSavePath.clear();
           configDirty_ = true;
         }
@@ -837,7 +851,10 @@ void Engine::popAlerts() {
   }
 }
 
+#include "playback.inc"
+
 void Engine::tick() {
+  if (!playToken_.empty() && std::chrono::steady_clock::now() >= playExpiry_) restorePlayback();
   if (removal_ && std::chrono::steady_clock::now() >= removal_->expires) removal_.reset();
   if (!session_) return;
   popAlerts();
@@ -973,6 +990,7 @@ Engine::Snapshot Engine::snapshot() const {
   // One call across the libtorrent thread boundary, including rate limits.
   return session_->get_torrent_status([](auto const&) { return true; },
       lt::torrent_handle::query_name | lt::torrent_handle::query_save_path
+      | lt::torrent_handle::query_torrent_file
       | lt::torrent_handle::query_distributed_copies
       | lt::torrent_handle::query_accurate_download_counters);
 }
@@ -1050,6 +1068,42 @@ boost::json::object Engine::summary(lt::torrent_status const& status, std::strin
   out["remainingBytes"] = remaining;
   out["uploaded"] = status.all_time_upload;
   out["savePath"] = status.save_path;
+  // Compute once per metadata lifetime, including multi-file torrents whose
+  // display name does not have an extension. Ignore padding and sidecars.
+  if (metaIt != meta_.end()) {
+    auto& ext = metaIt->second.primaryExtension;
+    if (!ext) {
+      if (auto info = status.torrent_file.lock()) {
+        auto const& layout = info->layout();
+        std::int64_t largest = 0;
+        ext.emplace();
+        for (auto i : layout.file_range()) {
+          if (layout.pad_file_at(i) || layout.file_size(i) <= largest) continue;
+          largest = layout.file_size(i);
+          auto const name = layout.file_name(i);
+          auto const dot = name.rfind('.');
+          ext->clear();
+          if (dot == std::string_view::npos || name.size() - dot > 12) continue;
+          for (unsigned char c : name.substr(dot + 1)) {
+            if (!std::isalnum(c) || c >= 128) { ext->clear(); break; }
+            ext->push_back(static_cast<char>(std::tolower(c)));
+          }
+        }
+      }
+    }
+    if (ext && !ext->empty()) out["primaryExtension"] = *ext;
+  }
+  // Only expose the authority, never a private announce path or passkey.
+  auto const& tracker = status.current_tracker;
+  if (auto scheme = tracker.find("://"); scheme != std::string::npos) {
+    auto host = tracker.substr(scheme + 3, tracker.find_first_of("/?#", scheme + 3) - (scheme + 3));
+    host.erase(0, host.rfind('@') + 1);
+    if (!host.empty() && host.front() == '[' && host.find(']') != std::string::npos)
+      out["trackerHost"] = host.substr(1, host.find(']') - 1);
+    else out["trackerHost"] = host.substr(0, host.find(':'));
+  }
+  if (metaIt != meta_.end() && metaIt->second.seedPolicy) out["seedPolicy"] = metaIt->second.seedPolicy;
+  if (status.completed_time > 0) out["completedOn"] = static_cast<std::int64_t>(status.completed_time);
   out["addedOn"] = static_cast<std::int64_t>(status.added_time);
   out["sequential"] = bool(status.flags & lt::torrent_flags::sequential_download);
   out["firstLastPiecePriority"] =
@@ -2142,6 +2196,18 @@ boost::json::object Engine::setFlags(boost::json::object const& request) {
   for (auto const& id : ids) {
     auto handle = find(id);
     if (!handle.is_valid()) continue;
+    if (auto policy = request.if_contains("seedPolicy"); policy && policy->is_int64()
+        && policy->as_int64() >= -525600 && policy->as_int64() <= 100000)
+      meta_[id].seedPolicy = static_cast<int>(policy->as_int64());
+    if (auto path = request.if_contains("folderOnFinish"); path && path->is_string()
+        && !handle.status().is_finished && meta_[id].finalSavePath.empty()) {
+      fs::path dest(path->as_string().c_str());
+      std::error_code ec;
+      if (dest.is_absolute() && fs::is_directory(dest, ec)) {
+        meta_[id].finalSavePath = dest.string();
+        meta_[id].folderMove = true;
+      }
+    }
     if (sequential && sequential->is_bool()) {
       if (sequential->as_bool()) handle.set_flags(lt::torrent_flags::sequential_download);
       else handle.unset_flags(lt::torrent_flags::sequential_download);
@@ -2246,7 +2312,13 @@ boost::json::object Engine::setLocation(boost::json::object const& request) {
   if (!location || !location->is_string()) return errorResponse("set_location", "missing location");
   for (auto const& id : idsFrom(request)) {
     auto handle = find(id);
-    if (handle.is_valid()) handle.move_storage(location->as_string().c_str());
+    if (!handle.is_valid()) continue;
+    if (meta_[id].folderMove) {
+      meta_[id].finalSavePath.clear();
+      meta_[id].folderMove = false;
+      configDirty_ = true;
+    }
+    handle.move_storage(location->as_string().c_str());
   }
   boost::json::object out;
   out["op"] = "set_location";
@@ -2286,6 +2358,7 @@ boost::json::object Engine::setFilePriority(boost::json::object const& request) 
   if (value == 0) converted = lt::dont_download;
   else if (value == 6) converted = lt::download_priority_t{6};
   else if (value == 7) converted = lt::download_priority_t{7};
+  if (playHandle_ == handle) restorePlayback();
   handle.file_priority(lt::file_index_t{static_cast<int>(index->as_int64())}, converted);
   saveResume(handle);
   boost::json::object out;
@@ -2608,6 +2681,7 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       if (!id || !id->is_string()) return errorResponse("export_torrent", "missing id");
       return exportTorrent(id->as_string().c_str());
     }
+    if (name == "playback") return playback(request);
     if (name == "piece_states") {
       auto const* id = request.if_contains("id");
       if (!id || !id->is_string()) return errorResponse("piece_states", "missing id");
@@ -2678,6 +2752,7 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       }
       if (!found) return errorResponse(name, "No matching files. Select the parent of the original download.");
       h.move_storage(root.string(), lt::move_flags_t::reset_save_path);
+      meta_[ids.front()].folderMove = false;
       meta_[ids.front()].finalSavePath.clear();
       configDirty_ = true;
       return {{"op","relink"},{"ok",true}};
@@ -2988,7 +3063,6 @@ void Engine::applyIncompleteExtension(lt::torrent_handle const& handle, bool add
 
 void Engine::enforceSeedingLimits(Snapshot const& statuses) {
   auto const& s = config_.session;
-  if (s.seedingRatioLimit < 0 && s.seedingTimeLimit < 0 && s.inactiveSeedingTimeLimit < 0) return;
 
   std::vector<std::string> toRemove;
   bool deleteFiles = (s.seedingLimitAction == "removeWithFiles");
@@ -2996,20 +3070,26 @@ void Engine::enforceSeedingLimits(Snapshot const& statuses) {
 
   for (auto const& status : statuses) {
     auto const& handle = status.handle;
+    if (!status.is_seeding || (status.flags & lt::torrent_flags::paused)) continue;
     auto const hash = torrentHash(handle);
-    if (hash.empty() || !status.is_seeding || (status.flags & lt::torrent_flags::paused)) continue;
+    if (hash.empty()) continue;
+    auto const it = meta_.find(hash);
+    auto const policy = it == meta_.end() ? 0 : it->second.seedPolicy;
+    if (policy == -1) continue;
+    double ratioLimit = policy == 0 ? s.seedingRatioLimit : (policy > 0 ? policy / 100.0 : -1);
+    int minuteLimit = policy == 0 ? s.seedingTimeLimit : (policy < -1 ? -policy : -1);
 
     bool exceeded = false;
-    if (s.seedingRatioLimit >= 0 && status.all_time_download > 0) {
+    if (ratioLimit >= 0 && status.all_time_download > 0) {
       double ratio = static_cast<double>(status.all_time_upload)
                      / static_cast<double>(status.all_time_download);
-      if (ratio >= s.seedingRatioLimit) exceeded = true;
+      if (ratio >= ratioLimit) exceeded = true;
     }
-    if (!exceeded && s.seedingTimeLimit >= 0) {
+    if (!exceeded && minuteLimit >= 0) {
       auto seedingSecs = static_cast<std::int64_t>(status.seeding_duration.count());
-      if (seedingSecs >= static_cast<std::int64_t>(s.seedingTimeLimit) * 60) exceeded = true;
+      if (seedingSecs >= static_cast<std::int64_t>(minuteLimit) * 60) exceeded = true;
     }
-    if (!exceeded && s.inactiveSeedingTimeLimit >= 0 && status.last_upload.time_since_epoch().count() > 0) {
+    if (!policy && !exceeded && s.inactiveSeedingTimeLimit >= 0 && status.last_upload.time_since_epoch().count() > 0) {
       auto idleSecs = std::chrono::duration_cast<std::chrono::seconds>(
                           lt::clock_type::now() - status.last_upload)
                           .count();
@@ -3017,7 +3097,7 @@ void Engine::enforceSeedingLimits(Snapshot const& statuses) {
     }
     if (!exceeded) continue;
 
-    if (removeTorrent) {
+    if (!policy && removeTorrent) {
       toRemove.push_back(hash);
     } else {
       handle.unset_flags(lt::torrent_flags::auto_managed);

@@ -118,8 +118,13 @@ final class ListViewModel {
 
     // Process additions once. Magnets may acquire their real name later.
     private func organize(_ row: TorrentSummary) {
-        let rules = TransferLibrary.shared.folders.filter { $0.automatic && $0.valid }
-        if row.size == 0 && !rules.isEmpty { awaitingMetadata.insert(row.id) }
+        let candidates = TransferLibrary.shared.folders.filter { ($0.automatic || $0.filters.routing == "On finish") && $0.valid }
+        if row.size == 0 && !candidates.isEmpty { awaitingMetadata.insert(row.id); return }
+        let destinations = Set(candidates.filter { $0.filters.routing == "On finish" && $0.matches(row) }.map(\.destination))
+        if destinations.count == 1, let destination = destinations.first, destination != row.savePath {
+            (engine as? EmbeddedEngine)?.moveOnFinish(id: row.id, destination: destination)
+        }
+        let rules = candidates.filter(\.automatic)
         let tags = Set(rules.filter { $0.matches(row) }.map(\.addTag)).subtracting(row.tags)
         if !tags.isEmpty { engine?.addTags(ids: [row.id], tags: tags.sorted()) }
     }
@@ -269,6 +274,7 @@ final class ListViewModel {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 guard let self else { return }
                 TransferLibrary.shared.pruneIfDue()
+                self.cleanStoppedDownloads(using: TransferLibrary.shared.folders)
                 SpotlightLibrary.shared.pruneIfDue()
                 self.evaluateDownloadSchedules()
                 if SpeedSettings.shared.evaluateSchedule() { self.synchronizeSpeedLimits() }
@@ -282,7 +288,11 @@ final class ListViewModel {
             let recovery = TransferRecovery(changed: { [weak self] available in
                 self?.pathOffline = !available
             }, retry: { [weak embedded] in await embedded?.networkChanged() })
-            await recovery.monitor()
+            await recovery.monitor { [weak self] expensive, constrained in
+                if SpeedSettings.shared.updateNetwork(expensive: expensive, constrained: constrained) {
+                    self?.synchronizeSpeedLimits()
+                }
+            }
         }
         embedded.onUpdate = { [weak self] in self?.refresh() }
         embedded.onCommandError = { [weak self] message in
@@ -1021,6 +1031,21 @@ final class ListViewModel {
         writeProbeLog("[engine] stop ids=\(ids.sorted().joined(separator: ","))")
     }
 
+    func cleanStoppedDownloads(using folders: [SmartFolder]) {
+        guard isConnected, removalToken == nil, pendingRemoval == nil,
+              !PowerManagementManager.shared.isPowerPaused else { return }
+        let rules = folders.filter { $0.filters.cleanupDays > 0 && $0.valid }
+        guard !rules.isEmpty else { return }
+        let now = Date.now
+        let ids = torrents.filter { row in
+            !selectedIDs.contains(row.id) && rules.contains { $0.cleanupEligible(row, now: now) }
+                && !TorrentScheduleStore.shared.schedule(for: row.id).enabled
+        }.map(\.id)
+        guard !ids.isEmpty else { return }
+        pendingRemoval = Set(ids)
+        confirmRemoval(deleteFiles: false)
+    }
+
     func requestRemoval(_ ids: [String], deleteFiles: Bool = false) {
         guard !ids.isEmpty, isConnected else { return }
         if !deleteFiles, !AppSettings.shared.confirmDeleteTorrents {
@@ -1301,7 +1326,7 @@ final class ListViewModel {
                         try await embedded.setGlobalLimits(limits)
                     } else {
                         speed.migrate(standard: try await embedded.globalLimits())
-                        if speed.powerThrottled { speedLimitsPending = true }
+                        if speed.powerThrottled || speed.networkAlternative { speedLimitsPending = true }
                     }
                     speed.errorMessage = nil
                 } catch {

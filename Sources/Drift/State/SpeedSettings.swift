@@ -98,14 +98,30 @@ final class SpeedSettings {
         }
     }
 
+    var networkMode: String {
+        didSet { defaults.set(networkMode, forKey: "speed.networkMode") }
+    }
+    private(set) var expensive = false
+    private(set) var constrained = false
+    var networkAlternative: Bool {
+        (networkMode == "Metered" && expensive) || (networkMode == "Low Data" && constrained)
+            || (networkMode == "Either" && (expensive || constrained))
+    }
+    func updateNetwork(expensive: Bool, constrained: Bool) -> Bool {
+        let before = activeLimits
+        self.expensive = expensive
+        self.constrained = constrained
+        return activeLimits != before
+    }
     var powerThrottled = false
     var activeLimits: Limits? {
         guard let profiles else { return nil }
-        return temporaryUntil != nil || powerThrottled || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
+        return temporaryUntil != nil || powerThrottled || networkAlternative || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
     }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        networkMode = defaults.string(forKey: "speed.networkMode") ?? "Off"
         if let data = defaults.data(forKey: Self.profilesKey),
            let saved = try? JSONDecoder().decode(Profiles.self, from: data) {
             profiles = saved

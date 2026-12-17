@@ -260,10 +260,10 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Check the General tab for likely causes of slow transfers and estimated disk space shortages.
-- Recover from interrupted connections and wake events with fewer duplicate retries.
-- Preserve productive torrent peers and adjust new connection attempts under load.
-- Browse large libraries more smoothly and restore saved transfers at startup.
+- Play supported videos and audio from the Files tab as verified pieces arrive.
+- Organize torrents with Smart Folder presets, filters, automatic destinations and optional cleanup that keeps files on disk.
+- Compare duplicate content, set individual seeding limits and review tracker health and peer contributions.
+- Switch to alternative speed limits automatically on metered or Low Data Mode networks.
 
 ## Install
 
@@ -291,7 +291,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION improves large library performance, peer selection and recovery after interruptions. Check General for transfer diagnostics and disk space warnings.]]></description>
+      <description><![CDATA[Drift $VERSION adds media playback, advanced Smart Folders, duplicate review, individual seeding limits, tracker and peer insights, and automatic network speed profiles.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

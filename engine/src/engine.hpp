@@ -169,6 +169,14 @@ class Engine {
   std::string stateDir() const { return stateDir_; }
 
  private:
+  lt::torrent_handle playHandle_;
+  std::string playToken_;
+  int playFirst_ = -1;
+  std::chrono::steady_clock::time_point playExpiry_{};
+  std::vector<std::pair<lt::piece_index_t,lt::download_priority_t>> playPriorities_;
+  void restorePlayback();
+  boost::json::object playback(boost::json::object const& request);
+
   struct TorrentMeta {
     std::string category;
     std::vector<std::string> tags;
@@ -176,6 +184,11 @@ class Engine {
     bool firstLastPiecePriority = false;
     std::string finalSavePath;
     bool autoRechecked = false;
+    bool folderMove = false;
+    // 0 inherits global policy, -1 unlimited, positive ratio in hundredths,
+    // values below -1 are negative minutes. Custom limits always pause.
+    int seedPolicy = 0;
+    mutable std::optional<std::string> primaryExtension;
   };
 
   struct Removal {

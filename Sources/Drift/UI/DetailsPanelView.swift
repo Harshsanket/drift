@@ -281,7 +281,7 @@ struct DetailsPanelView: View {
         case .sources:
             SourcesTabView(model: model, torrentID: model.selectedIDs.first ?? "", rows: details.webSeeds)
         case .files:
-            FilesTabView(rows: details.files, root: details.general.savePath) { row, priority in
+            FilesTabView(rows: details.files, root: details.general.savePath, torrentID: details.general.hash) { row, priority in
                 model.setFilePriority(file: row, priority: priority)
             }
         }

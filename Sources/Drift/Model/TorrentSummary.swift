@@ -33,6 +33,11 @@ struct TorrentSummary: Identifiable, Equatable {
     var downloadLimit: Int = 0
     var uploadLimit: Int = 0
 
+    var primaryExtension = ""
+    var trackerHost = ""
+    var seedPolicy = 0
+    var completedOn: TimeInterval = 0
+
     mutating func includeBoostRate(_ rate: Int64) {
         guard rate > 0, status == .stalled || status == .downloading else { return }
         downloadSpeed += rate

@@ -152,6 +152,22 @@ private func connectedModel() -> ListViewModel {
 @MainActor
 @Suite("ListViewModel")
 struct ListViewModelTests {
+    @Test func conditionalRemoval330() {
+        let rows = (0..<4).map { i in
+            TorrentSummary(id: UUID().uuidString, name: "Archive", status: i == 2 ? .seeding : .stopped,
+                progress: i == 3 ? 0.5 : 1, size: 100, downloadSpeed: 0, uploadSpeed: 0, eta: nil, tags: [],
+                completedOn: Date.now.timeIntervalSince1970 - 86400 * 8)
+        }
+        let engine = StubEngine(rows)
+        let model = ListViewModel(engine: engine, connectionState: .connected(version: "test"), completionMonitor: nil)
+        model.refresh()
+        model.selectedIDs = [rows[1].id]
+        var rule = SmartFolder(name: "Archive", contains: "Archive")
+        rule.filters.cleanupDays = 7
+        model.cleanStoppedDownloads(using: [rule])
+        #expect(engine.loadTorrents() == Array(rows.dropFirst()))
+    }
+
     @Test func recoveryRuleOnlyChangesMatchesAndKeepsUploadCaps() {
         var rows = stubTorrents
         rows[0].uploadLimit = 999

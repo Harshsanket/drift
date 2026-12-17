@@ -36,6 +36,7 @@ enum FileIntegrity {
 }
 
 enum LibraryTool: String, Identifiable {
+    case duplicates = "Find Duplicates"
     case verify = "Verify File", history = "Download History", folders = "Smart Folders", commands = "Command Palette"
     var id: Self { self }
 }
@@ -52,21 +53,83 @@ struct SmartFolder: Identifiable, Codable, Equatable {
     var superSeed = false
     var automatic = false
 
+    struct Options: Codable, Equatable {
+        var anyKeyword = false
+        var type = ""
+        var status = ""
+        var tracker = ""
+        var minimum = 0
+        var maximum = 0
+        var days = 0
+        var icon = "folder"
+        var color = "Blue"
+        var routing = "Manual"
+        var cleanupDays = 0
+        var needsMetadata: Bool {
+            !status.isEmpty || !tracker.isEmpty || minimum > 0 || maximum > 0 || days > 0
+        }
+        static let types = [
+            "Video": ["mp4","mov","m4v","mkv","avi","webm"],
+            "Music": ["mp3","flac","m4a","wav","aac","ogg"],
+            "Documents": ["pdf","epub","txt","docx"],
+            "Archives": ["zip","7z","rar","gz","tar"],
+            "Disk images": ["iso","dmg","img"]
+        ]
+    }
+    private(set) var options: Options?
+    var filters: Options {
+        get { options ?? Options() }
+        set { options = newValue }
+    }
+    private var terms: [String] {
+        contains.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
     var valid: Bool {
         let whitespace = CharacterSet.whitespacesAndNewlines
+        let f = filters
         return !name.trimmingCharacters(in: whitespace).isEmpty
-            && [contains, requiredTag].contains { !$0.trimmingCharacters(in: whitespace).isEmpty }
+            && (!terms.isEmpty || !requiredTag.trimmingCharacters(in: whitespace).isEmpty || !f.type.isEmpty || f.needsMetadata)
+            && [f.minimum,f.maximum,f.days].allSatisfy { (0...100000000).contains($0) }
+            && (f.maximum == 0 || f.maximum >= f.minimum)
+            && (f.routing == "Manual" || (!destination.isEmpty && (f.routing != "On add" || !f.needsMetadata)))
+            && [0,7,30,90].contains(f.cleanupDays)
             && (0...2_000_000).contains(limit)
             && (!automatic || !addTag.trimmingCharacters(in: whitespace).isEmpty)
     }
 
     func matches(_ item: TorrentSummary) -> Bool {
-        matches(name: item.name, tags: item.tags)
+        let f = filters
+        guard f.status.isEmpty || item.status.rawValue == f.status,
+              f.tracker.isEmpty || item.trackerHost.localizedCaseInsensitiveCompare(f.tracker) == .orderedSame,
+              f.minimum == 0 && f.maximum == 0 || item.size > 0,
+              Double(item.size) >= Double(f.minimum) * 1048576,
+              f.maximum == 0 || Double(item.size) <= Double(f.maximum) * 1048576,
+              f.days == 0 || (item.addedOn > 0 && Date.now.timeIntervalSince1970 - item.addedOn <= Double(f.days) * 86400)
+        else { return false }
+        return basicMatch(item.name, item.tags, item.primaryExtension)
     }
 
-    func matches(name: String, tags: [String]) -> Bool {
-        (contains.isEmpty || name.localizedCaseInsensitiveContains(contains)) &&
-        (requiredTag.isEmpty || tags.contains(requiredTag))
+    func matches(name: String, tags: [String], primary: String = "") -> Bool {
+        !filters.needsMetadata && basicMatch(name, tags, primary)
+    }
+
+    private func basicMatch(_ name: String, _ tags: [String], _ primary: String = "") -> Bool {
+        guard requiredTag.isEmpty || tags.contains(requiredTag) else { return false }
+        if !filters.type.isEmpty {
+            let ext = primary.isEmpty ? (name as NSString).pathExtension.lowercased() : primary
+            guard Options.types[filters.type]?.contains(ext) == true else { return false }
+        }
+        // Preserve literal commas in pre-upgrade rules.
+        if options == nil { return contains.isEmpty || name.localizedCaseInsensitiveContains(contains) }
+        let words = terms
+        return words.isEmpty || (filters.anyKeyword ? words.contains(where: name.localizedCaseInsensitiveContains)
+            : words.allSatisfy(name.localizedCaseInsensitiveContains))
+    }
+
+    func cleanupEligible(_ item: TorrentSummary, now: Date) -> Bool {
+        filters.cleanupDays > 0 && item.status == .stopped && item.progress >= 1 && item.remainingBytes == 0 && item.completedOn > 0
+            && now.timeIntervalSince1970 - item.completedOn >= Double(filters.cleanupDays) * 86400
+            && matches(item)
     }
 
     func conflicts(with other: Self) -> Bool {

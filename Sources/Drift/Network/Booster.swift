@@ -1072,11 +1072,14 @@ extension DownloadCenter {
         return response.expectedContentLength
     }
 
-    nonisolated static func localHash(_ file: URL) async -> String? {
-        await Task.detached(priority: .utility) {
-            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16 * 1024 * 1024,
-                  let data = try? Data(contentsOf: file) else { return nil }
-            return try? Bencode.infoHash(data)
-        }.value
+    @concurrent static func localMetadata(_ file: URL) async -> (hash: String?, name: String?, primary: String) {
+        guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true, let size = values.fileSize, size <= 16 * 1024 * 1024,
+              let data = try? Data(contentsOf: file) else { return (nil, nil, "") }
+        let hash = try? Bencode.infoHash(data)
+        guard let meta = try? TorrentMeta.decode(data) else { return (hash, nil, "") }
+        let largest = meta.files.lazy.filter { !$0.isPadding }.max { $0.length < $1.length }
+        let ext = largest.map { ($0.path as NSString).pathExtension.lowercased() } ?? ""
+        return (hash, meta.name, ext)
     }
 }

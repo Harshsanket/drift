@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import os
 from pathlib import Path
+import re
 import socket
 import socketserver
 import struct
@@ -34,7 +35,68 @@ class Transfer(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
+    def test_timed_seed_limits_after_restart(self):
+        # Advance only the synthetic libtorrent resume counters. Never change
+        # system time or wait a full day to exercise the policy boundaries.
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+            root = Path(directory)
+            downloads = root / "downloads"
+            downloads.mkdir()
+            engine = Engine(root)
+            cases = [(-60, 3610, "stopped"), (-1440, 86410, "stopped"),
+                     (-1, 86410, "seeding"), (-1440, 3610, "seeding")]
+            ids = []
+            engine.start()
+            try:
+                for index, (policy, _, _) in enumerate(cases):
+                    payload = b"local payload" * 100
+                    name = f"test{index}.bin"
+                    (downloads / name).write_bytes(payload)
+                    info = {b'name': name.encode(), b'private': 1, b'piece length': 16384,
+                            b'length': len(payload), b'pieces': hashlib.sha1(payload).digest()}
+                    torrent = base64.b64encode(encode({b'info': info})).decode()
+                    uid = engine.call('add', torrent=torrent, options={'stopped': False, 'autoManaged': False})['id']
+                    ids.append(uid)
+                    self.assertTrue(engine.call('set_flags', ids=[uid], seedPolicy=policy)['ok'])
+                for _ in range(100):
+                    rows = engine.call('list')['torrents']
+                    if all(rows[i]['status'] == 'seeding' for i in ids):
+                        break
+                    time.sleep(.1)
+                self.assertTrue(all(rows[i]['status'] == 'seeding' for i in ids))
+            finally:
+                engine.stop()
+            for uid, (_, age, _) in zip(ids, cases):
+                checkpoint = engine.resume / (uid + ".fastresume")
+                data = checkpoint.read_bytes()
+                for field in [b'seeding_time', b'active_time', b'finished_time']:
+                    data, count = re.subn(field + b'i[0-9]+e', field + b'i%de' % age, data)
+                    self.assertEqual(count, 1)
+                checkpoint.write_bytes(data)
+            engine.start()
+            try:
+                expected = [case[2] for case in cases]
+                for _ in range(100):
+                    rows = engine.call('list')['torrents']
+                    actual = [rows[i]['status'] for i in ids]
+                    if actual == expected:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(actual, expected)
+                self.assertEqual(len(list(downloads.glob('*.bin'))), len(cases))
+            finally:
+                engine.stop()
+
     def test_live_route_hint(self):
+        self.run_download("normal")
+
+    def test_move_conflict_keeps_original(self):
+        self.run_download("conflict")
+
+    def test_manual_location_overrides_rule(self):
+        self.run_download("manual")
+
+    def run_download(self, mode):
         piece = 256 * 1024
         payload = os.urandom(piece * 128)
         hashes = b''.join(hashlib.sha1(payload[i:i+piece]).digest() for i in range(0, len(payload), piece))
@@ -100,6 +162,37 @@ class Transfer(unittest.TestCase):
         result = engine.call('add', torrent=base64.b64encode(torrent).decode(), options={'stopped': False})
         self.assertTrue(result['ok'])
         self.assertTrue(midpoint.wait(20), 'missing torrent payload')
+        uid = result['id']
+        dest = engine.root / 'organized'
+        dest.mkdir()
+        if mode == "conflict":
+            (dest / "fixture.bin").write_bytes(b"preserve")
+        self.assertTrue(engine.call('set_flags', ids=[uid], folderOnFinish=str(dest), seedPolicy=200)['ok'])
+        self.assertEqual(engine.call('list')['torrents'][uid]['seedPolicy'], 200)
+        self.assertTrue(engine.call('set_session_settings', settings={
+            'seedingRatioLimit': 0.0, 'seedingLimitAction': 'pause'})['ok'])
+        for offset in [0, len(payload)-1, 10*piece, piece]:
+            window = engine.call('playback', id=uid, token="live", index=0, offset=offset)
+            self.assertTrue(window['ok'], window)
+            have = engine.call('piece_states', id=uid)['states']
+            if window['bytes']:
+                for index in range(offset // piece, (offset + window['bytes'] - 1) // piece + 1):
+                    self.assertTrue(have[index], (offset, window['bytes'], index))
+            else:
+                self.assertEqual(window['bytes'], 0)
+        self.assertFalse(engine.call('playback', id=uid, token="live", index=0, offset=-1)['ok'])
+        self.assertTrue(engine.call('playback', token="live", stop=True)['ok'])
+        target = dest
+        if mode == "manual":
+            target = engine.root / "manual"
+            target.mkdir()
+            self.assertTrue(engine.call("set_location", ids=[uid], location=str(target))["ok"])
+            for _ in range(50):
+                if (target / "fixture.bin").exists():
+                    break
+                time.sleep(.1)
+        elif mode == "conflict":
+            target = engine.root / "downloads"
         self.assertTrue(engine.call('network_changed')['ok'])
         resume.set()
         for _ in range(100):
@@ -109,7 +202,24 @@ class Transfer(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(row['progress'], 1)
         self.assertEqual(len(connections), 1)
-        self.assertTrue((engine.root / 'downloads' / 'fixture.bin').read_bytes() == payload)
+        for _ in range(50):
+            if (target / 'fixture.bin').exists():
+                break
+            time.sleep(.1)
+        self.assertTrue((target / 'fixture.bin').read_bytes() == payload)
+        time.sleep(2)
+        self.assertEqual(engine.call('list')['torrents'][uid]['status'], 'seeding')
+        self.assertTrue(engine.call('set_flags', ids=[uid], seedPolicy=0)['ok'])
+        for _ in range(60):
+            if engine.call('list')['torrents'][uid]['status'] == 'stopped':
+                break
+            time.sleep(.1)
+        self.assertEqual(engine.call('list')['torrents'][uid]['status'], 'stopped')
+        self.assertTrue((target / 'fixture.bin').is_file())
+        if mode == "manual":
+            self.assertFalse((dest / "fixture.bin").exists())
+        if mode == "conflict":
+            self.assertEqual((dest / "fixture.bin").read_bytes(), b"preserve")
 
 
 if __name__ == '__main__':

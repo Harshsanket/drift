@@ -21,6 +21,8 @@ struct AddTorrentSheet: View {
     @State private var schedule = false
     @State private var checkedSize: String?
     @State private var localHash: String?
+    @State private var localName: String?
+    @State private var localExtension = ""
     @State private var readingFile = false
 
     private var directURL: URL? {
@@ -117,18 +119,24 @@ struct AddTorrentSheet: View {
         (sourceFile != nil || textIsValid) && !readingFile && existingFile == nil && duplicateTorrent == nil
     }
 
+    @State private var manualDestination = false
     @State private var selectedPreset: UUID?
     private var presets: [SmartFolder] {
         let url = URL(string: trimmed)
         let displayName = URLComponents(string: trimmed)?.queryItems?.first { $0.name == "dn" }?.value
-        let name = sourceFile?.deletingPathExtension().lastPathComponent ?? displayName ?? url?.lastPathComponent ?? ""
+        let fileName = localName ?? sourceFile?.deletingPathExtension().lastPathComponent
+        let name = fileName ?? displayName ?? url?.lastPathComponent ?? ""
         let tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         return TransferLibrary.shared.folders.filter {
-            !$0.destination.isEmpty && $0.matches(name: name, tags: tags)
+            $0.valid && !$0.destination.isEmpty && $0.matches(name: name, tags: tags, primary: localExtension)
         }
     }
     private var destinationDisplay: String {
         if let selectedPreset, let preset = presets.first(where: { $0.id == selectedPreset }) { return preset.destination }
+        if !manualDestination {
+            let paths = Set(presets.filter { $0.filters.routing == "On add" }.map(\.destination))
+            if paths.count == 1, let path = paths.first { return path }
+        }
         return NSString(string: destination).expandingTildeInPath
     }
 
@@ -189,7 +197,7 @@ struct AddTorrentSheet: View {
                 }
                 if !presets.isEmpty {
                     Menu("Matching Folders") {
-                        Button("Default folder") { selectedPreset = nil }
+                        Button("Default folder") { selectedPreset = nil; manualDestination = true }
                         ForEach(presets) { folder in
                             Button(folder.name) { selectedPreset = folder.id }
                         }
@@ -267,11 +275,15 @@ struct AddTorrentSheet: View {
         .frame(width: 520)
         .task(id: sourceFile) {
             localHash = nil
+            localName = nil
+            localExtension = ""
             readingFile = sourceFile != nil
             if let file = sourceFile {
-                let hash = await DownloadCenter.localHash(file)
+                let metadata = await DownloadCenter.localMetadata(file)
                 guard !Task.isCancelled else { return }
-                localHash = hash
+                localHash = metadata.hash
+                localName = metadata.name
+                localExtension = metadata.primary
             }
             readingFile = false
         }
@@ -308,6 +320,7 @@ struct AddTorrentSheet: View {
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
                 selectedPreset = nil
+                manualDestination = true
                 destination = url.path
             }
         }

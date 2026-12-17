@@ -35,6 +35,7 @@ struct LibraryTools: View {
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             switch tool {
+            case .duplicates: DuplicateReview(model: model)
             case .commands: palette
             case .verify: DigestView()
             case .history: history
@@ -96,7 +97,8 @@ struct LibraryTools: View {
             ("Download history", { query = ""; tool = .history }),
             ("Smart folders", { tool = .folders }),
             ("Clear torrent filters", { model.clearTorrentFilters(); dismiss() }),
-            ("Show statistics", { model.toggleStatsPane(true); dismiss() })
+            ("Show statistics", { model.toggleStatsPane(true); dismiss() }),
+            ("Find duplicate torrents", { tool = .duplicates })
         ]
         if model.isConnected {
             items.append(("Pause all torrents", { model.pauseAll(); dismiss() }))
@@ -158,10 +160,24 @@ private struct DigestView: View {
     }
 }
 
-private struct FolderEditor: View {
+extension SmartFolder {
+    var tint: Color {
+        switch filters.color {
+        case "Purple": .purple
+        case "Orange": .orange
+        case "Green": .green
+        case "Pink": .pink
+        default: .blue
+        }
+    }
+}
+
+struct FolderEditor: View {
+    @State var section = 0
+    @State private var confirmCleanup = false
     let model: ListViewModel
     @Bindable private var library = TransferLibrary.shared
-    @State private var rule = SmartFolder()
+    @State private var rule = SmartFolder(options: .init())
     @State private var review = false
     @State private var reviewedIDs = Set<String>()
     @State private var notice = ""
@@ -174,7 +190,7 @@ private struct FolderEditor: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Menu(existing ? rule.name : "New folder") {
-                    Button("New folder") { rule = SmartFolder() }
+                    Button("New folder") { rule = SmartFolder(options: .init()) }
                     ForEach(library.folders) { item in Button(item.name) { rule = item } }
                 }.frame(width: 170)
                 TextField("Folder name", text: $rule.name)
@@ -182,19 +198,32 @@ private struct FolderEditor: View {
                     Button("Delete", role: .destructive) {
                         library.folders.removeAll { $0.id == rule.id }
                         if model.activeFolder == rule.id { model.activeFolder = nil }
-                        rule = SmartFolder()
+                        rule = SmartFolder(options: .init())
                     }
                 }
             }
+            .disabled(review)
             if review {
                 preview
             } else {
-                Text("Match by name, tag or both").font(.headline)
-                HStack {
-                    TextField("Name contains", text: $rule.contains)
-                    TextField("Has tag", text: $rule.requiredTag)
-                }
-                Divider()
+                Picker("Section", selection: $section) {
+                    Text("Rules").tag(0)
+                    Text("Actions").tag(1)
+                    Text("Cleanup").tag(2)
+                }.pickerStyle(.segmented).labelsHidden()
+                if section == 2 {
+                    Picker("Remove stopped torrents after completion", selection: $rule.filters.cleanupDays) {
+                        Text("Never").tag(0)
+                        ForEach([7,30,90], id: \.self) { Text("\($0) days").tag($0) }
+                    }
+                    Text("Checks once a minute. Only completed, stopped matches are removed from the library. Files stay on disk. Selected and scheduled torrents are skipped.")
+                        .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+                    List(matches.filter { rule.cleanupEligible($0, now: .now) }) { item in
+                        Text(item.name).lineLimit(1)
+                    }
+                } else if section == 0 {
+                    conditions
+                } else {
                 HStack {
                     TextField("Tag to add", text: $rule.addTag)
                     Toggle("Auto-tag new matches", isOn: $rule.automatic)
@@ -214,10 +243,14 @@ private struct FolderEditor: View {
                     }
                     Text(rule.destination.isEmpty ? "Keep current folder" : rule.destination)
                         .truncationMode(.middle).lineLimit(1)
-                    if !rule.destination.isEmpty { Button("Clear") { rule.destination = "" } }
+                    if !rule.destination.isEmpty { Button("Clear") { rule.destination = ""; rule.filters.routing = "Manual" } }
                 }
-                Text("Choose the destination when adding a download. Existing files stay in place. Review changes before applying tags, speed or seeding to existing torrents.")
+                Picker("Destination", selection: $rule.filters.routing) {
+                    ForEach(["Manual", "On add", "On finish"], id: \.self) { Text($0) }
+                }.pickerStyle(.segmented).disabled(rule.destination.isEmpty)
+                Text("On add uses name, file type and tag in the Add sheet. On finish moves new torrents matched at metadata arrival. Conflicting destinations and existing temporary-folder routes are skipped.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer()
                 if duplicate { Text("Choose a unique folder name.").foregroundStyle(.orange) }
                 if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
@@ -229,13 +262,79 @@ private struct FolderEditor: View {
                         .disabled(matches.isEmpty)
                     Spacer()
                     Button("Save Folder") {
-                        if let i = library.folders.firstIndex(where: { $0.id == rule.id }) { library.folders[i] = rule }
-                        else { library.folders.append(rule) }
-                        notice = "Saved to the sidebar."
+                        if rule.filters.cleanupDays > 0 { confirmCleanup = true }
+                        else { save() }
                     }.disabled(!rule.valid || duplicate)
+                    .confirmationDialog("Enable automatic removal for this folder?", isPresented: $confirmCleanup) {
+                        Button("Enable Cleanup", role: .destructive) { save() }
+                    } message: {
+                        Text("This includes existing stopped matches completed at least \(rule.filters.cleanupDays) days ago. Downloaded files will stay on disk.")
+                    }
                 }
             }
         }.textFieldStyle(.roundedBorder).onChange(of: rule) { notice = "" }
+    }
+
+    private func save() {
+        if let i = library.folders.firstIndex(where: { $0.id == rule.id }) { library.folders[i] = rule }
+        else { library.folders.append(rule) }
+        notice = "Saved to the sidebar."
+    }
+
+    private var conditions: some View {
+        Group {
+            HStack {
+                Menu("Presets") {
+                    ForEach(SmartFolder.Options.types.keys.sorted(), id: \.self) { type in
+                        Button(type) {
+                            rule = SmartFolder(name: type, options: .init(type: type))
+                            rule.filters.icon = type == "Video" ? "film" : type == "Music" ? "music.note" : "folder"
+                        }
+                    }
+                }
+                Picker("Icon", selection: $rule.filters.icon) {
+                    ForEach(["folder","film","music.note","doc","archivebox","externaldrive"], id: \.self) { Image(systemName: $0) }
+                }.foregroundStyle(rule.tint)
+                Picker("Color", selection: $rule.filters.color) {
+                    ForEach(["Blue","Purple","Orange","Green","Pink"], id: \.self) { Text($0) }
+                }
+            }
+            HStack {
+                TextField("Name keywords, separated by commas", text: $rule.contains)
+                Picker("Match", selection: $rule.filters.anyKeyword) {
+                    Text("All").tag(false)
+                    Text("Any").tag(true)
+                }.frame(width: 140)
+            }
+            HStack {
+                Picker("Type", selection: $rule.filters.type) {
+                    Text("Any").tag("")
+                    ForEach(SmartFolder.Options.types.keys.sorted(), id: \.self) { Text($0) }
+                }
+                Picker("Status", selection: $rule.filters.status) {
+                    Text("Any").tag("")
+                    ForEach(TorrentStatus.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                }
+            }
+            HStack {
+                TextField("Has tag", text: $rule.requiredTag)
+                TextField("Current tracker host", text: $rule.filters.tracker)
+            }
+            HStack {
+                Text("Size (MiB)")
+                TextField("Min", value: $rule.filters.minimum, format: .number.grouping(.never))
+                Text("to")
+                TextField("Max", value: $rule.filters.maximum, format: .number.grouping(.never))
+                Text("Added in last")
+                TextField("Days", value: $rule.filters.days, format: .number.grouping(.never))
+                Text("days")
+            }
+            Text("Zero means no limit. Type uses the largest file’s extension. All enabled conditions must match.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if rule.filters.routing == "On add" && rule.filters.needsMetadata {
+                Text("Choose Manual or On finish in Actions for metadata rules.").foregroundStyle(.orange)
+            }
+        }
     }
 
     private var preview: some View {

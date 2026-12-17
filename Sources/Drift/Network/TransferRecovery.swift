@@ -59,10 +59,10 @@ final class TransferRecovery {
         }
     }
 
-    func monitor() async {
+    func monitor(cost: @MainActor (Bool, Bool) -> Void = { _,_ in }) async {
         let monitor = NWPathMonitor()
-        let (stream, sink) = AsyncStream.makeStream(of: Bool.self)
-        monitor.pathUpdateHandler = { sink.yield($0.status == .satisfied) }
+        let (stream, sink) = AsyncStream.makeStream(of: (Bool,Bool,Bool).self)
+        monitor.pathUpdateHandler = { sink.yield(($0.status == .satisfied, $0.isExpensive, $0.isConstrained)) }
         monitor.start(queue: DispatchQueue(label: "drift.transfer.path"))
         let center = NSWorkspace.shared.notificationCenter
         let sleepObserver = center.addObserver(forName: NSWorkspace.willSleepNotification,
@@ -80,6 +80,9 @@ final class TransferRecovery {
             pending?.cancel()
             sink.finish()
         }
-        for await available in stream { update(available: available) }
+        for await (available, expensive, constrained) in stream {
+            if available { cost(expensive, constrained) }
+            update(available: available)
+        }
     }
 }

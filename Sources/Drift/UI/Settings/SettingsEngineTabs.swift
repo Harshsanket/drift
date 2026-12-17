@@ -667,6 +667,16 @@ struct SpeedSettingsTab: View {
                             }
                         }
                     }
+                    Picker("Automatic alternative limits", selection: $speed.networkMode) {
+                        Text("Off").tag("Off")
+                        Text("Metered networks").tag("Metered")
+                        Text("Low Data Mode").tag("Low Data")
+                        Text("Either condition").tag("Either")
+                    }.onChange(of: speed.networkMode) { model.synchronizeSpeedLimits() }
+                    if speed.networkAlternative {
+                        Text("This network is using alternative limits. Your regular profile returns when the condition clears.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if speed.powerThrottled {
                         Text("Power saving is using alternative limits until the power condition clears.")
                             .font(.caption).foregroundStyle(.secondary)

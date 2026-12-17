@@ -291,12 +291,12 @@ struct StatusbarView: View {
         let speed = SpeedSettings.shared
         let altDL = alternativeRate(speed.alternativeDownloadLimit)
         let altUL = alternativeRate(speed.alternativeUploadLimit)
-        let stateLabel = speed.alternativeEnabled
+        let stateLabel = speed.networkAlternative ? "Alternative limits active for this network" : speed.alternativeEnabled
             ? "Alternative speed limits ON (↓ \(altDL) · ↑ \(altUL)) — Click for standard limits"
             : "Alternative speed limits OFF (Alt: ↓ \(altDL) · ↑ \(altUL)) — Click to limit speeds"
         return Button(action: model.toggleAlternativeSpeed) {
-            Image(systemName: speed.alternativeEnabled ? "tortoise.fill" : "tortoise")
-                .foregroundStyle(speed.alternativeEnabled ? DesignSystem.Palette.accent : (hoveringTurtle ? .primary : .secondary))
+            Image(systemName: speed.alternativeEnabled || speed.networkAlternative ? "tortoise.fill" : "tortoise")
+                .foregroundStyle(speed.alternativeEnabled || speed.networkAlternative ? DesignSystem.Palette.accent : (hoveringTurtle ? .primary : .secondary))
                 .frame(width: 26, height: 26)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -306,7 +306,7 @@ struct StatusbarView: View {
         }
         .buttonStyle(.plain)
         .onHover { hoveringTurtle = $0 }
-        .disabled(!speed.loaded)
+        .disabled(!speed.loaded || speed.networkAlternative)
         .help(speed.errorMessage ?? stateLabel)
         .accessibilityLabel(stateLabel)
         .accessibilityAddTraits(speed.alternativeEnabled ? .isSelected : [])

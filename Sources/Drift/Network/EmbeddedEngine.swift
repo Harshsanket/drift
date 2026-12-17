@@ -294,7 +294,11 @@ final class EmbeddedStore: @unchecked Sendable {
             superSeeding: bool(json["superSeeding"]),
             autoManaged: bool(json["autoManaged"]),
             downloadLimit: Int(int(json["downloadLimit"])),
-            uploadLimit: Int(int(json["uploadLimit"]))
+            uploadLimit: Int(int(json["uploadLimit"])),
+            primaryExtension: string(json["primaryExtension"]) ?? "",
+            trackerHost: string(json["trackerHost"]) ?? "",
+            seedPolicy: Int(int(json["seedPolicy"])),
+            completedOn: double(json["completedOn"])
         )
     }
 
@@ -1231,6 +1235,19 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
+    func mediaRange(id: String, index: Int, token: String, offset: Int64) async throws -> MediaRange {
+        let result = try await request(["op": "playback", "id": id, "index": index, "token": token, "offset": offset])
+        guard let root = result["root"] as? String, let path = result["path"] as? String,
+              let count = result["bytes"] as? Int, let size = result["size"] as? Int64 else {
+            throw EmbeddedEngineError.protocolError("Media unavailable")
+        }
+        return MediaRange(root: root, path: path, available: count, size: size)
+    }
+
+    func endPlayback(_ token: String) async {
+        _ = try? await request(["op": "playback", "token": token, "stop": true])
+    }
+
     func pieceStates(id: String) async throws -> [Int] {
         let response = try await request(["op": "piece_states", "id": id])
         guard let states = response["states"] as? [Int] else {
@@ -1508,6 +1525,15 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             "ids": ids,
             "firstLastPiecePriority": !summary.firstLastPiecePriority,
         ])
+    }
+
+    func setSeedPolicy(_ policy: SeedPolicy, ids: [String]) {
+        guard !ids.isEmpty else { return }
+        mutate(["op": "set_flags", "ids": ids, "seedPolicy": policy.rawValue])
+    }
+
+    func moveOnFinish(id: String, destination: String) {
+        mutate(["op": "set_flags", "ids": [id], "folderOnFinish": destination])
     }
 
     func setSuperSeeding(ids: [String], enabled: Bool) {

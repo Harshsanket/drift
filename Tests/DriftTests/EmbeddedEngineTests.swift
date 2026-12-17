@@ -1,3 +1,4 @@
+import AVKit
 import CryptoKit
 import XCTest
 @testable import Drift
@@ -168,12 +169,14 @@ final class EmbeddedEngineTests: XCTestCase {
 
         embedded.toggleSequentialDownload(ids: [hash])
         embedded.setSuperSeeding(ids: [hash], enabled: true)
+        embedded.setSeedPolicy(.double, ids: [hash])
         embedded.setAutoManagement(ids: [hash], enabled: false)
         embedded.toggleFirstLastPiecePriority(ids: [hash])
         let flags = try await waitUntil(timeout: 10) {
             guard let summary = embedded.loadTorrents().first(where: { $0.id == hash }) else { return false }
             return summary.sequential
                 && summary.superSeeding
+                && summary.seedPolicy == 200
                 && !summary.autoManaged
                 && summary.firstLastPiecePriority
         }
@@ -239,12 +242,18 @@ final class EmbeddedEngineTests: XCTestCase {
             return summary.category == "Persisted" && summary.tags.contains("keep-me")
         }
 
+        embedded.setSeedPolicy(.double, ids: [hash])
+        let policySet = try await waitUntil(timeout: 5) {
+            embedded.loadTorrents().first { $0.id == hash }?.seedPolicy == 200
+        }
+        XCTAssertTrue(policySet)
         await embedded.stop()
         embedded = EmbeddedEngine(stateDir: dir, socketPath: socket, binaryURL: binary)
         engine = embedded
         _ = try await embedded.start()
         // Ready means the initial list and its organizers have both arrived.
         let restored = try XCTUnwrap(embedded.loadTorrents().first { $0.id == hash })
+        XCTAssertEqual(restored.seedPolicy, 200)
         XCTAssertEqual(restored.category, "Persisted")
         XCTAssertTrue(restored.tags.contains("keep-me"))
         XCTAssertTrue(embedded.categories().contains { $0.name == "Persisted" })
@@ -650,6 +659,9 @@ final class EmbeddedEngineTests: XCTestCase {
         }
         let initial = try await embedded.pieceStates(id: hash)
         XCTAssertEqual(initial, [0, 0])
+        let missing = try await embedded.mediaRange(id: hash, index: 0, token: "test", offset: 0)
+        XCTAssertEqual(missing.available, 0)
+        await embedded.endPlayback("test")
         let mirror = "https://boost-fixture.example/mirror/"
         let cancelled = TorrentBoostTask(engine: embedded, hash: hash, torrentName: "boost", extraMirror: mirror) {
             XCTFail("A pre-cancelled boost must not create an HTTP session")
@@ -674,6 +686,11 @@ final class EmbeddedEngineTests: XCTestCase {
         XCTAssertEqual(task.boostedBytes, Int64(payload.count))
         let complete = try await embedded.pieceStates(id: hash)
         XCTAssertEqual(complete, [1, 1])
+        let tail = try await embedded.mediaRange(id: hash, index: 1, token: "test", offset: 1)
+        XCTAssertEqual(tail.available, secondSize - 1)
+        let bytes = try await tail.read(at: 1, count: tail.available)
+        XCTAssertEqual(bytes, payload.dropFirst(firstSize + 1))
+        await embedded.endPlayback("test")
         let torrentDirectory = download.appendingPathComponent("boost", isDirectory: true)
         XCTAssertEqual(try Data(contentsOf: torrentDirectory.appendingPathComponent("a.bin")), payload.prefix(firstSize))
         XCTAssertEqual(try Data(contentsOf: torrentDirectory.appendingPathComponent("b.bin")), payload.dropFirst(firstSize))
@@ -692,6 +709,139 @@ final class EmbeddedEngineTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(25))
         }
+    }
+
+    @MainActor func testMediaFormats330() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["DRIFT_TEST_FORMATS"] else {
+            throw XCTSkip("Set DRIFT_TEST_FORMATS to the generated media fixture directory")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        stateDir = dir
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("engine/build/drift-engine")
+        let embedded = EmbeddedEngine(stateDir: dir, socketPath: "/tmp/formats-\(UUID()).sock", binaryURL: binary)
+        engine = embedded
+        _ = try await embedded.start()
+        for name in ["broken.mp4","clip.mov","clip.m4v","clip.m4a","clip.mp3","clip.wav","clip.aac"] {
+            let payload = try Data(contentsOf: URL(fileURLWithPath: folder).appendingPathComponent(name))
+            var pieces = Data()
+            for start in stride(from: 0, to: payload.count, by: 16384) {
+                pieces.append(contentsOf: Insecure.SHA1.hash(data: payload[start..<min(start + 16384, payload.count)]))
+            }
+            var info = Data("d6:lengthi\(payload.count)e4:name\(name.utf8.count):\(name)12:piece lengthi16384e6:pieces\(pieces.count):".utf8)
+            info.append(pieces)
+            info.append(Data("7:privatei1ee".utf8))
+            let hash = Insecure.SHA1.hash(data: info).map { String(format: "%02x", $0) }.joined()
+            let torrent = dir.appendingPathComponent(name + ".torrent")
+            try (Data("d4:info".utf8) + info + Data("e".utf8)).write(to: torrent)
+            try payload.write(to: dir.appendingPathComponent(name))
+            _ = embedded.addTorrent(source: .torrentFile(torrent), options: AddOptions(savePath: dir.path))
+            var ready = false
+            for _ in 0..<100 {
+                ready = (try? await embedded.hasBoostPiece(id: hash, piece: 0)) == true
+                if ready { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            XCTAssertTrue(ready, name)
+            let row = FileRow(name: name, size: Int64(payload.count), progress: 1, priority: .normal)
+            let source = MediaLoader(id: hash, index: 0, file: row, engine: embedded)
+            defer { source.stop() }
+            let asset = MediaPlayer.asset(for: name)
+            asset.resourceLoader.setDelegate(source, queue: .main)
+            if name == "broken.mp4" {
+                let playable = try? await asset.load(.isPlayable)
+                XCTAssertNotEqual(playable, true)
+                continue
+            }
+            let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            player.isMuted = true
+            player.play()
+            for _ in 0..<100 where player.currentTime().seconds < 0.2 && player.currentItem?.status != .failed {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            print("Playback", name, player.currentTime().seconds, player.currentItem?.error?.localizedDescription ?? "")
+            XCTAssertGreaterThan(player.currentTime().seconds, 0.1, name)
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
+    }
+
+    @MainActor func testMediaPlayback330() async throws {
+        guard let movie = ProcessInfo.processInfo.environment["DRIFT_TEST_MOVIE"] else {
+            throw XCTSkip("Set DRIFT_TEST_MOVIE to a local 4-second MP4")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        stateDir = dir
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("engine/build/drift-engine")
+        let embedded = EmbeddedEngine(stateDir: dir, socketPath: "/tmp/movie-\(UUID()).sock", binaryURL: binary)
+        engine = embedded
+        _ = try await embedded.start()
+        let payload = try Data(contentsOf: URL(fileURLWithPath: movie))
+        var pieces = Data()
+        for start in stride(from: 0, to: payload.count, by: 16384) {
+            pieces.append(contentsOf: Insecure.SHA1.hash(data: payload[start..<min(start + 16384,payload.count)]))
+        }
+        var info = Data("d6:lengthi\(payload.count)e4:name8:clip.mp412:piece lengthi16384e6:pieces\(pieces.count):".utf8)
+        info.append(pieces)
+        info.append(UInt8(ascii: "e"))
+        let hash = Insecure.SHA1.hash(data: info).map { String(format: "%02x", $0) }.joined()
+        let torrent = dir.appendingPathComponent("clip.torrent")
+        try (Data("d4:info".utf8) + info + Data("e".utf8)).write(to: torrent)
+        _ = embedded.addTorrent(source: .torrentFile(torrent), options: AddOptions(savePath: dir.path, startAutomatically: false))
+        for _ in 0..<100 {
+            if (try? await embedded.hasBoostPiece(id: hash, piece: 0)) == false { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let file = try XCTUnwrap(embedded.loadTorrents().first { $0.id == hash })
+        XCTAssertEqual(file.primaryExtension, "mp4")
+        let metadata = await DownloadCenter.localMetadata(torrent)
+        XCTAssertEqual(metadata.primary, "mp4")
+        XCTAssertEqual(metadata.name, "clip.mp4")
+        let source = MediaLoader(id: hash, index: 0, file: FileRow(name: "clip.mp4", size: file.size, progress: 1, priority: .normal), engine: embedded)
+        defer { source.stop() }
+        let asset = MediaPlayer.asset(for: "clip.mp4")
+        asset.resourceLoader.setDelegate(source, queue: .main)
+        var buffered = false
+        source.buffering = { if $0 { buffered = true } }
+        let feed = Task {
+            for _ in 0..<50 where !buffered { try await Task.sleep(for: .milliseconds(20)) }
+            for start in stride(from: 0, to: payload.count, by: 16384) {
+                _ = try await embedded.submitBoostPiece(id: hash, piece: start / 16384,
+                    data: payload.subdata(in: start..<min(start + 16384, payload.count)))
+                try await Task.sleep(for: .milliseconds(40))
+            }
+        }
+        defer { feed.cancel() }
+        let duration = try await asset.load(.duration)
+        try await feed.value
+        XCTAssertTrue(buffered)
+        XCTAssertGreaterThan(duration.seconds, 3)
+        let generator = AVAssetImageGenerator(asset: asset)
+        for second in [0,3,1] {
+            let image = try await generator.image(at: CMTime(seconds: Double(second), preferredTimescale: 600))
+            XCTAssertGreaterThan(image.image.width, 0)
+        }
+        _ = NSApplication.shared
+        let media = MediaPlayer()
+        let window = try XCTUnwrap(media.makeWindow(id: hash, index: 0, file: source.file, engine: embedded))
+        let view = try XCTUnwrap(window.contentView as? AVPlayerView)
+        XCTAssertTrue(view.allowsPictureInPicturePlayback)
+        let player = try XCTUnwrap(view.player)
+        window.setFrameOrigin(NSPoint(x: -4000, y: 200))
+        window.orderFront(nil)
+        player.play()
+        for _ in 0..<100 where player.currentTime().seconds < 0.2 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertGreaterThan(player.currentTime().seconds, 0.1)
+        player.pause()
+        let seek = await player.seek(to: CMTime(seconds: 2, preferredTimescale: 600))
+        XCTAssertTrue(seek)
+        window.close()
+        XCTAssertNil(player.currentItem)
     }
 
     private func waitUntil(

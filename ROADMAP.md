@@ -1,6 +1,6 @@
 # Drift release roadmap
 
-**3.2.5 focuses on performance and download diagnostics.** Minor updates increment the patch number. Reserve a 0.1 bump for major updates. Later stage numbers are provisional.
+**3.3.0 combines Smart Folders, media playback, torrent insights and automation.** Minor updates increment the patch number. Reserve a 0.1 bump for major updates. Later stage numbers are provisional.
 
 ## 3.2.1 · Released December 13, 2026 · Build 321
 
@@ -63,10 +63,20 @@ See the [development checks and remaining release tests](RELEASE-3.2.3-QA.md).
 - Reuse library ordering for speed changes, bound cached detail tables and load saved transfers before reporting the engine ready.
 - See [measurements and remaining checks](RELEASE-3.2.5-QA.md).
 
-## 3.5 · Advanced features
+## 3.3.0 · Library, playback and automation · Build 330 · Release candidate
 
-1. **Media preview** — Start with supported formats and verified pieces. Restore file priorities after cancellation, completion or failure. Test seeking, missing pieces and malformed files.
-2. **Remote management** — Prototype paired, read-only access with explicit device approval and revocation. Verify revoked devices lose access and review security before adding commands.
+The planned 3.2.6 Smart Folder work and the 3.3.0–3.3.2 feature stages share one major release.
+
+- **Library** includes Smart Folder presets, icons, colors, any/all keyword matching, tag, largest file type, tracker host, status, age and size. On add uses information available in the Add sheet. On finish reserves a destination when metadata arrives for a new torrent. Automatic cleanup is off by default and keeps files on disk.
+- **Files** includes a native player for supported audio and video. Drift buffers missing ranges, temporarily prioritizes a limited piece window and restores priorities on exit. Playback needs an active transfer to fetch missing pieces.
+- **Torrent controls** include ratio or time presets per torrent, unlimited seeding, optional metadata-based duplicate comparisons, tracker observations and peer contribution summaries.
+- **Speed** can apply alternative limits on metered networks or in Low Data Mode without changing the saved manual profile.
+
+See [3.3.0 verification and limitations](RELEASE-3.3.0-QA.md).
+
+## Deferred advanced features
+
+**Remote management** — Prototype paired, read-only access with explicit device approval and revocation. Verify revoked devices lose access and review security before adding commands.
 
 Keep swarm merging experimental. Require verifiable matching data and private torrent isolation before considering release.
 

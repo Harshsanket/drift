@@ -15,13 +15,16 @@ struct PeersTabView: View {
         if rows.isEmpty {
             DetailsEmptyState(title: "No peers connected", systemImage: "person.2.slash")
         } else {
+            let stats = PeerSummary(rows)
+            Text("\(stats.sources) sending data · \(stats.idle) idle · Largest peer share \(stats.largestShare)%")
+                .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             Table(rows, selection: $selection) {
                 TableColumn("IP") { row in
                     Text(row.ip)
                         .monospacedDigit()
                         .lineLimit(1)
                 }
-                .width(min: 130, ideal: 150)
+                .width(min: 88, ideal: 115)
 
                 TableColumn("Client") { row in
                     Text(row.client)
@@ -29,7 +32,7 @@ struct PeersTabView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .width(min: 110, ideal: 140)
+                .width(min: 65, ideal: 100)
 
                 TableColumn("Country") { row in
                     Text(row.country.isEmpty
@@ -70,7 +73,7 @@ struct PeersTabView: View {
                 }
                 .width(min: 56, ideal: 85)
 
-                TableColumn("Connection") { row in
+                TableColumn("Link") { row in
                     Text(row.connection)
                         .foregroundStyle(.secondary)
                 }
@@ -82,7 +85,7 @@ struct PeersTabView: View {
                         .lineLimit(1)
                         .help(row.localAddress ?? "No local address reported")
                 }
-                .width(min: 120, ideal: 145)
+                .width(min: 75, ideal: 110)
             }
             .detailTableStyle()
             .contextMenu {
