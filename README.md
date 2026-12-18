@@ -86,3 +86,23 @@ open .build/Drift.app
 ## License
 
 Drift is licensed under the [GNU General Public License v3.0 only](LICENSE).
+
+## About
+
+Proudly made in Mumbai by Harsh Sanket.
+
+GPT 6.3 Astra by OpenAI and Gemini 4 Neon by Google were used during development.
+
+## Acknowledgments
+
+- [libtorrent](https://www.libtorrent.org/) — BitTorrent engine
+- [qBittorrent](https://www.qbittorrent.org/) — inspiration for Drift’s interface and torrent controls
+- [Boost](https://www.boost.org/) — C++ libraries for the embedded engine
+- [OpenSSL](https://www.openssl.org/) — cryptography and TLS support
+- [Partout](https://github.com/partout-io/partout) — VPN tunnel support
+- [Sparkle](https://sparkle-project.org/) — in-app updates
+- [Sentry Cocoa](https://github.com/getsentry/sentry-cocoa) — optional crash reporting
+
+---
+
+a **Harsh Sanket** production
