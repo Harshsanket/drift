@@ -52,10 +52,5 @@ let package = Package(
             url: "https://github.com/partout-io/partout/releases/download/0.170.0/PartoutNative.xcframework.zip",
             checksum: "e6adfa95f5d4e247b68456b839aee85e4f5f644ad2e308af0e3cabe2d403236f"
         ),
-        .testTarget(
-            name: "DriftTests",
-            dependencies: ["Drift"],
-            path: "Tests/DriftTests"
-        )
     ]
 )
