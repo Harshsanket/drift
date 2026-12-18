@@ -349,6 +349,32 @@ class Persistence(unittest.TestCase):
         self.assertFalse(self.e.call('undo_remove', undoToken=token)['ok'])
         self.assertEqual(self.e.ids(), {key})
 
+    def test_batch_recovery(self):
+        ids = [self.e.add(i)['id'] for i in range(24)]
+        for uid in ids:
+            self.assertTrue(self.e.call('backup_item', id=uid)['magnet'].startswith('magnet:'))
+        token = 'b' * 36
+        self.assertEqual(self.e.call('remove', ids=ids, undoToken=token)['undoToken'], token)
+        self.assertFalse(self.e.ids())
+        self.assertEqual(set(self.e.call('undo_remove', undoToken=token)['ids']), set(ids))
+        self.e.restart()
+        self.assertEqual(self.e.ids(), set(ids))
+
+    def test_corrupt_checkpoint_report(self):
+        valid = self.e.add(9)['id']
+        self.e.stop()
+        (self.e.resume/'empty.fastresume').write_bytes(b'')
+        (self.e.resume/'broken.fastresume').write_bytes(b'bad checkpoint')
+        (self.e.resume/'alias.fastresume').symlink_to(self.e.resume/'broken.fastresume')
+        self.e.start()
+        self.assertEqual(self.e.ids(), {valid})
+        self.assertEqual(self.e.call('recovery_report')['failed'], 3)
+
+    def test_unmounted_destination(self):
+        result = self.e.call('add', magnet=magnet(2), options={'savePath':'/Volumes/MissingDriftTestVolume/Movies'})
+        self.assertFalse(result['ok'])
+        self.assertFalse(self.e.ids())
+
     def test_undo_keeps_files_and_restores_paused(self):
         token = 'a' * 36
         payload = self.e.root / 'downloads/test.bin'

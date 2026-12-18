@@ -147,7 +147,7 @@ func folderControls330() throws {
     defer { window.orderOut(nil); window.contentView = nil }
     RunLoop.current.run(until: Date().addingTimeInterval(0.12))
     var renders = Set<Data>()
-    for (x, name) in [(128,"actions"), (210,"cleanup"), (51,"rules")] {
+    for (x, name) in [(128,"actions"), (210,"cleanup"), (300,"activity"), (51,"rules")] {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = try #require(NSEvent.mouseEvent(with: type, location: NSPoint(x: CGFloat(x), y: host.bounds.height - 108),
                 modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,

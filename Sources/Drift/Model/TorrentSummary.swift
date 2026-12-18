@@ -35,6 +35,7 @@ struct TorrentSummary: Identifiable, Equatable {
 
     var primaryExtension = ""
     var trackerHost = ""
+    var driveMissing = false
     var seedPolicy = 0
     var completedOn: TimeInterval = 0
 

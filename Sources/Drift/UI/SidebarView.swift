@@ -20,6 +20,7 @@ struct SidebarView: View {
                         Label { Text(folder.name).fontWeight(model.activeFolder == folder.id ? .bold : .regular) } icon: { Image(systemName: folder.filters.icon).foregroundStyle(folder.tint) }
                     }
                 }
+                Button { model.libraryTool = .recovery } label: { Label("Backup & Recovery", systemImage: "externaldrive.badge.timemachine") }
                 Button { model.libraryTool = .folders } label: { Label("Smart Folders", systemImage: "folder.badge.gearshape") }
                 Button { model.libraryTool = .duplicates } label: { Label("Find Duplicates", systemImage: "square.on.square") }
                 Button { model.libraryTool = .history } label: { Label("History", systemImage: "clock.arrow.circlepath") }

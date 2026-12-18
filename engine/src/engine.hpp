@@ -26,6 +26,7 @@ namespace drift {
 enum class ContentLayout { original, subfolder, noSubfolder };
 
 struct AddOptions {
+  std::string restoreID;
   std::string savePath;
   bool stopped = false;
   bool sequential = false;
@@ -197,7 +198,11 @@ class Engine {
     TorrentMeta meta;
     std::chrono::steady_clock::time_point expires;
   };
-  std::optional<Removal> removal_;
+  std::vector<Removal> removals_;
+  std::set<std::string> pendingMountMoves_;
+  std::set<std::string> missingVolumes_;
+  std::set<std::string> resumeOnMount_;
+  int failedLoads_ = 0;
   boost::json::object undoRemoval(boost::json::object const& request);
 
   struct SessionStatsSnapshot {

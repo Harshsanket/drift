@@ -27,6 +27,7 @@ final class SpeedSettings {
     }
 
     struct ScheduleConfig: Codable, Equatable {
+        var condition: String?
         var enabled: Bool = false
         /// Minutes since midnight (0...1439). Default 09:00 -> 18:00.
         var startMinutes: Int = 9 * 60
@@ -91,7 +92,9 @@ final class SpeedSettings {
         sync()
         guard seconds > 0 else { return }
         timer = Task { [weak self] in
-            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            if ContinuousClock.now < deadline {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            }
             guard !Task.isCancelled, let self else { return }
             self.temporaryUntil = nil
             sync()
@@ -111,12 +114,13 @@ final class SpeedSettings {
         let before = activeLimits
         self.expensive = expensive
         self.constrained = constrained
+        if schedule.condition != nil { evaluateSchedule() }
         return activeLimits != before
     }
     var powerThrottled = false
     var activeLimits: Limits? {
         guard let profiles else { return nil }
-        return temporaryUntil != nil || powerThrottled || networkAlternative || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
+        return (temporaryUntil.map { $0 > Date.now } ?? false) || powerThrottled || networkAlternative || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -160,7 +164,13 @@ final class SpeedSettings {
     @discardableResult
     func evaluateSchedule(at date: Date = Date(), calendar: Calendar = .current) -> Bool {
         guard var profiles, schedule.enabled else { return false }
-        let desired = schedule.isActive(at: date, calendar: calendar)
+        let matches = switch schedule.condition {
+        case "Metered": expensive
+        case "Low Data": constrained
+        case "Unrestricted": !expensive && !constrained
+        default: true
+        }
+        let desired = matches && schedule.isActive(at: date, calendar: calendar)
         guard desired != profiles.alternativeEnabled else { return false }
         profiles.alternativeEnabled = desired
         persist(profiles)

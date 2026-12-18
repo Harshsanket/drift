@@ -101,9 +101,7 @@ struct TrackersTabView: View {
     }
 
     private func sample() {
-        let current = Set(rows.map(\.url))
-        history = history.filter { current.contains($0.key) }
-        for row in rows { history[row.url, default: TrackerHistory()].record(row.status) }
+        history = ObservationHistory.shared.trackers(torrentID,rows:rows)
     }
 
     private func statusColor(_ status: String) -> Color {

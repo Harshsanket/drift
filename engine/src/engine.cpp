@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <sys/mount.h>
 #include <fstream>
 #include <limits>
 #include <iostream>
@@ -61,6 +62,14 @@ bool parseRates(boost::json::value const& value, drift_limits::Limits& result) {
 namespace {
 
 namespace fs = std::filesystem;
+
+// A stale directory under /Volumes must never silently become the destination.
+static bool driveMissing(std::string const& path) {
+  if (path.rfind("/Volumes/", 0) != 0) return false;
+  auto root = path.substr(0, path.find('/', 9));
+  struct statfs st {};
+  return ::statfs(root.c_str(), &st) != 0 || root != st.f_mntonname;
+}
 using namespace std::chrono_literals;
 constexpr std::size_t kMaxTorrentMetadataBytes = 20u * 1024 * 1024;
 constexpr std::size_t kMaxImportedResumeBytes = 64u * 1024 * 1024;
@@ -212,9 +221,9 @@ bool Engine::init(std::string& error) {
     config_.savePath = home != nullptr ? std::string(home) + "/Downloads" : ".";
   }
   config_.savePath = expandHome(config_.savePath);
-  fs::create_directories(config_.savePath, ec);
+  if (!driveMissing(config_.savePath)) fs::create_directories(config_.savePath, ec);
   if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
-    fs::create_directories(expandHome(config_.session.incompleteTempDir), ec);
+    if (!driveMissing(expandHome(config_.session.incompleteTempDir))) fs::create_directories(expandHome(config_.session.incompleteTempDir), ec);
   }
 
   applyIPFilter();
@@ -428,8 +437,11 @@ void Engine::loadResumeFiles() {
   if (!fs::is_directory(dir, ec)) return;
   std::multimap<fs::file_time_type, fs::path, std::greater<>> checkpoints;
   for (auto const& entry : fs::directory_iterator(dir, ec)) {
-    if (!entry.is_regular_file()) continue;
     if (entry.path().extension() != ".fastresume") continue;
+    if (entry.is_symlink(ec) || !entry.is_regular_file(ec) || entry.file_size(ec) > kMaxImportedResumeBytes || ec) {
+      ++failedLoads_;
+      continue;
+    }
     auto const modified = entry.last_write_time(ec);
     checkpoints.emplace(ec ? fs::file_time_type::min() : modified, entry.path());
   }
@@ -437,19 +449,27 @@ void Engine::loadResumeFiles() {
   for (auto const& [modified, path] : checkpoints) {
     (void)modified;
     std::ifstream in(path, std::ios::binary);
-    if (!in) continue;
+    if (!in) { ++failedLoads_; continue; }
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (bytes.empty()) continue;
+    if (bytes.empty()) { ++failedLoads_; continue; }
     lt::error_code ec2;
     auto atp = lt::read_resume_data(
         lt::span<char const>(bytes.data(), static_cast<std::ptrdiff_t>(bytes.size())), ec2);
     if (ec2) {
+      ++failedLoads_;
       emitLog("resume load failed " + path.filename().string() + ": " + ec2.message());
       continue;
     }
     if (atp.save_path.empty()) atp.save_path = config_.savePath;
+    bool const offline = driveMissing(atp.save_path);
+    bool const restart = !(atp.flags & lt::torrent_flags::paused);
+    if (offline) {
+      atp.flags |= lt::torrent_flags::paused;
+      atp.flags &= ~lt::torrent_flags::auto_managed;
+    }
     auto handle = session_->add_torrent(std::move(atp), ec2);
     if (ec2) {
+      ++failedLoads_;
       emitLog("resume add failed " + path.filename().string() + ": " + ec2.message());
       continue;
     }
@@ -462,6 +482,10 @@ void Engine::loadResumeFiles() {
     // Older builds could save a hybrid magnet's resume data under its new
     // hash while leaving the torrent's organizer data under the original ID.
     if (id != v1 && !v1.empty() && meta_.count(id) == 0 && meta_.count(v1) > 0) id = v1;
+    if (offline) {
+      missingVolumes_.insert(id);
+      if (restart) resumeOnMount_.insert(id);
+    }
     registerTorrent(handle, std::move(id));
     applyTorrentSessionDefaults(handle);
   }
@@ -546,7 +570,20 @@ bool Engine::addMagnet(std::string const& uri, AddOptions const& options,
     return false;
   }
   auto const finalPath = effectiveSavePath(options);
+  if (!options.restoreID.empty()) {
+    auto hashes = atp.ti ? atp.ti->info_hashes() : atp.info_hashes;
+    if (options.restoreID != hashHex(hashes.get_best()) &&
+        (!hashes.has_v1() || options.restoreID != hashHex(hashes.v1))) {
+      error = "Backup identity mismatch";
+      return false;
+    }
+    atp.flags |= lt::torrent_flags::duplicate_is_error;
+  }
   applyAddOptions(atp, options);
+  if (driveMissing(atp.save_path) || driveMissing(finalPath)) {
+    error = "Connect the destination drive before adding this download.";
+    return false;
+  }
   auto handle = session_->add_torrent(std::move(atp), ec);
   if (ec) {
     error = "add failed: " + ec.message();
@@ -598,7 +635,20 @@ bool Engine::addTorrentFile(std::string const& bytes, AddOptions const& options,
   auto const finalPath = effectiveSavePath(options);
   lt::add_torrent_params atp;
   atp.ti = std::make_shared<lt::torrent_info>(info);
+  if (!options.restoreID.empty()) {
+    auto hashes = atp.ti ? atp.ti->info_hashes() : atp.info_hashes;
+    if (options.restoreID != hashHex(hashes.get_best()) &&
+        (!hashes.has_v1() || options.restoreID != hashHex(hashes.v1))) {
+      error = "Backup identity mismatch";
+      return false;
+    }
+    atp.flags |= lt::torrent_flags::duplicate_is_error;
+  }
   applyAddOptions(atp, options);
+  if (driveMissing(atp.save_path) || driveMissing(finalPath)) {
+    error = "Connect the destination drive before adding this download.";
+    return false;
+  }
   auto handle = session_->add_torrent(std::move(atp), ec);
   if (ec) {
     error = "add failed: " + ec.message();
@@ -810,7 +860,9 @@ void Engine::popAlerts() {
       applyIncompleteExtension(finished->handle, false);
       auto metaIt = meta_.find(hash);
       if (metaIt != meta_.end()) {
-        if (!metaIt->second.finalSavePath.empty()) {
+        if (driveMissing(metaIt->second.finalSavePath)) {
+          pendingMountMoves_.insert(hash);
+        } else if (!metaIt->second.finalSavePath.empty()) {
           auto const st = finished->handle.status(lt::torrent_handle::query_save_path);
           if (st.save_path != metaIt->second.finalSavePath) {
             std::error_code ec;
@@ -820,7 +872,7 @@ void Engine::popAlerts() {
               else emitLog("Smart Folder destination unavailable");
             } else {
               fs::create_directories(metaIt->second.finalSavePath, ec);
-              finished->handle.move_storage(metaIt->second.finalSavePath);
+              if (!ec) finished->handle.move_storage(metaIt->second.finalSavePath, lt::move_flags_t::fail_if_exist);
             }
           }
           metaIt->second.folderMove = false;
@@ -855,7 +907,7 @@ void Engine::popAlerts() {
 
 void Engine::tick() {
   if (!playToken_.empty() && std::chrono::steady_clock::now() >= playExpiry_) restorePlayback();
-  if (removal_ && std::chrono::steady_clock::now() >= removal_->expires) removal_.reset();
+  if (!removals_.empty() && std::chrono::steady_clock::now() >= removals_.front().expires) removals_.clear();
   if (!session_) return;
   popAlerts();
   auto const now = unixNow();
@@ -879,6 +931,50 @@ void Engine::tick() {
   if (now == lastStatsPostedAt_) return;
   session_->post_session_stats();
   lastStatsPostedAt_ = now;
+  for (auto it = pendingMountMoves_.begin(); it != pendingMountMoves_.end();) {
+    auto m = meta_.find(*it);
+    auto h = find(*it);
+    if (m != meta_.end() && h.is_valid() && !m->second.finalSavePath.empty()) {
+      auto& meta = m->second;
+      if (driveMissing(meta.finalSavePath)) { ++it; continue; }
+      auto const status = h.status(lt::torrent_handle::query_save_path);
+      if (status.is_finished && status.save_path != meta.finalSavePath) {
+        std::error_code ec;
+        if (!meta.folderMove) fs::create_directories(meta.finalSavePath,ec);
+        if (!ec && fs::is_directory(meta.finalSavePath,ec))
+          h.move_storage(meta.finalSavePath,lt::move_flags_t::fail_if_exist);
+        else emitLog("Destination unavailable after reconnect");
+        meta.finalSavePath.clear();
+        meta.folderMove = false;
+        configDirty_ = true;
+      }
+    }
+    it = pendingMountMoves_.erase(it);
+  }
+  std::map<std::string,bool> drives;
+  for (auto const& st : statuses) {
+    if (missingVolumes_.empty() && st.save_path.rfind("/Volumes/",0) != 0) continue;
+    auto const id = torrentHash(st.handle);
+    bool offline = false;
+    if (st.save_path.rfind("/Volumes/",0) == 0) {
+      auto root = st.save_path.substr(0, st.save_path.find('/',9));
+      if (!drives.count(root)) drives[root] = driveMissing(root);
+      offline = drives[root];
+    }
+    if (offline) {
+      bool const wasRunning = !(st.flags & lt::torrent_flags::paused);
+      if (missingVolumes_.insert(id).second && (wasRunning || st.errc)) resumeOnMount_.insert(id);
+      if (wasRunning || (st.flags & lt::torrent_flags::auto_managed)) {
+        st.handle.unset_flags(lt::torrent_flags::auto_managed);
+        st.handle.pause();
+      }
+    } else if (missingVolumes_.erase(id) && resumeOnMount_.erase(id)) {
+      st.handle.clear_error();
+      st.handle.force_recheck();
+      if (queueLimit_) st.handle.set_flags(lt::torrent_flags::auto_managed);
+      else st.handle.resume();
+    }
+  }
   std::int64_t payloadRate = 0;
   for (auto const& status : statuses)
     if (!(status.flags & lt::torrent_flags::paused)) payloadRate += status.download_payload_rate;
@@ -1147,6 +1243,7 @@ boost::json::object Engine::summary(lt::torrent_status const& status, std::strin
         break;
     }
   }
+  if (missingVolumes_.count(hash) || pendingMountMoves_.count(hash)) out["driveMissing"] = true;
   out["status"] = state;
   if (metaIt != meta_.end() && !metaIt->second.category.empty()) {
     out["category"] = metaIt->second.category;
@@ -1398,6 +1495,10 @@ boost::json::object Engine::add(boost::json::object const& request) {
     }
   }
 
+  if (auto id = request.if_contains("restoreID"); id && id->is_string()) {
+    options.restoreID = id->as_string().c_str();
+    options.stopped = true;
+  }
   std::string hash;
   std::string error;
   bool ok = false;
@@ -1445,7 +1546,7 @@ boost::json::object Engine::remove(boost::json::object const& request) {
   if (auto const* value = request.if_contains("deleteFiles"); value && value->is_bool()) {
     deleteFiles = value->as_bool();
   }
-  removal_.reset();
+  removals_.clear();
   auto const* token = request.if_contains("undoToken");
   boost::json::array removed, failed;
   for (auto const& id : ids) {
@@ -1466,11 +1567,11 @@ boost::json::object Engine::remove(boost::json::object const& request) {
       failed.push_back(boost::json::value(id));
       continue;
     }
-    if (!deleteFiles && ids.size() == 1 && handle.is_valid() && token &&
+    if (!deleteFiles && handle.is_valid() && token &&
         token->is_string() && token->as_string().size() == 36) {
       auto params = handle.get_resume_data(lt::torrent_handle::save_info_dict);
       if (!params.save_path.empty()) {
-        removal_.emplace(Removal{id, token->as_string().c_str(), std::move(params),
+        removals_.push_back(Removal{id, token->as_string().c_str(), std::move(params),
                                  meta_[id], std::chrono::steady_clock::now() + std::chrono::seconds(30)});
       }
     }
@@ -1481,6 +1582,9 @@ boost::json::object Engine::remove(boost::json::object const& request) {
                                deleteFiles ? lt::session::delete_files
                                            : lt::remove_flags_t{});
     }
+    pendingMountMoves_.erase(id);
+    missingVolumes_.erase(id);
+    resumeOnMount_.erase(id);
     torrentIDs_.erase(it->second);
     torrents_.erase(it);
     meta_.erase(id);
@@ -1498,35 +1602,41 @@ boost::json::object Engine::remove(boost::json::object const& request) {
         " torrent(s). Check storage permissions and retry. Their files were kept.";
     out["failed"] = std::move(failed);
   }
-  if (removal_) out["undoToken"] = removal_->token;
+  if (!removals_.empty()) out["undoToken"] = removals_.front().token;
   out["removed"] = std::move(removed);
   return out;
 }
 
 boost::json::object Engine::undoRemoval(boost::json::object const& request) {
   auto const* token = request.if_contains("undoToken");
-  if (!removal_ || !token || !token->is_string() || token->as_string() != removal_->token.c_str() ||
-      std::chrono::steady_clock::now() >= removal_->expires)
+  if (removals_.empty() || !token || !token->is_string() || token->as_string() != removals_.front().token.c_str() ||
+      std::chrono::steady_clock::now() >= removals_.front().expires)
     return errorResponse("undo_remove", "Undo is no longer available.");
-  auto saved = std::move(*removal_);
-  removal_.reset();
-  auto& params = saved.params;
-  // The files may have changed outside Drift. Never trust checkpoint piece claims.
-  params.have_pieces.clear();
-  params.verified_pieces.clear();
-  params.unfinished_pieces.clear();
-  params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::seed_mode);
-  params.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
-  lt::error_code ec;
-  auto handle = session_->add_torrent(std::move(params), ec);
-  if (ec) return errorResponse("undo_remove", ec.message());
-  registerTorrent(handle, saved.id);
-  meta_[saved.id] = std::move(saved.meta);
-  configDirty_ = true;
-  applyTorrentSessionDefaults(handle);
-  saveResume(handle);
+  auto batch = std::move(removals_);
+  removals_.clear();
+  boost::json::array restored;
+  for (auto& saved : batch) {
+    if (torrents_.count(saved.id) || driveMissing(saved.params.save_path)) continue;
+    auto& params = saved.params;
+    // The files may have changed outside Drift. Never trust checkpoint piece claims.
+    params.have_pieces.clear();
+    params.verified_pieces.clear();
+    params.unfinished_pieces.clear();
+    params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::seed_mode);
+    params.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
+    lt::error_code ec;
+    auto handle = session_->add_torrent(std::move(params), ec);
+    if (ec) continue;
+    registerTorrent(handle, saved.id);
+    meta_[saved.id] = std::move(saved.meta);
+    configDirty_ = true;
+    applyTorrentSessionDefaults(handle);
+    saveResume(handle);
+    restored.emplace_back(saved.id);
+  }
   broadcastState(false);
-  return {{"op", "undo_remove"}, {"ok", true}, {"id", saved.id}};
+  if (restored.empty()) return errorResponse("undo_remove", "No torrents restored. Check for duplicates or disconnected drives.");
+  return {{"op", "undo_remove"}, {"ok", true}, {"id", restored.front()}, {"ids",restored}};
 }
 
 boost::json::object Engine::startStop(boost::json::object const& request, bool start) {
@@ -1543,6 +1653,8 @@ boost::json::object Engine::startStop(boost::json::object const& request, bool s
   for (auto const& id : ids) {
     auto handle = find(id);
     if (!handle.is_valid()) continue;
+    if (!start) resumeOnMount_.erase(id);
+    if (start && missingVolumes_.count(id)) continue;
     if (start) {
       if (queueLimit_) handle.set_flags(lt::torrent_flags::auto_managed);
       else handle.resume();
@@ -2049,8 +2161,13 @@ boost::json::object Engine::importQbittorrent(boost::json::object const& request
   };
 
   for (auto const& entry : fs::directory_iterator(directory, ec)) {
-    if (!entry.is_regular_file()) continue;
     if (entry.path().extension() != ".fastresume") continue;
+    if (entry.is_symlink(ec) || !entry.is_regular_file(ec) || entry.file_size(ec) > kMaxImportedResumeBytes || ec) {
+      withResume.insert(entry.path().stem().string());
+      ++skipped;
+      if (errors.size() < 12) errors.emplace_back("Invalid or oversized resume file");
+      continue;
+    }
     auto stem = entry.path().stem().string();
     withResume.insert(stem);
     auto torrentPath = directory / (stem + ".torrent");
@@ -2427,7 +2544,7 @@ boost::json::object Engine::setCategory(boost::json::object const& request) {
           meta.finalSavePath = targetDir;
         } else {
           auto const st = handle.status(lt::torrent_handle::query_save_path);
-          if (st.save_path != targetDir) {
+          if (st.save_path != targetDir && !driveMissing(targetDir)) {
             std::error_code ec;
             fs::create_directories(targetDir, ec);
             handle.move_storage(targetDir);
@@ -2675,6 +2792,25 @@ boost::json::object Engine::handle(boost::json::object const& request) {
       auto const* id = request.if_contains("id");
       if (!id || !id->is_string()) return errorResponse("peers", "missing id");
       return peers(id->as_string().c_str());
+    }
+    if (name == "recovery_report") return {{"op",name},{"ok",true},{"failed",failedLoads_}};
+    if (name == "backup_item") {
+      auto id = request.if_contains("id");
+      if (!id || !id->is_string()) return errorResponse(name, "missing id");
+      auto h = find(id->as_string().c_str());
+      if (!h.is_valid()) return errorResponse(name, "unknown torrent");
+      auto params = h.get_resume_data(lt::torrent_handle::save_info_dict);
+      boost::json::object result{{"op",name},{"ok",true}};
+      if (!params.ti) result["magnet"] = lt::make_magnet_uri(params);
+      else {
+        auto bytes = lt::write_torrent_file_buf(params, {});
+        if (bytes.size() > kMaxTorrentMetadataBytes) return errorResponse(name,"Metadata too large");
+        result["torrent"] = base64Encode({bytes.data(),bytes.size()});
+      }
+      boost::json::array priorities;
+      for (auto priority : params.file_priorities) priorities.emplace_back(apiPriority(priority));
+      result["priorities"] = std::move(priorities);
+      return result;
     }
     if (name == "export_torrent") {
       auto const* id = request.if_contains("id");
@@ -3350,13 +3486,13 @@ boost::json::object Engine::setSessionSettings(boost::json::object const& reques
   if (auto const* save = obj.if_contains("savePath"); save && save->is_string() && !save->as_string().empty()) {
     config_.savePath = expandHome(save->as_string().c_str());
     std::error_code ec;
-    fs::create_directories(config_.savePath, ec);
+    if (!driveMissing(config_.savePath)) fs::create_directories(config_.savePath, ec);
   }
   parseSessionSettings(obj, config_.session);
   drift_limits::publish(config_.session.peerRates);
   if (config_.session.incompleteTempDirEnabled && !config_.session.incompleteTempDir.empty()) {
     std::error_code ec;
-    fs::create_directories(expandHome(config_.session.incompleteTempDir), ec);
+    if (!driveMissing(expandHome(config_.session.incompleteTempDir))) fs::create_directories(expandHome(config_.session.incompleteTempDir), ec);
   }
 
   bool listenChanged = (prevPort != config_.session.listenPort)

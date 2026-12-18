@@ -297,6 +297,7 @@ final class EmbeddedStore: @unchecked Sendable {
             uploadLimit: Int(int(json["uploadLimit"])),
             primaryExtension: string(json["primaryExtension"]) ?? "",
             trackerHost: string(json["trackerHost"]) ?? "",
+            driveMissing: bool(json["driveMissing"]),
             seedPolicy: Int(int(json["seedPolicy"])),
             completedOn: double(json["completedOn"])
         )
@@ -1235,13 +1236,13 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         }
     }
 
-    func mediaRange(id: String, index: Int, token: String, offset: Int64) async throws -> MediaRange {
-        let result = try await request(["op": "playback", "id": id, "index": index, "token": token, "offset": offset])
+    func mediaRange(id: String, index: Int, token: String, offset: Int64, next: Int = -1) async throws -> MediaRange {
+        let result = try await request(["op": "playback", "next": next, "id": id, "index": index, "token": token, "offset": offset])
         guard let root = result["root"] as? String, let path = result["path"] as? String,
               let count = result["bytes"] as? Int, let size = result["size"] as? Int64 else {
             throw EmbeddedEngineError.protocolError("Media unavailable")
         }
-        return MediaRange(root: root, path: path, available: count, size: size)
+        return MediaRange(root: root, path: path, available: count, size: size, wait: result["wait"] as? Int ?? 0)
     }
 
     func endPlayback(_ token: String) async {
@@ -1457,9 +1458,26 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             guard let self else { return }
             do {
                 var command: [String: Any] = ["op": "remove", "ids": ids, "deleteFiles": deleteFiles]
-                if !deleteFiles && ids.count == 1 { command["undoToken"] = UUID().uuidString }
+                if !deleteFiles {
+                    let wanted = Set(ids)
+                    let rows = self.store.summaries().filter { wanted.contains($0.id) }
+                    if !rows.isEmpty {
+                        let schedules = await MainActor.run {
+                            TorrentScheduleStore.shared.allSchedules.filter { wanted.contains($0.key) }
+                        }
+                        let items = try await self.snapshot(rows)
+                        try await self.vault.save(LibraryArchive(items: items, schedules: schedules), kind: "Removed")
+                    }
+                    command["undoToken"] = UUID().uuidString
+                }
                 let response = try await self.request(command)
-                self.store.remove(response["removed"] as? [String] ?? [])
+                let removed = response["removed"] as? [String] ?? []
+                self.store.remove(removed)
+                if self === Self.shared {
+                    await MainActor.run {
+                        for id in removed { TorrentScheduleStore.shared.setSchedule(.init(), for: id) }
+                    }
+                }
                 if let token = response["undoToken"] as? String { await onUndo(token) }
                 self.notifyUpdate()
             } catch {
@@ -1525,6 +1543,11 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
             "ids": ids,
             "firstLastPiecePriority": !summary.firstLastPiecePriority,
         ])
+    }
+
+    func customSeedPolicy(_ policy:Int, ids:[String]) {
+        guard !ids.isEmpty, (-525600 ... -2).contains(policy) || (1...100000).contains(policy) else { return }
+        mutate(["op":"set_flags","ids":ids,"seedPolicy":policy],refresh:true)
     }
 
     func setSeedPolicy(_ policy: SeedPolicy, ids: [String]) {
@@ -2018,5 +2041,52 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
         let tail = text[range.upperBound...]
         let value = String(tail.prefix { $0 != "&" })
         return value.removingPercentEncoding?.replacingOccurrences(of: "+", with: " ")
+    }
+}
+
+extension EmbeddedEngine {
+    var vault: RecoveryVault {
+        self === Self.shared ? .shared : RecoveryVault(root: stateDir.appending(path: "Recovery"))
+    }
+
+    func failedResumes() async throws -> Int {
+        try await request(["op":"recovery_report"])["failed"] as? Int ?? 0
+    }
+
+    func snapshot(_ rows: [TorrentSummary]) async throws -> [SavedTorrent] {
+        var items = [SavedTorrent]()
+        var bytes = 0
+        for row in rows {
+            try Task.checkCancellation()
+            let raw = try await request(["op":"backup_item", "id":row.id])
+            let data = (raw["torrent"] as? String).flatMap { Data(base64Encoded: $0) }
+            let magnet = raw["magnet"] as? String
+            bytes += (data?.count ?? 0) + (magnet?.utf8.count ?? 0)
+            guard bytes < ArchiveCipher.cap else { throw VaultError.large }
+            items.append(SavedTorrent(id: row.id, name: row.name, path: row.savePath, torrent: data,
+                magnet: magnet, tags: row.tags, category: row.category, download: row.downloadLimit,
+                upload: row.uploadLimit, seedPolicy: row.seedPolicy, sequential: row.sequential,
+                edges: row.firstLastPiecePriority, superSeed: row.superSeeding,
+                priorities: raw["priorities"] as? [Int] ?? []))
+        }
+        return items
+    }
+
+    func restore(_ item: SavedTorrent, destination: String?) async throws {
+        let options: [String:Any] = ["savePath":destination ?? item.path, "stopped":true,
+            "sequential":item.sequential, "firstLastPiecePriority":item.edges, "autoManaged":false,
+            "tags":item.tags, "category":item.category ?? ""]
+        var command: [String:Any] = ["op":"add","restoreID":item.id,"options":options]
+        if let data = item.torrent { command["torrent"] = data.base64EncodedString() }
+        else { command["magnet"] = item.magnet }
+        let result = try await request(command)
+        defer { refreshSoon() }
+        guard let id = result["id"] as? String else { throw VaultError.invalid }
+        _ = try await request(["op":"set_flags","ids":[id],"seedPolicy":item.seedPolicy,"superSeeding":item.superSeed])
+        _ = try await request(["op":"set_torrent_limits","ids":[id],"downloadLimit":max(0,item.download),
+                               "uploadLimit":max(0,item.upload)])
+        for (index, priority) in item.priorities.enumerated() where priority != 1 {
+            _ = try await request(["op":"file_priority","id":id,"fileIndex":index,"priority":priority])
+        }
     }
 }

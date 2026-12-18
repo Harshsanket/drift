@@ -39,11 +39,12 @@ struct LibraryTools: View {
             case .commands: palette
             case .verify: DigestView()
             case .history: history
+            case .recovery: RecoveryView(model: model)
             case .folders: FolderEditor(model: model)
             }
         }
         .padding(22)
-        .frame(width: 590, height: tool == .folders ? 460 : 398, alignment: .topLeading)
+        .frame(width: 590, height: tool == .recovery ? 550 : tool == .folders ? 460 : 398, alignment: .topLeading)
     }
 
     private var history: some View {
@@ -98,7 +99,8 @@ struct LibraryTools: View {
             ("Smart folders", { tool = .folders }),
             ("Clear torrent filters", { model.clearTorrentFilters(); dismiss() }),
             ("Show statistics", { model.toggleStatsPane(true); dismiss() }),
-            ("Find duplicate torrents", { tool = .duplicates })
+            ("Find duplicate torrents", { tool = .duplicates }),
+            ("Backup and recovery", { tool = .recovery })
         ]
         if model.isConnected {
             items.append(("Pause all torrents", { model.pauseAll(); dismiss() }))
@@ -210,8 +212,17 @@ struct FolderEditor: View {
                     Text("Rules").tag(0)
                     Text("Actions").tag(1)
                     Text("Cleanup").tag(2)
+                    Text("Activity").tag(3)
                 }.pickerStyle(.segmented).labelsHidden()
-                if section == 2 {
+                if section == 3 {
+                    List(library.events) { event in
+                        HStack {
+                            Text(event.date.formatted()).foregroundStyle(.secondary)
+                            Text(event.name)
+                        }
+                    }.overlay { if library.events.isEmpty { Text("No recent automation activity") } }
+                    Button("Clear activity") { library.log(nil) }.disabled(library.events.isEmpty)
+                } else if section == 2 {
                     Picker("Remove stopped torrents after completion", selection: $rule.filters.cleanupDays) {
                         Text("Never").tag(0)
                         ForEach([7,30,90], id: \.self) { Text("\($0) days").tag($0) }
@@ -329,8 +340,13 @@ struct FolderEditor: View {
                 TextField("Days", value: $rule.filters.days, format: .number.grouping(.never))
                 Text("days")
             }
-            Text("Zero means no limit. Type uses the largest file’s extension. All enabled conditions must match.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Picker("Conditions",selection: Binding(get:{ rule.filters.anyCondition == true },set:{ rule.filters.anyCondition = $0 })) {
+                    Text("All").tag(false)
+                    Text("Any").tag(true)
+                }.frame(width:190)
+                Text("Zero means no limit. Type uses the largest file.").font(.caption).foregroundStyle(.secondary)
+            }
             if rule.filters.routing == "On add" && rule.filters.needsMetadata {
                 Text("Choose Manual or On finish in Actions for metadata rules.").foregroundStyle(.orange)
             }

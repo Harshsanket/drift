@@ -1,11 +1,12 @@
 #!/bin/bash
 # Scripts/package-dmg.sh — Drift Stage B release artifact (E5).
 #
-# Produces an arm64-only, ad-hoc signed, hardened-runtime DMG containing the
+# Produces an arm64-only, signed, hardened-runtime DMG containing the
 # app + embedded drift-engine + tunnel helper, an EULA and a styled background.
 # Also generates dist/appcast.xml (Sparkle EdDSA) and release notes.
 #
-# No Developer ID / notarization (D20). GitHub release upload is intentionally
+# Pass --notarize with DRIFT_DEVELOPER_ID and DRIFT_NOTARY_PROFILE for Apple signing.
+# GitHub release upload is intentionally
 # NOT automatic: every publish needs explicit user confirmation (D16). The
 # exact `gh release create` command is printed at the end; run it yourself.
 #
@@ -19,14 +20,29 @@ BUILD="${BUILD:-$(plutil -extract CFBundleVersion raw Support/Info.plist)}"
 TAG="${TAG:-v$VERSION}"
 SKIP_BUILD=0
 HEADLESS=0
+NOTARIZE=0
 for option in "$@"; do
     case "$option" in
         --skip-build) SKIP_BUILD=1 ;;
+        --notarize) NOTARIZE=1 ;;
         --headless) HEADLESS=1 ;;
         *) echo "unknown argument: $option" >&2; exit 2 ;;
     esac
 done
 
+SIGN_ARGS=(-s -)
+SIGNING="ad-hoc, unnotarized"
+if [[ "$NOTARIZE" == 1 ]]; then
+    : "${DRIFT_DEVELOPER_ID:?Set the full Developer ID Application identity}"
+    : "${DRIFT_NOTARY_PROFILE:?Set a notarytool keychain profile}"
+    if [[ "$DRIFT_DEVELOPER_ID" != "Developer ID Application: "* ]] ||
+        ! security find-identity -v -p codesigning | grep -Fq -- "\"$DRIFT_DEVELOPER_ID\""; then
+        echo "No matching Developer ID Application identity" >&2
+        exit 1
+    fi
+    SIGN_ARGS=(--timestamp -s "$DRIFT_DEVELOPER_ID")
+    SIGNING="Developer ID Application, notarized"
+fi
 DIST_DIR="${DIST_DIR:-dist}"
 APP="$DIST_DIR/Drift.app"
 DMG="$DIST_DIR/Drift-$VERSION-arm64.dmg"
@@ -37,8 +53,10 @@ STAGE=""
 MNT=""
 TMP_KEY=""
 HELPER_CHECK_DIR=""
+NOTARY_TEMP=""
 
 cleanup() {
+    [[ -n "$NOTARY_TEMP" ]] && rm -rf "$NOTARY_TEMP"
     [[ -n "$MNT" && -d "$MNT" ]] && hdiutil detach "$MNT" -quiet 2>/dev/null || true
     [[ -n "$STAGE" && -d "$STAGE" ]] && rm -rf "$STAGE"
     [[ -n "$TMP_KEY" && -f "$TMP_KEY" ]] && rm -f "$TMP_KEY"
@@ -56,6 +74,7 @@ PUBLIC_BASE64="$(base64 -i "$PUB_KEY" | tr -d '\n')"
 TMP_KEY="$(mktemp)"
 base64 -i "$RAW_KEY" | tr -d '\n' > "$TMP_KEY"
 
+SWIFT_PRODUCTS="$(swift build --show-bin-path --configuration release --arch arm64)"
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "== building embedded engine =="
     ( cd engine && ./build.sh )
@@ -64,7 +83,6 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     swift build --configuration release --arch arm64
 fi
 
-SWIFT_PRODUCTS="$(swift build --show-bin-path --configuration release --arch arm64)"
 BIN="$SWIFT_PRODUCTS/Drift"
 HELPER="$SWIFT_PRODUCTS/drift-tunnel-helper"
 ENGINE="engine/build/drift-engine"
@@ -83,7 +101,7 @@ rm -rf "$APP" "$DMG" "$ZIP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/Drift"
 cp "$SWIFT_PRODUCTS/drift-power-helper" "$APP/Contents/MacOS/drift-power-helper"
-codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-power-helper"
+codesign --force --options runtime "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/drift-power-helper"
 cp "$HELPER" "$APP/Contents/MacOS/drift-tunnel-helper"
 cp "$ENGINE" "$APP/Contents/MacOS/drift-engine"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -140,14 +158,14 @@ for NAME in Drift drift-engine drift-tunnel-helper; do
     fi
 done
 
-echo "== signing (ad-hoc, hardened runtime, no sandbox) =="
+echo "== signing (hardened runtime) =="
 for fw in "$APP/Contents/Frameworks/"*.framework; do
     [[ -d "$fw" ]] || continue
-    codesign --force --deep --options runtime -s - "$fw"
+    codesign --force --deep --options runtime "${SIGN_ARGS[@]}" "$fw"
 done
-codesign --force --options runtime --entitlements Scripts/entitlements-release.plist -s - "$APP/Contents/MacOS/drift-tunnel-helper"
-codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-engine"
-codesign --force --options runtime --entitlements Scripts/entitlements-release.plist -s - "$APP"
+codesign --force --options runtime --entitlements Scripts/entitlements-release.plist "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/drift-tunnel-helper"
+codesign --force --options runtime "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/drift-engine"
+codesign --force --options runtime --entitlements Scripts/entitlements-release.plist "${SIGN_ARGS[@]}" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 # The manifest must hash the already-signed binaries. Adding it invalidates
@@ -184,13 +202,22 @@ SIG="$(DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 printf '%s' "$SIG" > "$MANIFEST.sig"
 mv "$MANIFEST_PLAIN" "$MANIFEST"
 
-codesign --force --options runtime --entitlements Scripts/entitlements-release.plist -s - "$APP"
+codesign --force --options runtime --entitlements Scripts/entitlements-release.plist "${SIGN_ARGS[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 
 if otool -L "$APP/Contents/MacOS/drift-engine" | grep -q "/opt/homebrew"; then
     echo "error: engine still links Homebrew dylibs" >&2
     otool -L "$APP/Contents/MacOS/drift-engine" >&2
     exit 1
+fi
+
+if [[ "$NOTARIZE" == 1 ]]; then
+    NOTARY_TEMP="$(mktemp -d)"
+    ditto -c -k --keepParent "$APP" "$NOTARY_TEMP/Drift.zip"
+    xcrun notarytool submit "$NOTARY_TEMP/Drift.zip" --keychain-profile "$DRIFT_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
+    spctl --assess --type execute "$APP"
 fi
 
 echo "== staging DMG contents =="
@@ -239,6 +266,13 @@ if [[ $CREATE_STATUS -ne 0 || ! -f "$DMG" ]]; then
     hdiutil create -volname "Drift $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 fi
 
+if [[ "$NOTARIZE" == 1 ]]; then
+    codesign --force "${SIGN_ARGS[@]}" "$DMG"
+    xcrun notarytool submit "$DMG" --keychain-profile "$DRIFT_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG"
+    xcrun stapler validate "$DMG"
+fi
+
 echo "== creating ZIP =="
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
 ZIP_LIST="$(mktemp)"
@@ -260,18 +294,18 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Play supported videos and audio from the Files tab as verified pieces arrive.
-- Organize torrents with Smart Folder presets, filters, automatic destinations and optional cleanup that keeps files on disk.
-- Compare duplicate content, set individual seeding limits and review tracker health and peer contributions.
-- Switch to alternative speed limits automatically on metered or Low Data Mode networks.
+- Back up torrent metadata, tags, schedules, Smart Folders and selected preferences. Encrypted exports can move between Macs. Copy downloaded files separately.
+- Undo a batch removal, review recovery history and reconnect missing drives without restarting manually paused torrents.
+- Resume playback, play selected episodes in order and see buffering estimates.
+- Review tracker history, peer contributions and speed trends. Set custom seeding limits.
+- Combine Smart Folder conditions, review automation activity and schedule speed profiles by network type.
+- Fix rapid pause and resume, temporary speed limit expiry and clipped transfer details.
 
 ## Install
 
 1. Open \`Drift-$VERSION-arm64.dmg\` and drag Drift to Applications, or
    unzip \`Drift-$VERSION-arm64.zip\` and move Drift.app to Applications.
-2. First launch: macOS Gatekeeper may block the ad-hoc build. Open
-   **System Settings → Privacy & Security → Open Anyway**, or run
-   \`xattr -dr com.apple.quarantine /Applications/Drift.app\`.
+2. Signing status is $SIGNING. Verify the download before opening.
 3. The embedded engine starts automatically; no server configuration is
    needed. Import an existing qBittorrent \`BT_backup\` folder from Settings
    if you are migrating.
@@ -291,7 +325,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds media playback, advanced Smart Folders, duplicate review, individual seeding limits, tracker and peer insights, and automatic network speed profiles.]]></description>
+      <description><![CDATA[Drift $VERSION adds encrypted backups, selective restore, batch undo, drive recovery, playlists, transfer history and more flexible automation. It also fixes rapid pause and resume and temporary speed limit expiry.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"
@@ -329,8 +363,7 @@ echo "artifact:  $DMG"
 echo "zip:       $ZIP"
 echo "appcast:   $APPCAST"
 echo "notes:     $NOTES"
-echo "signing:   ad-hoc (no Developer ID, no notarization — D20)"
-echo "gatekeeper: users must use System Settings → Privacy & Security → Open Anyway"
+echo "signing:   $SIGNING"
 echo
 echo "publish (requires explicit user confirmation — D16):"
 echo "  gh release create $TAG \"$DMG\" \"$ZIP\" \"$APPCAST\" \\"

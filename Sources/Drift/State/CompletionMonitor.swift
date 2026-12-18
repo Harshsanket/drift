@@ -121,7 +121,8 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
             TransferLibrary.shared.record(torrent.name)
             anyCompletedThisTick = true
             let sched = TorrentScheduleStore.shared.schedule(for: torrent.id)
-            if notifyEnabled || (sched.enabled && sched.notifyOnCompletion) {
+            let tag = AppSettings.shared.notificationTag.trimmingCharacters(in:.whitespacesAndNewlines)
+            if (notifyEnabled && (tag.isEmpty || torrent.tags.contains(tag))) || (sched.enabled && sched.notifyOnCompletion) {
                 sendCompletion(id: torrent.id, name: torrent.name)
             }
             if scriptEnabled, !scriptCommand.isEmpty {

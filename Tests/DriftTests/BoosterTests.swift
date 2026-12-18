@@ -147,7 +147,11 @@ struct DownloadSidecarTests {
     speed.temporaryAlternative(seconds: 1) { updates += 1 }
     #expect(original != speed.activeLimits)
     try await Task.sleep(for: .milliseconds(1200))
-    #expect(original == speed.activeLimits && updates == 2)
+    #expect(original == speed.activeLimits)
+    // Other AppKit tests can occupy the main actor past both deadlines.
+    // Wait for notification delivery separately from the effective limit.
+    for _ in 0..<50 where updates < 2 { try await Task.sleep(for:.milliseconds(10)) }
+    #expect(updates == 2)
     #expect(DownloadCenter.httpURL("file:///tmp/a") == nil)
     #expect(DownloadCenter.httpURL("https://u:p@example.org/a") == nil)
     let url = try #require(DownloadCenter.httpURL("https://example.org/a"))

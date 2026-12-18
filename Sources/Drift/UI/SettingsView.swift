@@ -320,6 +320,8 @@ struct SettingsView: View {
                         }
                     }
                 if app.completionNotifications {
+                    TextField("Torrent tag filter (blank for all)", text:$app.notificationTag)
+                    Text("Scheduled completion alerts override the tag filter.").font(.caption).foregroundStyle(.secondary)
                     if completion.authorizationStatus == .denied {
                         HStack {
                             Text("Notifications are turned off for Drift in macOS System Settings.")

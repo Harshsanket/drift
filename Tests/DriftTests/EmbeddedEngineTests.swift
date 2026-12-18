@@ -265,6 +265,56 @@ final class EmbeddedEngineTests: XCTestCase {
     }
 
 
+    func testBackup331() async throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let binary = root.appendingPathComponent("engine/build/drift-engine")
+        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
+            throw XCTSkip("engine/build/drift-engine missing — run engine/build.sh first")
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drift-embedded-file-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        stateDir = dir
+        let socket = "/tmp/drift-embedded-\(UUID().uuidString.prefix(8)).sock"
+        let embedded = EmbeddedEngine(stateDir: dir, socketPath: socket, binaryURL: binary)
+        engine = embedded
+        _ = try await embedded.start()
+
+        // Single-file fixture with one tracker and one url-list web seed.
+        let torrentBase64 = "ZDg6YW5ub3VuY2UyNzpodHRwOi8vMTI3LjAuMC4xOjEvYW5ub3VuY2U0OmluZm9kNjpsZW5ndGhpMTAyNGU0Om5hbWU4OnRlc3QuYmluMTI6cGllY2UgbGVuZ3RoaTE2Mzg0ZTY6cGllY2VzMjA6AAAAAAAAAAAAAAAAAAAAAAAAAABlODp1cmwtbGlzdDIzOmh0dHA6Ly8xMjcuMC4wLjE6MS9maWxlZQ=="
+        let torrentData = try XCTUnwrap(Data(base64Encoded: torrentBase64))
+        let torrentURL = dir.appendingPathComponent("fixture.torrent")
+        try torrentData.write(to: torrentURL)
+
+        embedded.addTorrent(source: .torrentFile(torrentURL), options: AddOptions())
+        let listed = try await waitUntil(timeout: 10) {
+            embedded.loadTorrents().contains { $0.id.count == 40 }
+        }
+        XCTAssertTrue(listed)
+        let hash = try XCTUnwrap(embedded.loadTorrents().first { $0.id.count == 40 }?.id)
+
+        let items = try await embedded.snapshot(embedded.loadTorrents())
+        let item = try XCTUnwrap(items.first)
+        try LibraryArchive(items:items).validate()
+        do {
+            try await embedded.restore(item,destination:dir.path)
+            XCTFail("duplicate accepted")
+        } catch {}
+        embedded.remove(ids:[hash],deleteFiles:false)
+        let removed = try await waitUntil(timeout:8) { embedded.loadTorrents().isEmpty }
+        XCTAssertTrue(removed)
+        let versions = await embedded.vault.versions()
+        let file = try XCTUnwrap(versions.first)
+        let archive = try await embedded.vault.read(file)
+        try await embedded.restore(archive.items[0],destination:dir.path)
+        let paused = try await waitUntil(timeout:8) { embedded.loadTorrents().first?.status == .stopped }
+        XCTAssertTrue(paused)
+        let details = await embedded.fetchDetails(for:hash)
+        XCTAssertTrue(details.trackers.contains { $0.url.contains("127.0.0.1:1/announce") })
+        XCTAssertTrue(details.webSeeds.contains { $0.url.contains("127.0.0.1:1/file") })
+    }
+
     func testTorrentFileDetailsTrackersWebSeedsAndPriorities() async throws {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let binary = root.appendingPathComponent("engine/build/drift-engine")
@@ -805,7 +855,7 @@ final class EmbeddedEngineTests: XCTestCase {
         let asset = MediaPlayer.asset(for: "clip.mp4")
         asset.resourceLoader.setDelegate(source, queue: .main)
         var buffered = false
-        source.buffering = { if $0 { buffered = true } }
+        source.buffering = { waiting, _ in if waiting { buffered = true } }
         let feed = Task {
             for _ in 0..<50 where !buffered { try await Task.sleep(for: .milliseconds(20)) }
             for start in stride(from: 0, to: payload.count, by: 16384) {

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
+import Combine
 
 struct PeersTabView: View {
     let rows: [PeerRow]
+    var torrentID = ""
+    @State private var contribution = ""
     var ban: ([PeerRow]) -> Void = { _ in }
 
     @State private var selection = Set<String>()
@@ -16,7 +19,9 @@ struct PeersTabView: View {
             DetailsEmptyState(title: "No peers connected", systemImage: "person.2.slash")
         } else {
             let stats = PeerSummary(rows)
-            Text("\(stats.sources) sending data · \(stats.idle) idle · Largest peer share \(stats.largestShare)%")
+            Text("\(stats.sources) sending data · \(stats.idle) idle · Largest peer share \(stats.largestShare)%\(contribution)")
+                .onChange(of:torrentID, initial:true) { _,_ in contribution = ObservationHistory.shared.peers(torrentID,rows:rows) }
+                .onReceive(Timer.publish(every:10,on:.main,in:.common).autoconnect()) { _ in contribution = ObservationHistory.shared.peers(torrentID,rows:rows) }
                 .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             Table(rows, selection: $selection) {
                 TableColumn("IP") { row in

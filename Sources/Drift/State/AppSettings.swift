@@ -239,6 +239,9 @@ final class AppSettings {
         }
     }
 
+    var notificationTag = UserDefaults.standard.string(forKey:"notifications.tag") ?? "" {
+        didSet { UserDefaults.standard.set(notificationTag,forKey:"notifications.tag") }
+    }
     var completionNotifications: Bool =
         UserDefaults.standard.object(forKey: "notifications.completion") as? Bool ?? true {
         didSet {

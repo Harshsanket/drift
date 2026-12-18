@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
+import Combine
 
 struct GeneralTabView: View {
+    @State private var comparison = ""
     let torrent: TorrentSummary
     let general: GeneralInfo
     var constraint: TransferConstraint? = nil
@@ -41,6 +43,12 @@ struct GeneralTabView: View {
                         row("Download", value: speedLimitText(speed: torrent.downloadSpeed, limit: torrent.downloadLimit))
                         row("Upload", value: speedLimitText(speed: torrent.uploadSpeed, limit: torrent.uploadLimit))
                         row("ETA", value: torrent.etaText)
+                        row("Outlook",value:torrent.outlook)
+                        if torrent.status == .downloading {
+                            row("Speed trend",value:comparison)
+                                .onChange(of:torrent.id, initial:true) { _,_ in comparison = ObservationHistory.shared.speed(torrent) }
+                                .onReceive(Timer.publish(every:10,on:.main,in:.common).autoconnect()) { _ in comparison = ObservationHistory.shared.speed(torrent) }
+                        }
                         row("Time Active", value: timeActiveText)
                         if torrent.completedBytes > general.downloaded {
                             row("Completed", value: DesignSystem.Format.size(torrent.completedBytes))
@@ -162,7 +170,8 @@ struct GeneralTabView: View {
                 .frame(width: 98, alignment: .leading)
             Text(value)
                 .font(.body.monospacedDigit())
-                .lineLimit(1)
+                .lineLimit(label == "Outlook" || label == "Speed trend" ? 3 : 1)
+                .fixedSize(horizontal:false,vertical:true)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
                 .help(value)

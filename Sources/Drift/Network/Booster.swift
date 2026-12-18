@@ -525,9 +525,17 @@ final class DirectDownload {
     // MARK: - Start/pause
 
     func start() {
-        guard status != .running, status != .probing,
-              state.withLock({ $0.runTask == nil }) else { return }
-        guard status != .done else { return }
+        guard status != .running, status != .probing, status != .done else { return }
+        if state.withLock({ $0.runTask != nil }) {
+            // Resume can arrive while the previous run is draining cancelled requests.
+            // Reserve the intent, then recheck queue and power policy after cleanup.
+            if status == .paused {
+                resumeWhenStopped = true
+                status = .probing
+                phase = "Resuming"
+            }
+            return
+        }
         if DownloadCenter.shared.enqueueIfNeeded(self) {
             markQueued()
             return
@@ -626,11 +634,13 @@ final class DirectDownload {
                 $0.runTask = nil
                 $0.claimed.removeAll()
             }
-            if resumeWhenStopped && status == .paused {
+            if resumeWhenStopped {
                 resumeWhenStopped = false
-                start()
+                if status == .probing { status = .paused }
+                if status == .paused { start() }
             }
         }
+        guard !Task.isCancelled else { return }
         let session: URLSession
         do {
             session = try Self.agentSession(allowCellular: allowCellular)

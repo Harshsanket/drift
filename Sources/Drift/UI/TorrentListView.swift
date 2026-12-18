@@ -570,6 +570,31 @@ private struct TorrentRowMenu: View {
         .disabled(actionUnavailable(torrent.status == .stopped))
 
         Menu("Seeding limit") {
+            Button("Custom ratio or duration…") {
+                let alert = NSAlert()
+                alert.messageText = "Seeding limit"
+                alert.informativeText = "Enter a ratio from 0.01 to 1000, or a duration from 2 to 525600 minutes."
+                let field = NSTextField(frame:NSRect(x:0,y:0,width:260,height:24))
+                field.stringValue = torrent.seedPolicy < -1 ? String(-torrent.seedPolicy) : String(Double(max(1,torrent.seedPolicy))/100)
+                alert.accessoryView = field
+                alert.window.initialFirstResponder = field
+                alert.addButton(withTitle:"Set ratio")
+                alert.addButton(withTitle:"Set minutes")
+                alert.addButton(withTitle:"Cancel")
+                let choice = alert.runModal()
+                guard choice != .alertThirdButtonReturn else { return }
+                if let value = Double(field.stringValue), value.isFinite {
+                    if choice == .alertFirstButtonReturn && (0.01...1000).contains(value) {
+                        EmbeddedEngine.shared.customSeedPolicy(Int((value * 100).rounded()),ids:targets)
+                        return
+                    }
+                    if choice == .alertSecondButtonReturn && (2...525600).contains(value) && value.rounded() == value {
+                        EmbeddedEngine.shared.customSeedPolicy(-Int(value),ids:targets)
+                        return
+                    }
+                }
+                NSSound.beep()
+            }
             ForEach(SeedPolicy.allCases, id: \.rawValue) { policy in
                 Button {
                     EmbeddedEngine.shared.setSeedPolicy(policy, ids: targets)

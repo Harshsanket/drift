@@ -4,7 +4,7 @@
   <b>Drift</b> — a native macOS Torrent client
 </p>
 
-![Version 3.3.0](https://img.shields.io/badge/version-3.3.0-blue)
+![Version 3.3.1](https://img.shields.io/badge/version-3.3.1-blue)
 
 ## Screenshots
 
@@ -22,13 +22,29 @@ SwiftUI and Apple's native frameworks. It ships its own out-of-process
 setup — no Docker and no separate qBittorrent install. The bundled engine is
 the only backend; there is no server connection to configure.
 
-Drift **v3.3.0** (build 330) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
+Drift **v3.3.1** (build 331) targets Apple Silicon Macs running macOS 26 or later. Please report any issues via [Issues](https://github.com/Harshsanket/drift/issues).
 
-[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.3.0/Drift-3.3.0-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.3.0/Drift-3.3.0-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.3.0)
+[Download the Apple Silicon DMG](https://github.com/Harshsanket/drift/releases/download/v3.3.1/Drift-3.3.1-arm64.dmg) · [ZIP archive](https://github.com/Harshsanket/drift/releases/download/v3.3.1/Drift-3.3.1-arm64.zip) · [Release notes](https://github.com/Harshsanket/drift/releases/tag/v3.3.1)
 
-Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.3.0-QA.md) for test results and limitations.
+Existing users can choose **Settings → About → Check for Updates**. This build is ad-hoc signed and unnotarized. See the [verification report](RELEASE-3.3.1-QA.md) for test results and limitations.
 
-## What’s new in 3.3.0
+## What’s new in 3.3.1
+
+- **Back up your library.** Open **Backup & Recovery** from the sidebar menu or command palette. Save a snapshot, export selected torrents, or transfer settings and Smart Folder rules to another Mac. Portable exports need a password of at least 12 characters. Keep it safe.
+- **Recover removed torrents.** Undo a batch removal or review the last 25 local snapshots and removals that kept files. Restore missing torrents paused, choose a new parent folder if necessary, and opt in to schedules. Imported rules start in manual mode.
+- **Recover after interruptions.** Drift reports unreadable resume records after startup. Reconnect a missing drive at its original mount path to resume previously running torrents. Manually paused torrents stay paused.
+- **Continue watching.** Resume playback, right-click the play button to select an episode, and see estimated buffering time when a download rate is available.
+- **Diagnose slow transfers.** Review recent speed comparisons, tracker history, observed peer contributions and completion outlook. Samples accumulate while the corresponding details tab is open. Right-click a torrent to set a custom seeding ratio or duration.
+- **Refine automation.** Match any or all Smart Folder conditions, review Activity, filter completion notifications by tag and restrict scheduled speed profiles by network type.
+- **Reliability fixes** cover rapid pause and resume, expired temporary speed limits and clipped transfer details.
+
+### Moving to another Mac
+
+Copy downloaded files separately. Backups preserve torrent metadata or magnets, priorities, tags, torrent schedules, Smart Folders and selected preferences. They exclude file contents, direct HTTP downloads, VPN secrets and executable hooks. Private trackers can include access tokens, so protect your exports. Local history uses a key stored alongside it on this Mac.
+
+To share settings and rules for the current session, enter a password and choose **Sync via iCloud Drive** on each Mac. Select the same private folder. Incoming changes pause sharing for review. Cross-Mac delivery is still awaiting live verification.
+
+## Media and organization in 3.3.0
 
 - **Play while downloading.** Open a torrent’s Files tab and click the play icon beside a supported MP4, MOV, M4V, MP3, M4A, AAC or WAV file. Playback waits for verified pieces. Keep the transfer running to fetch missing data. Codec support depends on macOS.
 - **Organize with Smart Folders.** Start with a preset or combine all/any keywords, tag, status, size, age, tracker host and largest file type. Assign an icon and color. Choose a destination in Actions to route new downloads on add or move new matching torrents on completion.
@@ -270,10 +286,10 @@ open .build/Drift.app
 Release DMG + ZIP (ad-hoc, EULA/background, Sparkle appcast):
 
 ```sh
-DIST_DIR=dist/3.3.0 ./Scripts/package-dmg.sh
-# → dist/3.3.0/Drift-3.3.0-arm64.dmg
-# → dist/3.3.0/Drift-3.3.0-arm64.zip
-# → dist/3.3.0/appcast.xml + release notes + SHA-256 files
+DIST_DIR=dist/3.3.1 ./Scripts/package-dmg.sh
+# → dist/3.3.1/Drift-3.3.1-arm64.dmg
+# → dist/3.3.1/Drift-3.3.1-arm64.zip
+# → dist/3.3.1/appcast.xml + release notes + SHA-256 files
 ```
 
 Both packaging scripts use the bundled HTTPS relay. Set `DRIFT_TELEMETRY_URL` to override it or `DRIFT_SENTRY_DSN` to configure optional Sentry reporting.

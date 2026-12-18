@@ -238,6 +238,8 @@ final class DriftAppDelegate: NSObject, NSApplicationDelegate {
             }
             if !(await EmbeddedEngine.shared.stop()) {
                 writeProbeLog("[engine] shutdown checkpoint incomplete")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "checkpoint.pending")
             }
             sender.reply(toApplicationShouldTerminate: true)
         }

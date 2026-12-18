@@ -244,12 +244,12 @@ import Testing
             defer { try? FileManager.default.removeItem(at: directory.appendingPathComponent(mode)) }
             let start = ContinuousClock.now
             if mode == "pause" {
-                for _ in 0..<(stress ? 100 : 2) {
+                for attempt in 0..<(stress ? 100 : 2) {
                     transfer.start()
                     for _ in 0..<100 where transfer.status == .probing { try await Task.sleep(for: .milliseconds(2)) }
                     try #require(transfer.status == .running)
                     transfer.pause()
-                    try await Task.sleep(for: .milliseconds(15))
+                    if !attempt.isMultiple(of: 2) { try await Task.sleep(for: .milliseconds(15)) }
                     try #require(transfer.status == .paused)
                 }
             }

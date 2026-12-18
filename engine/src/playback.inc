@@ -60,6 +60,22 @@ boost::json::object Engine::playback(boost::json::object const& request) {
       playPriorities_.emplace_back(piece, prior);
       updates.emplace_back(piece, lt::top_priority);
     }
+    // While reading the final window, stage the beginning of the next selected episode.
+    auto next = request.if_contains("next");
+    if (last - first < 12 && next && next->is_int64() && next->as_int64() >= 0 &&
+        next->as_int64() < storage.num_files()) {
+      lt::file_index_t following{static_cast<int>(next->as_int64())};
+      lt::piece_index_t piece{static_cast<int>(storage.file_offset(following) / width)};
+      if (storage.file_size(following) && !storage.pad_file_at(following) &&
+          h.file_priority(following) != lt::dont_download && !h.have_piece(piece) &&
+          (static_cast<int>(piece) < first || static_cast<int>(piece) > last)) {
+        auto prior = h.piece_priority(piece);
+        if (prior != lt::dont_download && prior != lt::top_priority) {
+          playPriorities_.emplace_back(piece, prior);
+          updates.emplace_back(piece, lt::top_priority);
+        }
+      }
+    }
     if (!updates.empty()) h.prioritize_pieces(updates);
   }
   playExpiry_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
@@ -69,5 +85,6 @@ boost::json::object Engine::playback(boost::json::object const& request) {
     end = std::min<std::int64_t>(size, (std::int64_t(i) + 1) * width - base);
   }
   return {{"op","playback"},{"ok",true},{"root",st.save_path},{"path",path},
+          {"wait",st.download_payload_rate > 0 ? 1 + (width-1)/st.download_payload_rate : 0},
           {"bytes",std::min<std::int64_t>(end - offset,524288)},{"size",size}};
 }

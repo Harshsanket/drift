@@ -36,6 +36,7 @@ enum FileIntegrity {
 }
 
 enum LibraryTool: String, Identifiable {
+    case recovery = "Backup & Recovery"
     case duplicates = "Find Duplicates"
     case verify = "Verify File", history = "Download History", folders = "Smart Folders", commands = "Command Palette"
     var id: Self { self }
@@ -55,6 +56,7 @@ struct SmartFolder: Identifiable, Codable, Equatable {
 
     struct Options: Codable, Equatable {
         var anyKeyword = false
+        var anyCondition: Bool?
         var type = ""
         var status = ""
         var tracker = ""
@@ -99,6 +101,15 @@ struct SmartFolder: Identifiable, Codable, Equatable {
 
     func matches(_ item: TorrentSummary) -> Bool {
         let f = filters
+        if f.anyCondition == true {
+            return basicMatch(item.name,item.tags,item.primaryExtension)
+                || (!f.status.isEmpty && item.status.rawValue == f.status)
+                || (!f.tracker.isEmpty && item.trackerHost.localizedCaseInsensitiveCompare(f.tracker) == .orderedSame)
+                || ((f.minimum > 0 || f.maximum > 0) && item.size > 0 &&
+                    Double(item.size) >= Double(f.minimum) * 1048576 &&
+                    (f.maximum == 0 || Double(item.size) <= Double(f.maximum) * 1048576))
+                || (f.days > 0 && item.addedOn > 0 && Date.now.timeIntervalSince1970 - item.addedOn <= Double(f.days) * 86400)
+        }
         guard f.status.isEmpty || item.status.rawValue == f.status,
               f.tracker.isEmpty || item.trackerHost.localizedCaseInsensitiveCompare(f.tracker) == .orderedSame,
               f.minimum == 0 && f.maximum == 0 || item.size > 0,
@@ -114,6 +125,14 @@ struct SmartFolder: Identifiable, Codable, Equatable {
     }
 
     private func basicMatch(_ name: String, _ tags: [String], _ primary: String = "") -> Bool {
+        if filters.anyCondition == true {
+            let ext = primary.isEmpty ? (name as NSString).pathExtension.lowercased() : primary
+            let words = terms
+            return (!requiredTag.isEmpty && tags.contains(requiredTag))
+                || Options.types[filters.type]?.contains(ext) == true
+                || (!words.isEmpty && (filters.anyKeyword ? words.contains(where:name.localizedCaseInsensitiveContains)
+                    : words.allSatisfy(name.localizedCaseInsensitiveContains)))
+        }
         guard requiredTag.isEmpty || tags.contains(requiredTag) else { return false }
         if !filters.type.isEmpty {
             let ext = primary.isEmpty ? (name as NSString).pathExtension.lowercased() : primary
@@ -146,6 +165,14 @@ struct SmartFolder: Identifiable, Codable, Equatable {
         let date: Date
     }
     private let defaults: UserDefaults
+    private(set) var events: [Entry]
+    func log(_ action: String?) {
+        if let action {
+            events.insert(Entry(name:action,date:.now),at:0)
+            if events.count > 100 { events.removeLast(events.count - 100) }
+        } else { events.removeAll() }
+        defaults.set(try? JSONEncoder().encode(events),forKey:"library.events")
+    }
     private(set) var history: [Entry]
     var folders: [SmartFolder] {
         didSet { defaults.set(try? JSONEncoder().encode(folders), forKey: "library.folders") }
@@ -158,6 +185,7 @@ struct SmartFolder: Identifiable, Codable, Equatable {
     }
     init(defaults: UserDefaults) {
         self.defaults = defaults
+        events = (try? JSONDecoder().decode([Entry].self,from:defaults.data(forKey:"library.events") ?? Data())) ?? []
         days = defaults.integer(forKey: "library.days")
         folders = (try? JSONDecoder().decode([SmartFolder].self, from: defaults.data(forKey: "library.folders") ?? Data())) ?? []
         history = (try? JSONDecoder().decode([Entry].self, from: defaults.data(forKey: "library.history") ?? Data())) ?? []

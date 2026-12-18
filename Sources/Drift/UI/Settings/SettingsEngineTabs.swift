@@ -700,6 +700,10 @@ struct SpeedSettingsTab: View {
             Section("Alternative Speed Limits Scheduler") {
                 Toggle("Schedule alternative speed limits", isOn: $scheduleDraft.enabled)
                 if scheduleDraft.enabled {
+                    Picker("Network",selection: $scheduleDraft.condition) {
+                        Text("Any network").tag(String?.none)
+                        ForEach(["Metered","Low Data","Unrestricted"],id: \.self) { Text($0).tag(Optional($0)) }
+                    }
                     DatePicker("From", selection: timeBinding(\.startMinutes), displayedComponents: .hourAndMinute)
                     DatePicker("To", selection: timeBinding(\.endMinutes), displayedComponents: .hourAndMinute)
 

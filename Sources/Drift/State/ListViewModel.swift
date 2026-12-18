@@ -97,6 +97,8 @@ final class ListViewModel {
     private(set) var connectionState: ConnectionState = .disconnected
     var isConnected: Bool { connectionState.isConnected }
 
+    var recoveryReport = ""
+    private var checkedStartup = false
     var libraryTool: LibraryTool?
     var activeFolder: UUID?
     private var awaitingMetadata = Set<String>()
@@ -122,11 +124,14 @@ final class ListViewModel {
         if row.size == 0 && !candidates.isEmpty { awaitingMetadata.insert(row.id); return }
         let destinations = Set(candidates.filter { $0.filters.routing == "On finish" && $0.matches(row) }.map(\.destination))
         if destinations.count == 1, let destination = destinations.first, destination != row.savePath {
+            TransferLibrary.shared.log("Requested move on completion")
             (engine as? EmbeddedEngine)?.moveOnFinish(id: row.id, destination: destination)
         }
         let rules = candidates.filter(\.automatic)
         let tags = Set(rules.filter { $0.matches(row) }.map(\.addTag)).subtracting(row.tags)
-        if !tags.isEmpty { engine?.addTags(ids: [row.id], tags: tags.sorted()) }
+        if !tags.isEmpty {
+            TransferLibrary.shared.log("Requested automatic tags · \(tags.count)")
+            engine?.addTags(ids: [row.id], tags: tags.sorted()) }
     }
 
     func relink(_ torrent: TorrentSummary) {
@@ -277,7 +282,10 @@ final class ListViewModel {
                 self.cleanStoppedDownloads(using: TransferLibrary.shared.folders)
                 SpotlightLibrary.shared.pruneIfDue()
                 self.evaluateDownloadSchedules()
-                if SpeedSettings.shared.evaluateSchedule() { self.synchronizeSpeedLimits() }
+                if SpeedSettings.shared.evaluateSchedule() {
+                    TransferLibrary.shared.log("Scheduled bandwidth profile changed")
+                    self.synchronizeSpeedLimits()
+                }
             }
         }
         connectionState = .connecting
@@ -327,6 +335,17 @@ final class ListViewModel {
             detailsCache.removeAll()
             connectionState = .connected(version: version)
             refresh()
+            if !checkedStartup {
+                checkedStartup = true
+                let dirty = UserDefaults.standard.bool(forKey: "checkpoint.pending")
+                UserDefaults.standard.set(true, forKey: "checkpoint.pending")
+                let failures = try? await embedded.failedResumes()
+                if dirty || failures != 0 {
+                    recoveryReport = (dirty ? "Drift closed unexpectedly. " : "") +
+                        (failures.map { "Resume records that failed to load: \($0)." } ?? "Couldn’t check saved transfers.")
+                    libraryTool = .recovery
+                }
+            }
             writeProbeLog("[sync] embedded connected")
         } catch {
             if !embedded.isConnected {
@@ -1042,6 +1061,7 @@ final class ListViewModel {
                 && !TorrentScheduleStore.shared.schedule(for: row.id).enabled
         }.map(\.id)
         guard !ids.isEmpty else { return }
+        TransferLibrary.shared.log("Requested cleanup · \(ids.count) transfers")
         pendingRemoval = Set(ids)
         confirmRemoval(deleteFiles: false)
     }
@@ -1072,7 +1092,6 @@ final class ListViewModel {
 
     func confirmRemoval(deleteFiles: Bool = false) {
         guard let ids = pendingRemoval, !ids.isEmpty, let engine, isConnected else { return }
-        for id in ids { TorrentScheduleStore.shared.setSchedule(.init(), for: id) }
         let generation = UUID()
         removalGeneration = generation
         removalToken = nil
