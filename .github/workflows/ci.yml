@@ -9,13 +9,21 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # Swift 6.3.3 crashes during IR generation for BugReportSheet.
+    runs-on: xcode-27
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
           submodules: true
+      - name: Select release toolchain when available
+        run: |
+          if [[ -d /Applications/Xcode_27.3.app ]]; then
+            sudo xcode-select --switch /Applications/Xcode_27.3.app/Contents/Developer
+          fi
+          xcodebuild -version
+          swift --version
       - name: Install engine dependencies
         run: brew install boost cmake openssl@3
       - name: Build the embedded engine
