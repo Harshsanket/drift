@@ -6,7 +6,16 @@ Drift is an open-source BitTorrent client and direct download manager for Apple 
 
 Drift brings torrents, HTTP downloads and RSS feeds into one native macOS app. It uses SwiftUI and includes its own libtorrent engine, so you can start downloading without setting up a server.
 
-## What's new in [3.3.0](https://github.com/Harshsanket/drift/releases/tag/v3.3.0)
+## What's new in [3.3.1](https://github.com/Harshsanket/drift/releases/tag/v3.3.1)
+
+- Open **Backup & Recovery** to save snapshots, undo batch removals or export encrypted torrent metadata and preferences. Copy downloaded files separately when moving to another Mac.
+- Review startup recovery reports and resume active transfers when a missing drive reconnects.
+- Resume playback, select episodes from a playlist and see buffering estimates.
+- Review tracker history, peer contributions and speed trends. Set custom seeding ratios or durations.
+- Combine Smart Folder conditions, review automation activity and schedule speed profiles by network type.
+- Resume downloads reliably after a rapid pause and restore normal speeds when temporary limits expire.
+
+## Earlier changes in [3.3.0](https://github.com/Harshsanket/drift/releases/tag/v3.3.0)
 
 - Play supported audio and video while downloading. Playback starts once Drift verifies the pieces it needs.
 - Use Smart Folders to route downloads, move completed torrents and remove old library entries while keeping their files.
@@ -54,7 +63,7 @@ For updates, open **Settings → About → Check for Updates**.
 
 ### Manage privacy and security
 
-- **Privacy Shield** routes supported requests such as searches, torrent URL imports, Booster transfers and update checks through WireGuard. Torrent peers, DNS and local destinations still use the host network.
+- **Privacy Shield** routes supported requests such as searches, torrent URL imports, and Booster transfers through WireGuard. Sparkle checks are deferred while the HTTP tunnel is enabled. Torrent peers, DNS and local destinations still use the host network.
 - **Peer Protection** logs or bans peers based on client and inactivity rules. Configure exceptions, proxies, IP blocklists and tracker updates.
 - **Local storage** protects credentials in an encrypted vault. Usage metrics and crash reports are separate opt-ins. Use **Settings → About** to wipe app data when uninstalling.
 
