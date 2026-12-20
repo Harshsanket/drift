@@ -178,7 +178,11 @@ final class DownloadCenter {
 
     func remove(_ download: DirectDownload) {
         TorrentScheduleStore.shared.setSchedule(.init(), for: "direct:" + download.id)
-        download.deleteEverything()
+        if download.status == .done {
+            DownloadSidecar.forget(id: download.id)
+        } else {
+            download.deleteEverything()
+        }
         downloads.removeAll { $0 === download }
         writeProbeLog("[booster] removed id=\(download.id)")
     }
@@ -332,6 +336,23 @@ final class BoosterSettings {
 /// Chunk state persisted per download so pause + relaunch resume where the
 /// file left off. Encoded/decoded as one JSON blob in UserDefaults.
 struct DownloadSidecar: Codable {
+    struct FileIdentity: Codable, Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let birthSeconds: Int
+        let birthNanoseconds: Int
+
+        init?(_ info: stat) {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            birthSeconds = info.st_birthtimespec.tv_sec
+            birthNanoseconds = info.st_birthtimespec.tv_nsec
+        }
+    }
+
+    var fileIdentity: FileIdentity? = nil
+
     struct Chunk: Codable {
         var index: Int
         var offset: Int64
@@ -389,7 +410,7 @@ struct DownloadSidecar: Codable {
 }
 
 enum DownloadError: Error, LocalizedError {
-    case rangeRejected, budgetReached, routeUnavailable, diskFull, sourceChanged
+    case rangeRejected, budgetReached, routeUnavailable, diskFull, sourceChanged, destinationChanged
 
     var errorDescription: String? {
         switch self {
@@ -398,6 +419,7 @@ enum DownloadError: Error, LocalizedError {
         case .budgetReached: "Daily network budget reached. Increase the budget or resume after midnight."
         case .routeUnavailable: "Selected network unavailable or blocked by routing settings. Check Speed and Connection, then resume."
         case .diskFull: "Low disk space. Free space on the destination volume, then resume."
+        case .destinationChanged: "Another file occupies this download location. Move it aside before resuming."
         case .sourceChanged: "The remote file changed. Choose a new location to restart safely."
         }
     }
@@ -437,6 +459,9 @@ final class DirectDownload {
             // Restoring DownloadCenter.shared must not recursively access that
             // singleton through the power activity provider during its init.
             if initializationComplete {
+                if status == .failed && oldValue != .failed && AppSettings.shared.completionNotifications {
+                    MacAlerts.post("Download failed", category: "drift.failed", id: "direct:" + id)
+                }
                 PowerManagementManager.shared.synchronizeActivity()
                 if DownloadCenter.shared.admissionLimit > 0 && [.done,.paused,.failed].contains(status) {
                     DownloadCenter.shared.coordinate()
@@ -572,7 +597,7 @@ final class DirectDownload {
         }
         if PowerManagementManager.shared.deferFile(id) {
             status = .paused
-            phase = "Paused for power saving"
+            phase = SpeedSettings.shared.focus == .pause ? "Paused by Focus" : "Paused for power saving"
             persist()
             return
         }
@@ -597,7 +622,7 @@ final class DirectDownload {
         try? writeHandle?.close()
         writeHandle = nil
         status = .paused
-        phase = forPower ? "Paused for power saving" : "paused"
+        phase = forPower ? (SpeedSettings.shared.focus == .pause ? "Paused by Focus" : "Paused for power saving") : "paused"
         persist()
     }
 
@@ -618,12 +643,60 @@ final class DirectDownload {
     }
 
     private func deletePartialFile() {
-        try? FileManager.default.removeItem(at: partialFileURL())
+        let url = partialFileURL()
+        guard matchesPartialFile(url) else { return }
+        // unlink cannot recursively remove a directory that replaced the download.
+        _ = unlink(url.path)
     }
 
     private func partialFileURL() -> URL {
         URL(fileURLWithPath: destination)
             .appendingPathComponent(fileName)
+    }
+
+    private func matchesPartialFile(_ url: URL) -> Bool {
+        guard let expected = state.withLock({ $0.sidecar.fileIdentity }) else { return false }
+        var info = stat()
+        return lstat(url.path, &info) == 0 && DownloadSidecar.FileIdentity(info) == expected
+    }
+
+    /// Reserve a new name atomically. Resume only the file owned by this transfer.
+    func openPartialFile() throws -> FileHandle {
+        guard !fileName.isEmpty, ![".", ".."].contains(fileName),
+              !fileName.contains("/"), !fileName.utf8.contains(0) else { throw DownloadError.destinationChanged }
+        let url = partialFileURL()
+        let old = state.withLock { $0.sidecar }
+        let flags = O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+        var fd = open(url.path, flags | O_CREAT | O_EXCL, 0o600)
+        let created = fd >= 0
+        if !created && errno == EEXIST {
+            // Pre-3.3.2 records have no identity. Only adopt a partial with saved progress.
+            guard old.fileIdentity != nil || old.writtenTotal > 0 else { throw DownloadError.destinationChanged }
+            fd = open(url.path, flags)
+        }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, let identity = DownloadSidecar.FileIdentity(info),
+              created || old.fileIdentity == nil || old.fileIdentity == identity else {
+            try? handle.close()
+            throw DownloadError.destinationChanged
+        }
+        let extent = old.chunks.filter { $0.written > 0 }.map { $0.offset + $0.written }.max() ?? 0
+        guard created || (info.st_size >= extent && info.st_size <= old.total) else {
+            try? handle.close()
+            throw DownloadError.sourceChanged
+        }
+        state.withLock { state in
+            state.sidecar.fileIdentity = identity
+            if created {
+                for index in state.sidecar.chunks.indices { state.sidecar.chunks[index].written = 0 }
+                state.speedMarkBytes = 0
+            }
+        }
+        writtenBytes = state.withLock { $0.sidecar.writtenTotal }
+        persist()
+        return handle
     }
 
     // MARK: - Coordination
@@ -659,43 +732,9 @@ final class DirectDownload {
             fail(error)
             return
         }
-        // The partial file on disk is the only byte store; counters may
-        // outlive it (e.g. user deleted it) — reset progress then.
-        let fileURL = partialFileURL()
-        if !FileManager.default.fileExists(atPath: fileURL.path) {
-            do { try Data().write(to: fileURL, options: .withoutOverwriting) }
-            catch { fail(error); return }
-            state.withLock { state in
-                var total: Int64 = 0
-                for index in state.sidecar.chunks.indices {
-                    total += state.sidecar.chunks[index].written
-                    state.sidecar.chunks[index].written = 0
-                }
-                if total > 0 {
-                    state.speedMarkBytes = 0
-                }
-            }
-            writeProbeLog("[booster] partial missing; progress reset id=\(id)")
-        }
-        guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-              values.isRegularFile == true, values.isSymbolicLink != true,
-              let handle = try? FileHandle(forWritingTo: fileURL) else {
-            errorMessage = "could not open partial file for writing"
-            status = .failed
-            writeProbeLog("[booster] write-open failed \(fileURL.path)")
-            return
-        }
-        writtenBytes = state.withLock { $0.sidecar.writtenTotal }
-        let extent = state.withLock { $0.sidecar.chunks.filter { $0.written > 0 }.map { $0.offset + $0.written }.max() ?? 0 }
-        do {
-            let actual = try handle.seekToEnd()
-            if actual < extent { throw DownloadError.sourceChanged }
-            if actual > totalBytes { throw DownloadError.sourceChanged }
-        } catch {
-            try? handle.close()
-            fail(error)
-            return
-        }
+        let handle: FileHandle
+        do { handle = try openPartialFile() }
+        catch { fail(error); return }
         writeHandle = handle
         // Exclude probing and time spent paused from the first rate sample.
         state.withLock {
@@ -708,6 +747,7 @@ final class DirectDownload {
         do {
             try await transfer(using: session)
             try handle.synchronize()
+            guard matchesPartialFile(partialFileURL()) else { throw DownloadError.destinationChanged }
         } catch {
             if !Task.isCancelled { fail(error) }
         }
@@ -741,6 +781,9 @@ final class DirectDownload {
     }
 
     private func fail(_ error: Error) {
+        if case DownloadError.diskFull = error, AppSettings.shared.completionNotifications {
+            MacAlerts.post("Low disk space for download", category: "drift.directSpace", id: "direct:" + id)
+        }
         errorMessage = error.localizedDescription
         phase = errorMessage
         status = error is DownloadError || error is TunnelProxy.RouteError ? .paused : .failed

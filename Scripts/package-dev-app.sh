@@ -16,11 +16,22 @@ if [[ ! -f "$BIN" ]]; then
     exit 1
 fi
 
+# Select by certificate fingerprint so a partial name cannot match another key.
+identity="${DRIFT_DEVELOPMENT_ID:--}"
+if [[ "$identity" == "-" ]]; then
+    echo "warning: ad-hoc signing lacks a Team ID. Verify App Intents on an Apple-signed build." >&2
+elif ! security find-identity -v -p codesigning | awk -v id="$identity" '
+    $2 == id && $3 == "\"Apple" && $4 == "Development:" { found=1 }
+    END { exit !found }'; then
+    echo "Use the Apple Development fingerprint from security find-identity -v -p codesigning" >&2
+    exit 1
+fi
+
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/Drift"
 cp "$SWIFT_PRODUCTS/drift-power-helper" "$APP/Contents/MacOS/drift-power-helper"
-codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-power-helper"
+codesign --force --options runtime -s "$identity" "$APP/Contents/MacOS/drift-power-helper"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp Resources/MenuBarIcon.png "$APP/Contents/Resources/MenuBarIcon.png"
@@ -44,7 +55,7 @@ fi
 ENGINE="engine/build/drift-engine"
 if [[ -f "$ENGINE" ]]; then
     cp "$ENGINE" "$APP/Contents/MacOS/drift-engine"
-    codesign --force -s - "$APP/Contents/MacOS/drift-engine"
+    codesign --force -s "$identity" "$APP/Contents/MacOS/drift-engine"
 else
     echo "warning: embedded engine missing — run engine/build.sh first"
 fi
@@ -65,7 +76,7 @@ fi
 SPARKLE="$SWIFT_PRODUCTS/Sparkle.framework"
 if [[ -d "$SPARKLE" ]]; then
     cp -R "$SPARKLE" "$APP/Contents/Frameworks/"
-    codesign --force -s - "$APP/Contents/Frameworks/Sparkle.framework"
+    codesign --force -s "$identity" "$APP/Contents/Frameworks/Sparkle.framework"
 fi
 
 mkdir -p "$APP/Contents/Resources"
@@ -91,10 +102,11 @@ echo "Packaged $APP"
 # framework is unsigned from SwiftPM's copy, so it must be sealed before
 # (or alongside) the app or the bundle seal refuses.
 if [[ -d "$APP/Contents/Frameworks/PartoutNative.framework" ]]; then
-    codesign --force -s - "$APP/Contents/Frameworks/PartoutNative.framework"
+    codesign --force -s "$identity" "$APP/Contents/Frameworks/PartoutNative.framework"
 fi
 if [[ -f "$APP/Contents/MacOS/drift-tunnel-helper" ]]; then
-    codesign --force -s - "$APP/Contents/MacOS/drift-tunnel-helper"
+    codesign --force -s "$identity" "$APP/Contents/MacOS/drift-tunnel-helper"
 fi
-codesign --force -s - --entitlements Scripts/entitlements-dev.plist "$APP"
+./Scripts/package-integrations.sh "$APP" -s "$identity"
+codesign --force -s "$identity" --entitlements Scripts/entitlements-dev.plist "$APP"
 codesign --verify --deep --strict "$APP"

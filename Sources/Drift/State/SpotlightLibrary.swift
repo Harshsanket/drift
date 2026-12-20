@@ -29,11 +29,53 @@ import Observation
         }
     }
 
+    private let launcherSource: URL
+    private let launcher: URL
+    private var installedID: String? {
+        var info = stat()
+        guard lstat(launcher.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+    }
+
+    func opensPrompt(_ url: URL) -> Bool {
+        launcherEnabled && url.absoluteString == "drift-download://prompt"
+    }
+
+    func setLauncher(_ value: Bool) {
+        let manager = FileManager.default
+        message = nil
+        do {
+            if value {
+                if installedID == nil {
+                    try manager.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try manager.copyItem(at: launcherSource, to: launcher)
+                } else if defaults.string(forKey: "spotlight.launcherID") != installedID {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+                guard let id = installedID else { throw CocoaError(.fileWriteUnknown) }
+                // Register the installed copy immediately, before Spotlight finishes indexing.
+                LSRegisterURL(launcher as CFURL, true)
+                defaults.set(launcher.deletingLastPathComponent().path == "/Applications", forKey: "spotlight.launcherSystem")
+                defaults.set(id, forKey: "spotlight.launcherID")
+            } else {
+                if let id = installedID, defaults.string(forKey: "spotlight.launcherID") == id {
+                    try manager.trashItem(at: launcher, resultingItemURL: nil)
+                }
+                defaults.removeObject(forKey: "spotlight.launcherID")
+            }
+            launcherEnabled = value
+            defaults.set(value, forKey: "spotlight.launcher")
+        } catch {
+            message = "Couldn’t update Drift Add. Check permissions and existing apps in \(launcher.deletingLastPathComponent().path)."
+        }
+    }
+
     enum Change: Sendable { case add(Entry), remove([Entry]) }
     let directory: URL
     private let usesFiles: Bool
     private let defaults: UserDefaults
     private let apply: (Change) async throws -> Void
+    private(set) var launcherEnabled: Bool
     private(set) var enabled: Bool
     private(set) var busy = false
     private(set) var message: String?
@@ -44,7 +86,16 @@ import Observation
 
     init(defaults: UserDefaults = .standard,
          directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Drift Spotlight"),
+         launcherSource: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Drift Add.app"),
+         applications: URL? = nil,
          apply: ((Change) async throws -> Void)? = nil) {
+        self.launcherSource = launcherSource
+        let system = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let user = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        let existing = defaults.object(forKey: "spotlight.launcherSystem") as? Bool ?? false
+        let preferSystem = defaults.string(forKey: "spotlight.launcherID") == nil
+            ? FileManager.default.isWritableFile(atPath: system.path) : existing
+        self.launcher = (applications ?? (preferSystem ? system : user)).appendingPathComponent("Drift Add.app")
         self.defaults = defaults
         self.directory = directory
         usesFiles = apply == nil
@@ -53,8 +104,12 @@ import Observation
                 try Self.write(change, directory: directory)
             }.value
         }
+        launcherEnabled = false
         enabled = defaults.bool(forKey: "spotlight.enabled")
         entries = (try? JSONDecoder().decode([String: Entry].self, from: defaults.data(forKey: "spotlight.entries") ?? Data())) ?? [:]
+        if let id = installedID {
+            launcherEnabled = defaults.bool(forKey: "spotlight.launcher") && defaults.string(forKey: "spotlight.launcherID") == id
+        }
     }
 
     // The shortcut contains only an opaque ID. Never trust a path supplied by a document.

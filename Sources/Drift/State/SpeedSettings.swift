@@ -117,10 +117,19 @@ final class SpeedSettings {
         if schedule.condition != nil { evaluateSchedule() }
         return activeLimits != before
     }
+    var focus: DriftFocus?
     var powerThrottled = false
+    func setStandard(download: Int64, upload: Int64) {
+        guard var profiles else { return }
+        profiles.standard = Limits(downloadKiB: download, uploadKiB: upload)
+        store(profiles)
+    }
     var activeLimits: Limits? {
         guard let profiles else { return nil }
-        return (temporaryUntil.map { $0 > Date.now } ?? false) || powerThrottled || networkAlternative || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
+        if focus == .full && !powerThrottled && !networkAlternative && (temporaryUntil ?? .distantPast) <= .now {
+            return Limits(download: 0, upload: 0)
+        }
+        return focus == .alternative || (temporaryUntil.map { $0 > Date.now } ?? false) || powerThrottled || networkAlternative || profiles.alternativeEnabled ? profiles.alternative : profiles.standard
     }
 
     init(defaults: UserDefaults = .standard) {

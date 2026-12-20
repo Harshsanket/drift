@@ -115,12 +115,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Keep document handlers and Services identical to the DMG and dev bundles.
+for key in CFBundleURLTypes CFBundleDocumentTypes UTExportedTypeDeclarations NSServices; do
+    plutil -insert "$key" -xml "$(plutil -extract "$key" xml1 -o - Support/Info.plist)" "$APP/Contents/Info.plist"
+done
+
 # With hardened runtime, ad-hoc sealed helper: hardening keeps the process
 # trustworthy to dlopen its private framework; the privileged helper never
 # accepts teams without our identity check anyway.
 if [[ -n "$DEV_ID" ]]; then
+    ./Scripts/package-integrations.sh "$APP" -s "$DEV_ID"
     codesign --force -s "$DEV_ID" --options runtime "$APP"
 else
+    ./Scripts/package-integrations.sh "$APP" -s -
     codesign --force -s - --options runtime --entitlements Scripts/entitlements-dev.plist "$APP"
 fi
 codesign -v "$APP"

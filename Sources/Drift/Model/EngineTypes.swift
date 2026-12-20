@@ -132,7 +132,7 @@ struct SessionSettingsPayload: Codable, Equatable, Sendable {
 
     // Speed & Rate Limiting
     var rateLimitIPOverhead: Bool = false
-    var mixedModeAlgorithm: String = "peer_proportional"  // prefer_tcp | peer_proportional
+    var mixedModeAlgorithm: String = "prefer_tcp"  // prefer_tcp | peer_proportional
 
     // Downloads & Files
     var preallocateDisk: Bool = false

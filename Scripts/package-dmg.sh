@@ -159,6 +159,7 @@ for NAME in Drift drift-engine drift-tunnel-helper; do
 done
 
 echo "== signing (hardened runtime) =="
+./Scripts/package-integrations.sh "$APP" "${SIGN_ARGS[@]}"
 for fw in "$APP/Contents/Frameworks/"*.framework; do
     [[ -d "$fw" ]] || continue
     codesign --force --deep --options runtime "${SIGN_ARGS[@]}" "$fw"
@@ -294,12 +295,22 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Back up torrent metadata, tags, schedules, Smart Folders and selected preferences. Encrypted exports can move between Macs. Copy downloaded files separately.
-- Undo a batch removal, review recovery history and reconnect missing drives without restarting manually paused torrents.
-- Resume playback, play selected episodes in order and see buffering estimates.
-- Review tracker history, peer contributions and speed trends. Set custom seeding limits.
-- Combine Smart Folder conditions, review automation activity and schedule speed profiles by network type.
-- Fix rapid pause and resume, temporary speed limit expiry and clipped transfer details.
+- Enable Drift Add in Settings → Security, then use Spotlight to paste a magnet link or download URL.
+- Send links from the Share menu or macOS Services. Review incoming downloads or enable automatic intake.
+- Preview torrents in Finder, drag out completed files and optionally copy torrent tags to Finder.
+- Manage transfers from the Dock and act on download notifications.
+- Turn Smart Folders off without losing saved rules in Settings → Plugins → Tools.
+- Improve peer discovery when many connections are pending or connected peers send no data. New profiles prefer TCP while keeping µTP available.
+- Keep watched torrent files and RSS entries available for retry when an import fails.
+- Pause direct downloads when another file takes their destination. Remove a completed download from the list without deleting its file.
+- Reduce unnecessary writes when peer and tracker activity is unchanged.
+- Restrict indexer credentials to the configured origin and clean up managed Spotlight items during uninstall.
+
+## Upgrading from 3.3.0
+
+This update also includes encrypted backup exports, batch undo, missing-drive recovery, playback resume, tracker history and network-based speed profiles. Backups contain torrent metadata and preferences. Copy downloaded files separately.
+
+3.3.2 closes this feature cycle. Our priorities now are stability, performance and torrent engine updates. We will consider new features on request.
 
 ## Install
 
@@ -325,7 +336,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds encrypted backups, selective restore, batch undo, drive recovery, playlists, transfer history and more flexible automation. It also fixes rapid pause and resume and temporary speed limit expiry.]]></description>
+      <description><![CDATA[Drift $VERSION adds the optional Drift Add launcher for Spotlight, Share and Finder extensions, Dock controls and notification actions. It also improves peer discovery and makes Smart Folders optional.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"
@@ -359,6 +370,7 @@ MNT=""
     shasum -a 256 "Drift-$VERSION-arm64.zip" | tee "Drift-$VERSION-arm64.zip.sha256"
 )
 echo
+./Scripts/verify-update.sh "$DIST_DIR"
 echo "artifact:  $DMG"
 echo "zip:       $ZIP"
 echo "appcast:   $APPCAST"

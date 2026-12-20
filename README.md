@@ -6,7 +6,33 @@ Drift is an open-source BitTorrent client and direct download manager for Apple 
 
 Drift brings torrents, HTTP downloads and RSS feeds into one native macOS app. It uses SwiftUI and includes its own libtorrent engine, so you can start downloading without setting up a server.
 
-## What's new in [3.3.1](https://github.com/Harshsanket/drift/releases/tag/v3.3.1)
+## Project status
+
+3.3.2 closes this feature cycle. Future updates will focus on reliability, performance, improvements to existing workflows and rolling out torrent engine updates. New features will be considered when users request them. Drift runs its own embedded libtorrent engine.
+
+## What's new in 3.3.2
+
+See [GitHub Releases](https://github.com/Harshsanket/drift/releases/latest) for the latest public build. If you're upgrading from 3.3.0, the backup and recovery improvements below are included.
+
+### macOS integration
+
+- Under **Settings → Security → Spotlight**, turn on **Show Drift Add in Spotlight**. Press ⌘ Space and search for **Drift Add**. If a web search is selected, press ⌘1 for Apps. Choose the application and paste a magnet link or web URL. Allow time for indexing. The launcher uses /Applications when writable and ~/Applications otherwise. On the system-wide installation, try “Siri, open Drift Add” to bring up the paste field. This launches the app without Apple Shortcuts. Turning the switch off moves the installed launcher to the Trash. This works independently of Apple Shortcuts.
+- **Allow selected downloads in Spotlight** separately controls completed-file results. Opening one reveals the original in Finder.
+- Select a link in an app that supports macOS Services, or use the Share menu. In Finder, use **Drift Actions** for torrent files, checksums, torrent creation, watched folders and locating transfers. macOS may require enabling the extensions under System Settings → General → Login Items & Extensions.
+- Under **Settings → Downloads → macOS Integration**, enable automatic intake if desired. By default, Drift asks for review. Automatic intake uses matching folder rules or the last Add destination. Conflicting rules prompt for review. A web URL without a .torrent extension is treated as a direct file.
+- Press Space on a torrent in Finder to inspect its metadata offline. Preview supports up to 8 MiB of metadata and lists the first 200 files. Drag completed downloads by name. Optional Finder tag copying preserves existing tags.
+- Use the Dock menu to control transfers and speed profiles. Notification actions cover retries, duplicate downloads, storage issues and scheduled starts.
+
+Opening Drift Add with Siri launches the paste field. Native Siri transfer commands and Focus filters are unverified on the ad-hoc build.
+
+### Reliability and privacy
+
+- Peer discovery recovers faster when connections stall. New profiles prefer TCP and keep µTP available.
+- Failed RSS and watched-folder imports remain available for retry. Direct downloads pause when another file takes their destination.
+- Jackett and Prowlarr credentials stay on the configured origin. Configure the final server address if your search endpoint redirects to another host, port or protocol.
+- Uninstalling clears managed Spotlight links and Drift Add. You can also disable Smart Folders in **Settings → Plugins → Tools** without losing your rules.
+
+### Backup, recovery and playback
 
 - Open **Backup & Recovery** to save snapshots, undo batch removals or export encrypted torrent metadata and preferences. Copy downloaded files separately when moving to another Mac.
 - Review startup recovery reports and resume active transfers when a missing drive reconnects.
@@ -18,7 +44,7 @@ Drift brings torrents, HTTP downloads and RSS feeds into one native macOS app. I
 ## Earlier changes in [3.3.0](https://github.com/Harshsanket/drift/releases/tag/v3.3.0)
 
 - Play supported audio and video while downloading. Playback starts once Drift verifies the pieces it needs.
-- Use Smart Folders to route downloads, move completed torrents and remove old library entries while keeping their files.
+- **Settings → Plugins → Tools → Smart Folders** controls the sidebar, folder matching, automatic tags, routing and cleanup. It defaults to on. Disabling keeps saved rules and does not undo previously applied tags, limits or moves already scheduled.
 - Find possible duplicates by comparing torrent piece hashes, then review the folders before removing anything.
 - Set seeding limits per torrent and see which peers and trackers are contributing to a transfer.
 - Switch speed limits automatically on metered networks or when Low Data Mode is active.

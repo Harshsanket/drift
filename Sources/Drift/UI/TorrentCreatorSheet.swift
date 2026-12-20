@@ -132,6 +132,13 @@ struct TorrentCreatorSheet: View {
         }
         .padding(18)
         .frame(width: 540, height: 670)
+        .onAppear {
+            if let url = model.creatorInput {
+                sourcePath = url.path
+                outputPath = url.deletingPathExtension().path + ".torrent"
+                model.creatorInput = nil
+            }
+        }
     }
 
     private func chooseSource(directory: Bool) {

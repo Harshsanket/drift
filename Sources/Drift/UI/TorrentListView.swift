@@ -280,6 +280,7 @@ func rowForegroundStyle(_ style: some ShapeStyle, selected: Bool) -> AnyShapeSty
             }
         }
         .tableCell(.leading)
+        .exportCompleted(MacInput.target(torrent))
     }
     .width(min: 140, ideal: 230)
 

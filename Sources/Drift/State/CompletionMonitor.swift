@@ -20,6 +20,7 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
     private var lastDockProgressBucket = -1
     private var lastDownloadingCount = 0
     private var installed = false
+    private var missing = Set<String>()
 
     private static var isAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -30,8 +31,7 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
         installed = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        let reveal = UNNotificationAction(identifier: "drift.reveal", title: "Show in Finder", options: [.foreground])
-        center.setNotificationCategories([UNNotificationCategory(identifier: "drift.done", actions: [reveal], intentIdentifiers: [])])
+        center.setNotificationCategories(MacAlerts.categories)
         refreshAuthorizationStatus()
     }
 
@@ -112,6 +112,16 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
         for torrent in torrents {
             let previous = lastStatuses[torrent.id]
             lastStatuses[torrent.id] = torrent.status
+            if torrent.driveMissing {
+                if missing.insert(torrent.id).inserted && notifyEnabled {
+                    MacAlerts.post("Download drive disconnected", category: "drift.drive", id: torrent.id)
+                }
+            } else {
+                missing.remove(torrent.id)
+                if notifyEnabled && torrent.status == .error && previous != nil && previous != .error {
+                    MacAlerts.post("Torrent needs attention", category: "drift.failed", id: torrent.id)
+                }
+            }
             if torrent.progress < 1 && !torrent.status.isDone {
                 notifiedIDs.remove(torrent.id)
             }
@@ -119,6 +129,13 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
                   !notifiedIDs.contains(torrent.id) else { continue }
             notifiedIDs.insert(torrent.id)
             TransferLibrary.shared.record(torrent.name)
+            if UserDefaults.standard.bool(forKey: "mac.finderTags"), let target = MacInput.target(torrent) {
+                let tags = torrent.tags + [torrent.category].compactMap { $0 }
+                Task.detached(priority: .utility) {
+                    do { try FinderOutput.merge(tags, at: target) }
+                    catch { await MainActor.run { MacIntegration.shared.model?.commandError = "Couldn’t apply Finder tags." } }
+                }
+            }
             anyCompletedThisTick = true
             let sched = TorrentScheduleStore.shared.schedule(for: torrent.id)
             let tag = AppSettings.shared.notificationTag.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -138,6 +155,7 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
         if lastStatuses.count > torrents.count + 32 {
             let ids = Set(torrents.map(\.id))
             lastStatuses = lastStatuses.filter { ids.contains($0.key) }
+            missing.formIntersection(ids)
             notifiedIDs = notifiedIDs.intersection(ids)
         }
     }
@@ -191,6 +209,7 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func sendCompletion(id torrentID: String, name torrentName: String) {
+        guard SpeedSettings.shared.focus != .quiet else { return }
         guard Self.isAppBundle else { return }
         install()
         Task { @MainActor [weak self] in
@@ -263,10 +282,8 @@ final class CompletionMonitor: NSObject, UNUserNotificationCenterDelegate {
         let notification = response.notification.request
         let action = response.actionIdentifier
         let id = notification.content.userInfo["torrent"] as? String
-        guard notification.content.categoryIdentifier == "drift.done",
-              action == "drift.reveal" || action == UNNotificationDefaultActionIdentifier else { return }
-        // Keep the response alive until the main actor has handed off to Finder.
-        await showCompletion(id: id)
+        let start = (notification.content.userInfo["start"] as? Double).map(Date.init(timeIntervalSince1970:))
+        await MacAlerts.respond(action, id: id, category: notification.content.categoryIdentifier, start: start)
     }
 
     func showCompletion(id: String?) {

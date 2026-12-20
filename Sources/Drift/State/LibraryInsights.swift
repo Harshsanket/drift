@@ -106,38 +106,46 @@ struct ContentKey: Hashable {
     func trackers(_ id:String, rows:[TrackerRow]) -> [String:TrackerHistory] {
         var result = [String:TrackerHistory]()
         guard !id.isEmpty else { return result }
+        var changed = false
         for row in rows.prefix(256) {
             let k = key(id,"tracker" + row.url)
             var r = records[k] ?? Record()
             if Date.now.timeIntervalSince(r.last) >= 9 {
+                changed = true
                 r.tracker.record(row.status)
                 r.last = .now
                 records[k] = r
             }
             result[row.url] = r.tracker
         }
-        if !result.isEmpty { persist() }
+        if changed { persist() }
         return result
     }
     func peers(_ id:String, rows:[PeerRow]) -> String {
         guard !id.isEmpty else { return "" }
         var now = [String:Int64]()
         var largest: Int64 = 0
+        var changed = false
         for row in rows.prefix(512) {
             let k = key(id,"peer" + row.id)
             let bytes = max(0,row.downloaded)
             var r = records[k] ?? Record()
+            let before = r.received
             if let prior = previous[k] {
                 let delta = bytes >= prior ? bytes - prior : bytes
                 r.received += min(delta,Int64.max - r.received)
             } else if r.received == 0 { r.received = bytes }
             now[k] = bytes
-            r.last = .now
-            records[k] = r
+            // Idle peers should neither evict useful history nor rewrite the entire archive.
+            if r.received != before {
+                changed = true
+                r.last = .now
+                records[k] = r
+            }
             largest = max(largest,r.received)
         }
         previous = now
-        if !now.isEmpty { persist() }
+        if changed { persist() }
         return largest == 0 ? "" : " · Top observed contribution " + ByteCountFormatter.string(fromByteCount:largest,countStyle:.file)
     }
     func speed(_ row:TorrentSummary) -> String {

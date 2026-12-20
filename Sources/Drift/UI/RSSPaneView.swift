@@ -88,8 +88,10 @@ struct RSSPaneView: View {
                 HStack(spacing: 8) {
                     Text("RSS Feeds")
                         .font(.title2.weight(.semibold))
+                        .fixedSize()
                     if rss.totalUnreadCount > 0 {
                         Text("\(rss.totalUnreadCount) unread")
+                            .fixedSize()
                             .font(.caption.weight(.medium).monospacedDigit())
                             .foregroundStyle(DesignSystem.Palette.accent)
                             .padding(.horizontal, 8)
@@ -97,7 +99,8 @@ struct RSSPaneView: View {
                             .background(Capsule().fill(DesignSystem.Palette.accent.opacity(0.14)))
                     }
                 }
-                Text("\(rss.feeds.count) feed(s) · \(rss.rules.filter(\.enabled).count) active rule(s)")
+                let activeRules = rss.rules.filter(\.enabled).count
+                Text("\(rss.feeds.count) \(rss.feeds.count == 1 ? "feed" : "feeds") · \(activeRules) active \(activeRules == 1 ? "rule" : "rules")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -105,12 +108,12 @@ struct RSSPaneView: View {
 
             TextField("Filter articles…", text: $filterText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 180)
+                .frame(minWidth: 90, idealWidth: 150, maxWidth: 180)
 
             Button {
                 showRulesSheet = true
             } label: {
-                Label("Auto-Download Rules", systemImage: "slider.horizontal.3")
+                Label("Rules", systemImage: "slider.horizontal.3").help("Auto-download rules")
             }
             .buttonStyle(.bordered)
 
@@ -251,8 +254,12 @@ struct RSSPaneView: View {
                             if let size = pair.article.sizeBytes, size > 0 {
                                 Text(DesignSystem.Format.size(size))
                             }
-                            if rss.downloadedArticleIDs.contains(pair.article.id) {
-                                Text("Downloaded")
+                            if rss.isImporting(pair.article.id) {
+                                Text("Adding…")
+                            } else if rss.failedImports.contains(pair.article.id) {
+                                Text("Couldn’t add torrent").foregroundStyle(.orange)
+                            } else if rss.downloadedArticleIDs.contains(pair.article.id) {
+                                Text("Added to Drift")
                                     .foregroundStyle(DesignSystem.Palette.connectionOK)
                             }
                         }
@@ -260,19 +267,19 @@ struct RSSPaneView: View {
                         .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Download") {
+                    Button(rss.failedImports.contains(pair.article.id) ? "Retry" : "Download") {
                         rss.downloadArticle(pair.article, feedID: pair.feed.id)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(pair.article.torrentURL.isEmpty || !model.isConnected)
+                    .disabled(pair.article.torrentURL.isEmpty || !model.isConnected || rss.isImporting(pair.article.id))
                 }
                 .padding(.vertical, 2)
                 .contextMenu {
                     Button("Download Torrent") {
                         rss.downloadArticle(pair.article, feedID: pair.feed.id)
                     }
-                    .disabled(pair.article.torrentURL.isEmpty || !model.isConnected)
+                    .disabled(pair.article.torrentURL.isEmpty || !model.isConnected || rss.isImporting(pair.article.id))
 
                     Button("Add with Options…") {
                         rss.markArticleRead(feedID: pair.feed.id, articleID: pair.article.id, read: true)
@@ -300,12 +307,12 @@ struct RSSPaneView: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         Spacer()
-                        Button("Download") {
+                        Button(rss.failedImports.contains(current.article.id) ? "Retry" : "Download") {
                             rss.downloadArticle(current.article, feedID: current.feed.id)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(current.article.torrentURL.isEmpty || !model.isConnected)
+                        .disabled(current.article.torrentURL.isEmpty || !model.isConnected || rss.isImporting(current.article.id))
                     }
                     if !current.article.summary.isEmpty {
                         Text(current.article.summary)

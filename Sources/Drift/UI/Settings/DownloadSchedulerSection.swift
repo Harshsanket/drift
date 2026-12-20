@@ -151,13 +151,21 @@ struct DownloadSchedulerSection: View {
                 Spacer()
                 ForEach([2,3,4,5,6,7,1], id: \.self) { day in
                     let selected = draft.weekdays.isEmpty || draft.weekdays.contains(day)
-                    Button(Calendar.current.shortWeekdaySymbols[day - 1]) {
-                        if draft.weekdays.isEmpty { draft.weekdays = Set(1...7) }
-                        if !draft.weekdays.insert(day).inserted { draft.weekdays.remove(day) }
-                        if draft.weekdays.count == 7 { draft.weekdays = [] }
+                    let lastDay = draft.weekdays == [day]
+                    Button {
+                        draft.toggleWeekday(day)
+                    } label: {
+                        Text(Calendar.current.shortWeekdaySymbols[day - 1])
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .frame(minWidth: 38, minHeight: 24)
+                            .background(selected ? Color.blue : Color.secondary.opacity(0.15),
+                                        in: RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(selected ? Color.blue : Color.secondary.opacity(0.35))
+                    .buttonStyle(.plain)
+                    .disabled(lastDay)
+                    .help(lastDay ? "Select another day before removing this one." : Calendar.current.weekdaySymbols[day - 1])
                     .accessibilityLabel(Calendar.current.weekdaySymbols[day - 1])
                     .accessibilityValue(selected ? "Selected" : "Unselected")
                 }

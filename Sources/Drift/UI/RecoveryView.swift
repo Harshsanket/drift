@@ -24,7 +24,8 @@ struct RecoveryView: View {
             if !model.recoveryReport.isEmpty { Text(model.recoveryReport).foregroundStyle(.orange) }
             let missing = model.torrents.filter(\.driveMissing)
             if let first = missing.first {
-                Label("Waiting for drive · \(missing.count) transfers · \(first.savePath)", systemImage:"externaldrive.badge.exclamationmark")
+                let count = missing.count == 1 ? "1 transfer" : "\(missing.count) transfers"
+                Label("Waiting for drive · \(count) · \(first.savePath)", systemImage:"externaldrive.badge.exclamationmark")
                     .lineLimit(2).foregroundStyle(.orange)
             }
             if let preview { review(preview) } else { browser }
@@ -164,22 +165,24 @@ struct RecoveryView: View {
                     })).disabled(existing.contains(item.id)).help(item.path)
                 }
             } else { Spacer() }
+            let hasChanges = archive.hasRestoreSelection(selected: selected, settings: settings, folders: folders, tags: tags)
             HStack {
                 Button("Back") { preview = nil }
                 Spacer()
-                Button("Restore selection") { run { try await restore(archive) } }.disabled(!model.isConnected)
+                Button("Restore selection") { run { try await restore(archive) } }.disabled(!model.isConnected || !hasChanges)
             }
         }
     }
 
     private func restore(_ archive: LibraryArchive) async throws {
-        if settings || (sharedReview && folders) {
+        guard archive.hasRestoreSelection(selected: selected, settings: settings, folders: folders, tags: tags) else { return }
+        if settings || (sharedReview && folders && !archive.folders.isEmpty) {
             try await engine.vault.save(capture(1),kind:"Preferences")
         }
         if settings, let preferences = archive.settings {
             preferences.apply(to:model)
         }
-        if folders {
+        if folders && !archive.folders.isEmpty {
             let library = TransferLibrary.shared
             var merged = library.folders
             let indices = Dictionary(merged.enumerated().map { ($1.id,$0) },uniquingKeysWith:{ first,_ in first })
@@ -206,7 +209,12 @@ struct RecoveryView: View {
                 count += 1
             } catch { failures.append(item.name + " · " + error.localizedDescription) }
         }
-        message = "Restored \(count) torrents. \(failures.count) incomplete. " + (failures.first ?? "")
+        let restored = count == 1 ? "1 torrent" : "\(count) torrents"
+        if let failure = failures.first {
+            message = "Restored \(restored). \(failures.count) incomplete. " + failure
+        } else {
+            message = count == 0 ? "Applied selected library changes." : "Restored \(restored)."
+        }
         if sharedReview { sync.reviewed() }
         preview = nil
     }

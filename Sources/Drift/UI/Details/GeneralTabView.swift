@@ -101,12 +101,35 @@ struct GeneralTabView: View {
     }
 
     private var progressStrip: some View {
+        ViewThatFits(in: .horizontal) {
+            progressGrid
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Progress").foregroundStyle(.secondary)
+                    Text(DesignSystem.Format.percent(torrent.progress))
+                    Spacer()
+                    Text(torrent.status.label)
+                }
+                progressBar
+                HStack {
+                    Text("Availability").foregroundStyle(.secondary)
+                    Text(availabilityLabel)
+                    Spacer()
+                    privacy
+                }
+                availabilityMap
+            }
+        }
+        .font(.body.monospacedDigit())
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+    }
+
+    private var progressGrid: some View {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
             GridRow {
                 Text("Progress").foregroundStyle(.secondary)
-                ProgressView(value: min(1, max(0, torrent.progress)))
-                    .progressViewStyle(.linear)
-                    .tint(torrent.status.tint)
+                progressBar.frame(minWidth: 140, idealWidth: 140)
                 Text(DesignSystem.Format.percent(torrent.progress))
                 Text(torrent.status.label)
             }
@@ -115,13 +138,21 @@ struct GeneralTabView: View {
                 availabilityMap
                 Text(availabilityLabel)
                     .help("Distributed copies across connected peers and local storage")
-                Label(privacyLabel, systemImage: general.isPrivate == true ? "lock.fill" : "info.circle")
-                    .help("Torrent type from the torrent metadata")
+                privacy
             }
         }
-        .font(.body.monospacedDigit())
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+    }
+
+    private var progressBar: some View {
+        ProgressView(value: min(1, max(0, torrent.progress)))
+            .progressViewStyle(.linear)
+            .tint(torrent.status.tint)
+            .accessibilityLabel("Progress")
+    }
+
+    private var privacy: some View {
+        Label(privacyLabel, systemImage: general.isPrivate == true ? "lock.fill" : "info.circle")
+            .help("Torrent type from the torrent metadata")
     }
 
     private var availabilityMap: some View {

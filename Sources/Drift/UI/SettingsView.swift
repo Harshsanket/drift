@@ -54,6 +54,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @Bindable var model: ListViewModel
     @Bindable private var app = AppSettings.shared
+    @Bindable private var transferLibrary = TransferLibrary.shared
     @Bindable private var externalSearch = ExternalSearchSettings.shared
     @Bindable private var speed = SpeedSettings.shared
     @Bindable private var leech = LeechGuard.shared
@@ -543,7 +544,7 @@ struct SettingsView: View {
             }
             .alert("Uninstall Drift?", isPresented: $confirmUninstall) {
                 Button("Uninstall & Wipe Data", role: .destructive) {
-                    AppUninstaller.performCompleteWipe()
+                    Task { await AppUninstaller.performCompleteWipe() }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -603,6 +604,20 @@ struct SettingsView: View {
                     }
                 }
                 .help("Show Statistics in Drift’s sidebar.")
+
+                Toggle(isOn: $transferLibrary.foldersEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Smart Folders")
+                        Text("Show saved folders and apply rules for routing, tags and cleanup. Turning this off keeps your rules.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityLabel("Smart Folders")
+                .accessibilityHint("Controls folder visibility and automatic rules. Saved rules are kept when disabled.")
+                .onChange(of: transferLibrary.foldersEnabled) { _, enabled in
+                    if !enabled { model.disableFolderActions() }
+                }
 
                 Toggle(isOn: $app.rssEnabled) {
                     VStack(alignment: .leading, spacing: 2) {

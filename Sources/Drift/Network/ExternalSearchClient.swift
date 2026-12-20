@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 
+final class IndexerRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    static func matches(_ target: URL?, origin: URL?) -> Bool {
+        guard let target, let origin, let scheme = origin.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", target.scheme?.lowercased() == scheme,
+              let host = origin.host, !host.isEmpty, target.host?.lowercased() == host.lowercased(),
+              target.user == nil, target.password == nil else { return false }
+        let standard = scheme == "https" ? 443 : 80
+        return (target.port ?? standard) == (origin.port ?? standard)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(Self.matches(request.url, origin: task.originalRequest?.url) ? request : nil)
+    }
+}
+
 enum ExternalSearchError: LocalizedError {
     case invalidConfiguration
     case invalidURL
@@ -163,7 +181,7 @@ final class ExternalSearchClient {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         // Prowlarr accepts the key as a header.
         request.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: IndexerRedirectPolicy())
         guard let http = response as? HTTPURLResponse else {
             throw ExternalSearchError.invalidResponse
         }
@@ -273,7 +291,7 @@ final class ExternalSearchClient {
     }
 
     /// Prowlarr/Jackett download URLs usually carry the API key already; add
-    /// it for same-host URLs that do not without altering existing encoding.
+    /// it for same-origin URLs that do not without altering existing encoding.
     private func authorized(
         _ raw: String,
         configuration: ExternalSearchConfiguration
@@ -281,8 +299,8 @@ final class ExternalSearchClient {
         guard let url = URL(string: raw) else { return nil }
         if url.scheme?.lowercased() == "magnet" { return raw }
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return raw }
-        let baseHost = URL(string: configuration.normalizedBaseURL)?.host
-        guard components.host == baseHost,
+        let origin = URL(string: configuration.normalizedBaseURL)
+        guard IndexerRedirectPolicy.matches(url, origin: origin),
               !(components.queryItems ?? []).contains(where: { $0.name.lowercased() == "apikey" })
         else {
             return raw

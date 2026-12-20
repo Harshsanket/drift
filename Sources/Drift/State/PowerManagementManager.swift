@@ -105,7 +105,7 @@ final class PowerManagementManager {
     func settingsChanged() {
         writeProbeLog("[power] prevention=\(isEnabled ? "on" : "off")")
         let powerActionActive = AppSettings.shared.batteryAction != .off || AppSettings.shared.lowPowerAction != .off
-        if isEnabled || powerActionActive {
+        if isEnabled || powerActionActive || SpeedSettings.shared.focus == .pause {
             startWatch()
         } else {
             watchTask?.cancel()
@@ -218,9 +218,9 @@ final class PowerManagementManager {
         applyPowerAction(batteryMode: batteryMode, lowPowerMode: lowPowerMode)
     }
 
-    func applyPowerAction(batteryMode: PowerSavingAction, lowPowerMode: PowerSavingAction) {
+    func applyPowerAction(batteryMode: PowerSavingAction, lowPowerMode: PowerSavingAction, focusPause: Bool = SpeedSettings.shared.focus == .pause) {
         let effective: PowerSavingAction
-        if batteryMode == .pause || lowPowerMode == .pause {
+        if batteryMode == .pause || lowPowerMode == .pause || focusPause {
             effective = .pause
         } else if batteryMode == .throttle || lowPowerMode == .throttle {
             effective = .throttle

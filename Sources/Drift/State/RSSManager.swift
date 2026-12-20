@@ -416,7 +416,10 @@ final class RSSManager {
 
     private(set) var refreshing = false
     private var timerTask: Task<Void, Never>?
-    private var downloadHandler: ((AddSource, AddOptions) -> Void)?
+    private var downloadHandler: AutomaticImport?
+    private(set) var failedImports = Set<String>()
+    func isImporting(_ id: String) -> Bool { pending[id] != nil }
+    private var pending: [String: (ruleID: UUID?, episode: String?)] = [:]
 
     var totalUnreadCount: Int {
         feeds.reduce(0) { $0 + $1.unreadCount }
@@ -441,12 +444,13 @@ final class RSSManager {
         loadState()
     }
 
-    func start(downloadHandler: @escaping (AddSource, AddOptions) -> Void) {
+    func start(downloadHandler: @escaping AutomaticImport) {
         self.downloadHandler = downloadHandler
         rescheduleTimer()
     }
 
     func stop() {
+        downloadHandler = nil
         timerTask?.cancel()
         timerTask = nil
     }
@@ -477,8 +481,12 @@ final class RSSManager {
 
     func removeFeed(id: UUID) {
         feeds.removeAll { $0.id == id }
+        failedImports.formIntersection(feeds.flatMap { $0.articles.map(\.id) })
         for idx in rules.indices {
+            guard rules[idx].affectedFeedIDs.contains(id) else { continue }
             rules[idx].affectedFeedIDs.removeAll { $0 == id }
+            // An empty selection means every feed. Never broaden a scoped rule on removal.
+            if rules[idx].affectedFeedIDs.isEmpty { rules[idx].enabled = false }
         }
         saveState()
     }
@@ -532,7 +540,7 @@ final class RSSManager {
                 ])
             }
             let parsed = try FeedXMLParser.parse(data: data, feedTitleFallback: feed.name)
-            guard let currentIdx = feeds.firstIndex(where: { $0.id == id }) else { return }
+            guard let currentIdx = feeds.firstIndex(where: { $0.id == id && $0.url == feed.url }) else { return }
 
             let readSet = Set(feeds[currentIdx].articles.filter(\.isRead).map(\.id))
             var merged = Array(parsed.articles.prefix(maxArticlesPerFeed)).map { art -> FeedEntry in
@@ -546,6 +554,7 @@ final class RSSManager {
                 feeds[currentIdx].name = parsed.title
             }
             feeds[currentIdx].articles = merged
+            if !failedImports.isEmpty { failedImports.formIntersection(feeds.flatMap { $0.articles.map(\.id) }) }
             feeds[currentIdx].lastUpdated = Date()
             feeds[currentIdx].lastError = nil
             saveState()
@@ -558,7 +567,7 @@ final class RSSManager {
             let nsError = error as NSError
             let metricKey = nsError.domain == "Drift.RSS" ? "http_status" : "error_code"
             DriftTelemetry.shared.diagnostic("rss_fetch_failed", metrics: [metricKey: Double(nsError.code)])
-            if let currentIdx = feeds.firstIndex(where: { $0.id == id }) {
+            if let currentIdx = feeds.firstIndex(where: { $0.id == id && $0.url == feed.url }) {
                 feeds[currentIdx].lastError = error.localizedDescription
                 saveState()
             }
@@ -568,10 +577,41 @@ final class RSSManager {
     func downloadArticle(_ article: FeedEntry, feedID: UUID, options: AddOptions? = nil) {
         guard !article.torrentURL.isEmpty else { return }
         let resolved = options ?? AddOptions(savePath: AppSettings.shared.defaultSavePath)
-        downloadHandler?(.magnetOrURL(article.torrentURL), resolved)
-        downloadedArticleIDs.insert(article.id)
-        markArticleRead(feedID: feedID, articleID: article.id, read: true)
-        saveState()
+        submit(article, feedID: feedID, options: resolved, rule: nil)
+    }
+
+    private func submit(_ article: FeedEntry, feedID: UUID, options: AddOptions, rule: RSSAutoRule?) {
+        guard let downloadHandler, pending[article.id] == nil else { return }
+        let episode = rule?.smartFilter == true ? RSSRuleMatcher.extractEpisode(from: article.title).map {
+            String(format: "S%02dE%02d", $0.season, $0.episode)
+        } : nil
+        if let rule, pending.values.contains(where: {
+            $0.ruleID == rule.id && (rule.ignoreDays > 0 || (episode != nil && $0.episode == episode))
+        }) { return }
+        failedImports.remove(article.id)
+        pending[article.id] = (rule?.id, episode)
+        downloadHandler(.magnetOrURL(article.torrentURL), options) { [weak self] accepted in
+            guard let self else { return }
+            self.pending[article.id] = nil
+            guard accepted else {
+                if self.feeds.contains(where: { $0.id == feedID && $0.articles.contains { $0.id == article.id } }) {
+                    self.failedImports.insert(article.id)
+                }
+                return
+            }
+            self.downloadedArticleIDs.insert(article.id)
+            if let rule, let index = self.rules.firstIndex(where: { $0.id == rule.id }) {
+                self.rules[index].lastMatchedAt = Date()
+                if let episode, !self.rules[index].matchedEpisodes.contains(episode) {
+                    self.rules[index].matchedEpisodes.append(episode)
+                }
+            }
+            if let i = self.feeds.firstIndex(where: { $0.id == feedID }),
+               let j = self.feeds[i].articles.firstIndex(where: { $0.id == article.id }) {
+                self.feeds[i].articles[j].isRead = true
+            }
+            self.saveState()
+        }
     }
 
     // MARK: Rules & Cookies
@@ -624,6 +664,7 @@ final class RSSManager {
     }
 
     func evaluateRules(for feed: FeedSubscription) {
+        guard feed.enabled, autoDownloadingEnabled else { return }
         let now = Date()
         for rIdx in rules.indices {
             let rule = rules[rIdx]
@@ -645,17 +686,9 @@ final class RSSManager {
                     sequentialDownload: rule.sequential,
                     contentLayout: layout
                 )
-                downloadHandler?(.magnetOrURL(article.torrentURL), options)
-                downloadedArticleIDs.insert(article.id)
-                rules[rIdx].lastMatchedAt = now
-                if rule.smartFilter, let ep = RSSRuleMatcher.extractEpisode(from: article.title) {
-                    rules[rIdx].matchedEpisodes.append(String(format: "S%02dE%02d", ep.season, ep.episode))
-                }
-                markArticleRead(feedID: feed.id, articleID: article.id, read: true)
-                writeProbeLog("[rss] auto-downloaded '\(article.title)' via rule '\(rule.name)'")
+                submit(article, feedID: feed.id, options: options, rule: rule)
             }
         }
-        saveState()
     }
 
     // MARK: Persistence & Timer

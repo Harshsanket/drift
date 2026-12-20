@@ -84,7 +84,7 @@ struct SessionSettings {
 
   // Speed & Rate Limiting
   bool rateLimitIPOverhead = false;
-  std::string mixedModeAlgorithm = "peer_proportional";  // prefer_tcp | peer_proportional
+  std::string mixedModeAlgorithm = "prefer_tcp";  // prefer_tcp | peer_proportional
 
   // Downloads & Files
   bool preallocateDisk = false;

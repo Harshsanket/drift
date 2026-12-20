@@ -46,6 +46,14 @@ struct TorrentSchedule: Codable, Hashable, Sendable {
         scheduledFrom = try c.decodeIfPresent(Date.self, forKey: .scheduledFrom)
     }
 
+    mutating func toggleWeekday(_ day: Int) {
+        // An empty set means daily. Removing the last day must never expand a schedule.
+        guard (1...7).contains(day), weekdays != [day] else { return }
+        if weekdays.isEmpty { weekdays = Set(1...7) }
+        if !weekdays.insert(day).inserted { weekdays.remove(day) }
+        if weekdays.count == 7 { weekdays.removeAll() }
+    }
+
     func isActive(at date: Date = Date(), calendar: Calendar = .current) -> Bool {
         activeWindowStart(at: date, calendar: calendar) != nil
     }
@@ -90,6 +98,16 @@ final class TorrentScheduleStore {
     private static let windowKey = "drift.appliedTorrentWindows"
     private var appliedWindows: [String: Date]
     private var appliedStops: Set<String> = []
+    @ObservationIgnored private var reminders = [String: Date]()
+
+    // A notification is valid for only the displayed start, even after a schedule edit.
+    func consumeReminder(id: String, start: Date, now: Date = .now) -> Bool {
+        guard let rule = schedules[id], start > now, start.timeIntervalSince(now) <= 61,
+              rule.activeWindowStart(at: start) == start, appliedWindows[id] != start else { return false }
+        appliedWindows[id] = start
+        defaults.set(appliedWindows, forKey: Self.windowKey)
+        return true
+    }
 
     // Schedules have minute precision. Engine deltas may arrive many times
     // per second, and a batch of selected files shares the same rule.
@@ -98,10 +116,13 @@ final class TorrentScheduleStore {
     @ObservationIgnored private var cachedCalendar: Calendar?
     @ObservationIgnored private var windows: [TorrentSchedule:Window] = [:]
 
+    @ObservationIgnored private var upcomingWindows: [TorrentSchedule:Window] = [:]
+
     private func window(for schedule: TorrentSchedule, at date: Date, calendar: Calendar) -> Window {
-        if let cached = windows[schedule] { return cached }
+        let upcoming = cachedMinute.map { date.timeIntervalSince($0) >= 60 } ?? false
+        if let cached = upcoming ? upcomingWindows[schedule] : windows[schedule] { return cached }
         let result = schedule.activeWindowStart(at: date, calendar: calendar).map(Window.active) ?? .inactive
-        windows[schedule] = result
+        if upcoming { upcomingWindows[schedule] = result } else { windows[schedule] = result }
         return result
     }
 
@@ -122,6 +143,7 @@ final class TorrentScheduleStore {
 
     func setSchedule(_ schedule: TorrentSchedule, for id: String) {
         guard schedules[id] != schedule, schedule.enabled || schedules[id] != nil else { return }
+        reminders.removeValue(forKey: id)
         appliedStops.remove(id)
         if appliedWindows.removeValue(forKey: id) != nil {
             defaults.set(appliedWindows, forKey: Self.windowKey)
@@ -146,6 +168,7 @@ final class TorrentScheduleStore {
         let minute = calendar.dateInterval(of: .minute, for: date)?.start
         if cachedMinute != minute || cachedCalendar != calendar {
             windows.removeAll(keepingCapacity: true)
+            upcomingWindows.removeAll(keepingCapacity: true)
             cachedMinute = minute
             cachedCalendar = calendar
         }
@@ -161,6 +184,15 @@ final class TorrentScheduleStore {
                torrent.progress >= 1 || torrent.status == .seeding || torrent.status == .completed { continue }
             let file = direct[id]
             guard byID[id] != nil || file != nil, file?.status != .done else { continue }
+            if AppSettings.shared.completionNotifications, let minute, date.timeIntervalSinceNow.magnitude < 5,
+               file?.status == .paused || byID[id]?.status == .stopped {
+                let upcoming = minute.addingTimeInterval(60)
+                if appliedWindows[id] != upcoming, reminders[id] != upcoming,
+                   case .active(let start) = window(for: sched, at: upcoming, calendar: calendar), start == upcoming {
+                    reminders[id] = start
+                    MacAlerts.post("Scheduled download starts in one minute", category: "drift.schedule", id: id, start: start)
+                }
+            }
             // Remember the window before calling back into refresh(). A manual
             // stop should survive refreshes and relaunches until the next window.
             if case .active(let window) = window(for: sched, at: date, calendar: calendar) {
@@ -198,7 +230,7 @@ final class TorrentScheduleStore {
 extension TorrentSchedule {
     func nextStart(after now: Date, calendar: Calendar = .current) -> Date? {
         guard enabled else { return nil }
-        let today = calendar.startOfDay(for: now)
+        let today = calendar.startOfDay(for: max(now, scheduledFrom ?? now))
         let period = min(24, max(1, intervalHours)) * 60
         for offset in 0...7 {
             guard let day = calendar.date(byAdding: .day, value: offset, to: today),

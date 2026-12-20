@@ -1,6 +1,6 @@
-Drift — License Notice
+Drift - License Notice
 
-Copyright © 2026 Harsh Sanket.
+Copyright (c) 2026 Harsh Sanket.
 
 Drift is free software: you can redistribute it and/or modify it under the
 terms of the GNU General Public License as published by the Free Software
@@ -25,20 +25,19 @@ index torrents.
 Third-party components and licenses
 -----------------------------------
 Drift's embedded engine includes:
-  - libtorrent 2.1.3 — BSD-3-Clause
-  - Boost 1.92 — Boost Software License 1.0
-  - OpenSSL 3 — Apache License 2.0
+  - libtorrent 2.1.3 - BSD-3-Clause
+  - Boost 1.92 - Boost Software License 1.0
+  - OpenSSL 3 - Apache License 2.0
 
 The app bundle also uses:
-  - Sparkle — MIT License
-  - Partout — GPL-3.0 (tunnel helper; see its own license in the bundle)
+  - Sparkle - MIT License
+  - Partout - GPL-3.0 (tunnel helper; see its own license in the bundle)
 
 Full license texts for the embedded engine ship in
 Drift.app/Contents/Resources/ThirdPartyLicenses/.
 
 Gatekeeper
 ----------
-This build is ad-hoc signed and not notarized. On first launch macOS may block
-it. Open System Settings → Privacy & Security → "Open Anyway", or run:
-  xattr -dr com.apple.quarantine /Applications/Drift.app
-Only do this for a build you obtained from Drift's official GitHub Releases.
+If macOS blocks the app, verify the source and checksum before opening it.
+For official releases, compare the SHA-256 checksum with the one published
+on Drift's GitHub release page.

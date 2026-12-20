@@ -174,6 +174,11 @@ struct SmartFolder: Identifiable, Codable, Equatable {
         defaults.set(try? JSONEncoder().encode(events),forKey:"library.events")
     }
     private(set) var history: [Entry]
+    var foldersEnabled: Bool {
+        didSet { defaults.set(foldersEnabled, forKey: "library.foldersEnabled") }
+    }
+    // Keep stored rules available to backup and restore even when disabled.
+    var activeFolders: [SmartFolder] { foldersEnabled ? folders : [] }
     var folders: [SmartFolder] {
         didSet { defaults.set(try? JSONEncoder().encode(folders), forKey: "library.folders") }
     }
@@ -187,6 +192,7 @@ struct SmartFolder: Identifiable, Codable, Equatable {
         self.defaults = defaults
         events = (try? JSONDecoder().decode([Entry].self,from:defaults.data(forKey:"library.events") ?? Data())) ?? []
         days = defaults.integer(forKey: "library.days")
+        foldersEnabled = defaults.object(forKey: "library.foldersEnabled") as? Bool ?? true
         folders = (try? JSONDecoder().decode([SmartFolder].self, from: defaults.data(forKey: "library.folders") ?? Data())) ?? []
         history = (try? JSONDecoder().decode([Entry].self, from: defaults.data(forKey: "library.history") ?? Data())) ?? []
         prune()

@@ -5,6 +5,11 @@ struct SpotlightSection: View {
     var library = SpotlightLibrary.shared
     var body: some View {
         Section("Spotlight") {
+            Toggle("Show Drift Add in Spotlight", isOn: Binding(
+                get: { library.launcherEnabled }, set: { library.setLauncher($0) }
+            ))
+            Text("Search for Drift Add in Spotlight. The launcher installs in /Applications when writable, otherwise in ~/Applications. For the system-wide installation, try saying “Siri, open Drift Add”.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Toggle("Allow selected downloads in Spotlight", isOn: Binding(
                 get: { library.enabled },
                 set: { value in Task { await library.setEnabled(value) } }

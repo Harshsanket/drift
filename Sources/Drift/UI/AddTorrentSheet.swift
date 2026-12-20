@@ -127,7 +127,7 @@ struct AddTorrentSheet: View {
         let fileName = localName ?? sourceFile?.deletingPathExtension().lastPathComponent
         let name = fileName ?? displayName ?? url?.lastPathComponent ?? ""
         let tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        return TransferLibrary.shared.folders.filter {
+        return TransferLibrary.shared.activeFolders.filter {
             $0.valid && !$0.destination.isEmpty && $0.matches(name: name, tags: tags, primary: localExtension)
         }
     }

@@ -10,7 +10,7 @@ struct SidebarView: View {
             searchSection
             statusSection
             Section("Library") {
-                ForEach(TransferLibrary.shared.folders) { folder in
+                ForEach(TransferLibrary.shared.activeFolders) { folder in
                     Button {
                         navigate {
                             model.clearTorrentFilters()
@@ -21,7 +21,9 @@ struct SidebarView: View {
                     }
                 }
                 Button { model.libraryTool = .recovery } label: { Label("Backup & Recovery", systemImage: "externaldrive.badge.timemachine") }
-                Button { model.libraryTool = .folders } label: { Label("Smart Folders", systemImage: "folder.badge.gearshape") }
+                if TransferLibrary.shared.foldersEnabled {
+                    Button { model.libraryTool = .folders } label: { Label("Smart Folders", systemImage: "folder.badge.gearshape") }
+                }
                 Button { model.libraryTool = .duplicates } label: { Label("Find Duplicates", systemImage: "square.on.square") }
                 Button { model.libraryTool = .history } label: { Label("History", systemImage: "clock.arrow.circlepath") }
                 Button { model.libraryTool = .verify } label: { Label("Verify File", systemImage: "checkmark.shield") }

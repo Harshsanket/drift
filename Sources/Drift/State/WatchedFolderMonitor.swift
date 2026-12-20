@@ -2,6 +2,8 @@
 import Foundation
 import Observation
 
+typealias AutomaticImport = @MainActor (AddSource, AddOptions, @escaping @MainActor (Bool) -> Void) -> Void
+
 struct WatchedFolderRule: Identifiable, Codable, Equatable, Sendable {
     var id: UUID = UUID()
     var folderPath: String
@@ -24,9 +26,29 @@ final class WatchedFolderMonitor {
     private let defaults: UserDefaults
     var rules: [WatchedFolderRule] = []
     private(set) var importedCount = 0
-    private var processedKeys: Set<String> = []
+    private struct FileVersion: Equatable {
+        let inode: UInt64
+        let size: UInt64
+        let modified: Date
+
+        init?(_ url: URL) {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let number = attrs[.systemFileNumber] as? NSNumber,
+                  let length = attrs[.size] as? NSNumber,
+                  let date = attrs[.modificationDate] as? Date else { return nil }
+            inode = number.uint64Value
+            size = length.uint64Value
+            modified = date
+        }
+    }
+    private var processed: [String: FileVersion] = [:]
+    // Each queued request may hold a full base64-encoded torrent until the engine replies.
+    private static let maxPending = 4
+    private var pending = Set<String>()
+    private var retryAfter: [String: (FileVersion, Date)] = [:]
     private var timerTask: Task<Void, Never>?
-    private var handler: ((URL, AddOptions) -> Void)?
+    private var handler: AutomaticImport?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -36,12 +58,12 @@ final class WatchedFolderMonitor {
         }
     }
 
-    func start(handler: @escaping (URL, AddOptions) -> Void) {
+    func start(handler: @escaping AutomaticImport) {
         self.handler = handler
         guard timerTask == nil else { return }
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
-                self?.scanNow()
+                self?.scanNow(automatic: true)
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -50,6 +72,7 @@ final class WatchedFolderMonitor {
     func stop() {
         timerTask?.cancel()
         timerTask = nil
+        handler = nil
     }
 
     func addRule(_ rule: WatchedFolderRule) {
@@ -76,24 +99,25 @@ final class WatchedFolderMonitor {
         }
     }
 
-    func scanNow() {
+    func scanNow(automatic: Bool = false) {
         guard let handler else { return }
         let fm = FileManager.default
-        for rule in rules where rule.enabled {
+        var present = Set<String>()
+        for rule in rules where rule.enabled && !rule.folderPath.isEmpty {
             let expanded = NSString(string: rule.folderPath).expandingTildeInPath
             guard let items = try? fm.contentsOfDirectory(
                 at: URL(fileURLWithPath: expanded, isDirectory: true),
-                includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                includingPropertiesForKeys: [],
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
             for fileURL in items where fileURL.pathExtension.lowercased() == "torrent" {
-                let attrs = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
-                guard attrs?.isRegularFile ?? true else { continue }
-                let mtime = attrs?.contentModificationDate?.timeIntervalSince1970 ?? 0
-                let key = "\(fileURL.path)|\(mtime)"
-                guard !processedKeys.contains(key) else { continue }
-                processedKeys.insert(key)
+                let path = fileURL.path
+                present.insert(path)
+                guard pending.count < Self.maxPending, !pending.contains(path), let version = FileVersion(fileURL),
+                      processed[path] != version else { continue }
+                if automatic, let (failed, date) = retryAfter[path], failed == version, date > .now { continue }
+                pending.insert(path)
 
                 let options = AddOptions(
                     savePath: rule.savePath,
@@ -101,14 +125,23 @@ final class WatchedFolderMonitor {
                     tags: rule.tags,
                     startAutomatically: rule.startAutomatically
                 )
-                handler(fileURL, options)
-                importedCount += 1
-                writeProbeLog("[watch] imported \(fileURL.lastPathComponent)")
-
-                if rule.deleteAfterAdd {
+                handler(.torrentFile(fileURL), options) { [weak self] accepted in
+                    guard let self else { return }
+                    self.pending.remove(path)
+                    guard accepted else {
+                        self.retryAfter[path] = (version, Date().addingTimeInterval(60))
+                        return
+                    }
+                    self.retryAfter[path] = nil
+                    self.processed[path] = version
+                    self.importedCount += 1
+                    guard rule.deleteAfterAdd, self.handler != nil, self.rules.contains(rule),
+                          FileVersion(fileURL) == version else { return }
                     try? fm.removeItem(at: fileURL)
                 }
             }
         }
+        processed = processed.filter { present.contains($0.key) }
+        retryAfter = retryAfter.filter { present.contains($0.key) }
     }
 }

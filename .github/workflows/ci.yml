@@ -41,3 +41,7 @@ jobs:
           "$app/Contents/MacOS/drift-tunnel-helper" --self-test --socket "$helper_state/run/ctl.sock"
           state=$(mktemp -d "${RUNNER_TEMP}/drift-selftest.XXXXXX")
           "$app/Contents/MacOS/drift-engine" --selftest --state-dir "$state"
+      - name: Run app regression tests
+        run: swift test --arch arm64
+      - name: Verify engine persistence and recovery
+        run: python3 -B engine/tests/reliability.py

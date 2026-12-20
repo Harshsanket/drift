@@ -84,6 +84,7 @@ IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
 if [ -n "$IDENTITY" ]; then
     echo "identity: $IDENTITY (hardened runtime, timestamped)"
     codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP/Contents/MacOS/drift-engine"
+    ./Scripts/package-integrations.sh "$APP" --timestamp -s "$IDENTITY"
     codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP"
     SIGNING="Developer ID: $IDENTITY"
 else
@@ -92,6 +93,7 @@ else
     echo "  → falling back to ad-hoc sealed artifact (run locally only;"
     echo "     Gatekeeper will block it on other Macs until notarized)."
     codesign --force --options runtime -s - "$APP/Contents/MacOS/drift-engine"
+    ./Scripts/package-integrations.sh "$APP" -s -
     codesign --force --options runtime -s - "$APP"
     SIGNING="ad-hoc (notarization blocked: no Apple Developer credentials)"
 fi

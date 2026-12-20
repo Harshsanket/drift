@@ -172,6 +172,7 @@ private struct DownloadRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(download.fileName)
                     .lineLimit(1)
+                    .exportCompleted(download.status == .done ? URL(fileURLWithPath: download.destination).appendingPathComponent(download.fileName) : nil)
                 if let rule = TorrentScheduleStore.shared.allSchedules["direct:" + download.id] {
                     TimelineView(.everyMinute) { tick in
                         if let label = rule.status(at: tick.date, paused: download.status == .paused) {
@@ -217,13 +218,14 @@ private struct DownloadRow: View {
     }
 
     private static func sizeText(_ bytes: Int64) -> String {
+        if bytes == 0 { return "0 B" }
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         return formatter.string(fromByteCount: bytes)
     }
 
     private var rowStatusText: String {
-        var parts = [progressText]
+        var parts = download.totalBytes > 0 || download.writtenBytes > 0 ? [progressText] : []
         if download.status == .running {
             parts.append(DesignSystem.Format.speed(Int64(download.liveSpeedBps)))
             if let eta = download.estimatedSeconds { parts.append(DesignSystem.Format.eta(eta) + " left") }
@@ -231,7 +233,8 @@ private struct DownloadRow: View {
         switch download.status {
         case .failed: parts.append(download.errorMessage)
         default:
-            if !download.phase.isEmpty { parts.append(download.phase) }
+            if download.phase == "paused" { parts.append("Paused") }
+            else if !download.phase.isEmpty { parts.append(download.phase) }
         }
         return parts.joined(separator: "  ·  ")
     }
@@ -250,7 +253,7 @@ private struct DownloadRow: View {
         switch download.status {
         case .done: .green
         case .failed: .red
-        case .paused: .white
+        case .paused: .secondary
         default: .orange
         }
     }
@@ -266,7 +269,16 @@ private struct DownloadRow: View {
             }
             .buttonStyle(.plain)
             .help("Pause")
-        case .done, .failed:
+        case .done:
+            Button {
+                DownloadCenter.shared.remove(download)
+            } label: {
+                Image(systemName: "xmark.circle")
+            }
+            .buttonStyle(.plain)
+            .help("Remove from list and keep the file")
+            .accessibilityLabel("Remove from list and keep the file")
+        case .failed:
             Button {
                 download.start()
             } label: {

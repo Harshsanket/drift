@@ -1341,52 +1341,39 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
 
     func addTorrent(source: AddSource, options: AddOptions) -> TorrentSummary {
         let placeholder = Self.placeholder(for: source)
-        let optionsMessage = EngineMessage(raw: Self.optionsDictionary(options))
-
-        switch source {
-        case .magnetOrURL(let text):
-            let lower = text.lowercased()
-            if lower.hasPrefix("magnet:") || lower.contains("xt=urn:btih") {
-                submitAdd(placeholder: placeholder) { _ in
-                    EngineMessage(raw: ["op": "add", "magnet": text, "options": optionsMessage.raw])
-                }
-            } else if let url = URL(string: text),
-                      let scheme = url.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https" {
-                submitAdd(placeholder: placeholder) { engine in
-                    let data = try await engine.downloadTorrentMetadata(from: url)
-                    return EngineMessage(raw: [
-                        "op": "add", "torrent": data.base64EncodedString(), "options": optionsMessage.raw,
-                    ])
-                }
-            } else {
-                notifyCommandError(EmbeddedEngineError.commandRejected("Enter a magnet link or an HTTP(S) torrent URL."))
-            }
-        case .torrentFile(let url):
-            submitAdd(placeholder: placeholder) { _ in
-                let data = try Self.readTorrentMetadata(from: url)
-                return EngineMessage(raw: [
-                    "op": "add", "torrent": data.base64EncodedString(), "options": optionsMessage.raw,
-                ])
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.addConfirmed(source: source, options: options, pendingID: placeholder.id)
+            } catch {
+                self.notifyCommandError(error)
             }
         }
         return placeholder
     }
 
-    private func submitAdd(
-        placeholder: TorrentSummary,
-        buildRequest: @escaping @Sendable (EmbeddedEngine) async throws -> EngineMessage
-    ) {
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let message = try await buildRequest(self)
-                let response = try await self.request(message)
-                self.refreshSoon(added: (response["id"] as? String).map { (placeholder.id, $0) })
-            } catch {
-                self.notifyCommandError(error)
+    /// Automated imports must keep their source until the engine accepts the request.
+    func addConfirmed(source: AddSource, options: AddOptions, pendingID: String = UUID().uuidString) async throws {
+        var message: [String: Any] = ["op": "add", "options": Self.optionsDictionary(options)]
+        switch source {
+        case .magnetOrURL(let text):
+            let lower = text.lowercased()
+            if lower.hasPrefix("magnet:") || lower.contains("xt=urn:btih") {
+                message["magnet"] = text
+            } else if let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" {
+                message["torrent"] = try await downloadTorrentMetadata(from: url).base64EncodedString()
+            } else {
+                throw EmbeddedEngineError.commandRejected("Enter a magnet link or an HTTP(S) torrent URL.")
             }
+        case .torrentFile(let url):
+            message["torrent"] = try Self.readTorrentMetadata(from: url).base64EncodedString()
         }
+        let response = try await request(EngineMessage(raw: message))
+        guard response["ok"] as? Bool == true, let id = response["id"] as? String, !id.isEmpty else {
+            throw EmbeddedEngineError.commandRejected("The engine did not confirm the torrent import.")
+        }
+        refreshSoon(added: (pendingID, id))
     }
 
     private static func readTorrentMetadata(from url: URL) throws -> Data {

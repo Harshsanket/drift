@@ -103,8 +103,14 @@ final class ListViewModel {
     var activeFolder: UUID?
     private var awaitingMetadata = Set<String>()
 
+    func disableFolderActions() {
+        activeFolder = nil
+        awaitingMetadata.removeAll()
+        if libraryTool == .folders { libraryTool = nil }
+    }
+
     func applyFolder(_ folder: SmartFolder, to rows: [TorrentSummary]) {
-        guard isConnected, let engine, folder.valid, !rows.isEmpty else { return }
+        guard TransferLibrary.shared.foldersEnabled, isConnected, let engine, folder.valid, !rows.isEmpty else { return }
         let matches = rows.filter(folder.matches)
         if !folder.addTag.isEmpty {
             let ids = matches.filter { !$0.tags.contains(folder.addTag) }.map(\.id)
@@ -120,7 +126,7 @@ final class ListViewModel {
 
     // Process additions once. Magnets may acquire their real name later.
     private func organize(_ row: TorrentSummary) {
-        let candidates = TransferLibrary.shared.folders.filter { ($0.automatic || $0.filters.routing == "On finish") && $0.valid }
+        let candidates = TransferLibrary.shared.activeFolders.filter { ($0.automatic || $0.filters.routing == "On finish") && $0.valid }
         if row.size == 0 && !candidates.isEmpty { awaitingMetadata.insert(row.id); return }
         let destinations = Set(candidates.filter { $0.filters.routing == "On finish" && $0.matches(row) }.map(\.destination))
         if destinations.count == 1, let destination = destinations.first, destination != row.savePath {
@@ -167,6 +173,8 @@ final class ListViewModel {
     var showCategories = false
     var showTags = false
     var showAddSheet = false
+    var creatorInput: URL?
+    var digestInput: URL?
     var showTorrentCreatorSheet = false
     var commandError: String?
     private var pendingAddSelection: String?
@@ -279,7 +287,7 @@ final class ListViewModel {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 guard let self else { return }
                 TransferLibrary.shared.pruneIfDue()
-                self.cleanStoppedDownloads(using: TransferLibrary.shared.folders)
+                self.cleanStoppedDownloads(using: TransferLibrary.shared.activeFolders)
                 SpotlightLibrary.shared.pruneIfDue()
                 self.evaluateDownloadSchedules()
                 if SpeedSettings.shared.evaluateSchedule() {
@@ -427,7 +435,7 @@ final class ListViewModel {
     }
 
     var filtered: [TorrentSummary] {
-        let folder = activeFolder.flatMap { id in TransferLibrary.shared.folders.first { $0.id == id } }
+        let folder = activeFolder.flatMap { id in TransferLibrary.shared.activeFolders.first { $0.id == id } }
         return torrents
             .filter { torrent in
                 statusFilter.matches(torrent)
@@ -606,6 +614,9 @@ final class ListViewModel {
             guard let self else { return }
             checkingCapacity = false
             guard isConnected else { return }
+            if AppSettings.shared.completionNotifications, let id = report.shortfalls.keys.first(where: { storageShortfalls[$0] == nil }) {
+                MacAlerts.post("Low disk space for download", category: "drift.space", id: id)
+            }
             if storageShortfalls != report.shortfalls { storageShortfalls = report.shortfalls }
             guard !report.endangered.isEmpty else { return }
             let paths = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.savePath) })
@@ -645,12 +656,21 @@ final class ListViewModel {
                 Task {
                     await EngineSettingsStore.shared.synchronize(with: embedded)
                 }
-                WatchedFolderMonitor.shared.start { [weak self] url, options in
-                    self?.confirmAdd(source: .torrentFile(url), options: options)
+                // Background imports must not dismiss an open Add sheet or change selection.
+                let submit: AutomaticImport = { [weak embedded] source, options, finish in
+                    guard let embedded, embedded.isConnected else { finish(false); return }
+                    Task {
+                        do {
+                            try await embedded.addConfirmed(source: source, options: options)
+                            finish(true)
+                        } catch {
+                            writeProbeLog("[import] engine rejected automated import")
+                            finish(false)
+                        }
+                    }
                 }
-                RSSManager.shared.start { [weak self] source, options in
-                    self?.confirmAdd(source: source, options: options)
-                }
+                WatchedFolderMonitor.shared.start(handler: submit)
+                RSSManager.shared.start(downloadHandler: submit)
                 PluginsManager.shared.startUpdateChecks()
             }
         }
@@ -1050,18 +1070,22 @@ final class ListViewModel {
         writeProbeLog("[engine] stop ids=\(ids.sorted().joined(separator: ","))")
     }
 
-    func cleanStoppedDownloads(using folders: [SmartFolder]) {
-        guard isConnected, removalToken == nil, pendingRemoval == nil,
-              !PowerManagementManager.shared.isPowerPaused else { return }
+    func cleanupCandidates(using folders: [SmartFolder]) -> [TorrentSummary] {
         let rules = folders.filter { $0.filters.cleanupDays > 0 && $0.valid }
-        guard !rules.isEmpty else { return }
+        guard !rules.isEmpty else { return [] }
         let now = Date.now
-        let ids = torrents.filter { row in
+        return torrents.filter { row in
             !selectedIDs.contains(row.id) && rules.contains { $0.cleanupEligible(row, now: now) }
                 && !TorrentScheduleStore.shared.schedule(for: row.id).enabled
-        }.map(\.id)
+        }
+    }
+
+    func cleanStoppedDownloads(using folders: [SmartFolder], library: TransferLibrary = .shared) {
+        guard library.foldersEnabled, isConnected, removalToken == nil, pendingRemoval == nil,
+              !PowerManagementManager.shared.isPowerPaused else { return }
+        let ids = cleanupCandidates(using: folders).map(\.id)
         guard !ids.isEmpty else { return }
-        TransferLibrary.shared.log("Requested cleanup · \(ids.count) transfers")
+        library.log(ids.count == 1 ? "Requested cleanup · 1 transfer" : "Requested cleanup · \(ids.count) transfers")
         pendingRemoval = Set(ids)
         confirmRemoval(deleteFiles: false)
     }
@@ -1345,7 +1369,7 @@ final class ListViewModel {
                         try await embedded.setGlobalLimits(limits)
                     } else {
                         speed.migrate(standard: try await embedded.globalLimits())
-                        if speed.powerThrottled || speed.networkAlternative { speedLimitsPending = true }
+                        if speed.powerThrottled || speed.networkAlternative || speed.focus != nil { speedLimitsPending = true }
                     }
                     speed.errorMessage = nil
                 } catch {
@@ -1488,7 +1512,7 @@ final class ListViewModel {
         startTorrents(torrents.filter { $0.status == .stopped }.map(\.id))
     }
 
-    private static func parseMagnetDuplicateInfo(_ raw: String) -> (btih: String, trackers: [String], webSeeds: [String])? {
+    static func parseMagnetDuplicateInfo(_ raw: String) -> (btih: String, trackers: [String], webSeeds: [String])? {
         guard let comps = URLComponents(string: raw),
               comps.scheme?.lowercased() == "magnet",
               let items = comps.queryItems,

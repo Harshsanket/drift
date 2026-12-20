@@ -17,6 +17,7 @@ struct DriftApp: App {
         let model = ListViewModel()
         _model = State(initialValue: model)
         appDelegate.model = model
+        MacIntegration.shared.install(model)
         StatusItemController.shared.install(model: model)
         GlobalHotkeyManager.shared.install(model: model)
         Task { await model.connectEngine() }

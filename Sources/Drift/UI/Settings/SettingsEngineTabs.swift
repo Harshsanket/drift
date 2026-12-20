@@ -52,10 +52,28 @@ struct DownloadsSettingsTab: View {
     @Bindable private var store = EngineSettingsStore.shared
     @Bindable private var watched = WatchedFolderMonitor.shared
 
+    @AppStorage("mac.autoAdd") private var automatic = false
+    @AppStorage("mac.askDestination") private var askDestination = false
+    @AppStorage("mac.notifyAdd") private var notify = true
+    @AppStorage("mac.finderTags") private var finderTags = false
     @State private var showingAddWatch = false
 
     var body: some View {
         Form {
+            Section("macOS Integration") {
+                Toggle("Start incoming downloads without asking", isOn: $automatic)
+                    .onChange(of: automatic) { _, enabled in if enabled && notify { CompletionMonitor.shared.requestPermission() } }
+                Text("Applies to links and torrent files opened from other apps, Spotlight and Finder. Uses the last Add destination and any enabled Smart Folder rules.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if automatic {
+                    Toggle("Ask for a destination when no folder rule matches", isOn: $askDestination)
+                    Toggle("Notify when a download is submitted", isOn: $notify)
+                        .onChange(of: notify) { _, enabled in if enabled { CompletionMonitor.shared.requestPermission() } }
+                }
+                Toggle("Copy torrent tags to Finder on completion", isOn: $finderTags)
+                Text("Use Download with Drift in Services or the Share menu. Enable the sharing extension in System Settings if needed.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             DownloadSchedulerSection(model: model)
             Section("Files & Incomplete Transfers") {
                 Toggle("Pre-allocate disk space for all files", isOn: $store.draft.preallocateDisk)
@@ -740,8 +758,8 @@ struct SpeedSettingsTab: View {
             Section("Rate Limiting Behavior") {
                 Toggle("Apply rate limit to transport overhead", isOn: $store.draft.rateLimitIPOverhead)
                 Picker("μTP-TCP mixed mode algorithm", selection: $store.draft.mixedModeAlgorithm) {
-                    Text("Peer proportional (default)").tag("peer_proportional")
-                    Text("Prefer TCP").tag("prefer_tcp")
+                    Text("Peer proportional").tag("peer_proportional")
+                    Text("Prefer TCP (default)").tag("prefer_tcp")
                 }
             }
         }
@@ -1079,6 +1097,9 @@ private struct BoosterNetworkRows: View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             VStack(alignment: .leading, spacing: 10) {
                 Text("Download networks").font(.headline)
+                if choices.isEmpty && routes.selected.isEmpty {
+                    Text("No active download networks detected.").foregroundStyle(.secondary)
+                }
                 ForEach(choices) { choice in
                     let blocked = choice.isTetherOrCellular && !booster.allowCellular
                     HStack {

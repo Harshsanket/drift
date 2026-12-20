@@ -37,10 +37,12 @@ struct LibraryTools: View {
             switch tool {
             case .duplicates: DuplicateReview(model: model)
             case .commands: palette
-            case .verify: DigestView()
+            case .verify: DigestView(input: model.digestInput).onAppear { model.digestInput = nil }
             case .history: history
             case .recovery: RecoveryView(model: model)
-            case .folders: FolderEditor(model: model)
+            case .folders:
+                if library.foldersEnabled { FolderEditor(model: model) }
+                else { Text("Smart Folders are disabled in Settings → Plugins.") }
             }
         }
         .padding(22)
@@ -96,12 +98,12 @@ struct LibraryTools: View {
         var items: [(String, () -> Void)] = [
             ("Verify file checksum", { tool = .verify }),
             ("Download history", { query = ""; tool = .history }),
-            ("Smart folders", { tool = .folders }),
             ("Clear torrent filters", { model.clearTorrentFilters(); dismiss() }),
             ("Show statistics", { model.toggleStatsPane(true); dismiss() }),
             ("Find duplicate torrents", { tool = .duplicates }),
             ("Backup and recovery", { tool = .recovery })
         ]
+        if library.foldersEnabled { items.insert(("Smart folders", { tool = .folders }), at: 2) }
         if model.isConnected {
             items.append(("Pause all torrents", { model.pauseAll(); dismiss() }))
             items.append(("Resume all torrents", { model.resumeAll(); dismiss() }))
@@ -116,6 +118,7 @@ struct LibraryTools: View {
 }
 
 private struct DigestView: View {
+    init(input: URL?) { _file = State(initialValue: input) }
     @State private var file: URL?
     @State private var verificationID = UUID()
     @State private var expected = ""
@@ -229,7 +232,7 @@ struct FolderEditor: View {
                     }
                     Text("Checks once a minute. Only completed, stopped matches are removed from the library. Files stay on disk. Selected and scheduled torrents are skipped.")
                         .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
-                    List(matches.filter { rule.cleanupEligible($0, now: .now) }) { item in
+                    List(model.cleanupCandidates(using: [rule])) { item in
                         Text(item.name).lineLimit(1)
                     }
                 } else if section == 0 {
@@ -266,7 +269,8 @@ struct FolderEditor: View {
                 if duplicate { Text("Choose a unique folder name.").foregroundStyle(.orange) }
                 if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
                 HStack {
-                    Button("Review \(matches.count) Matches") {
+                    let matches = self.matches
+                    Button(matches.count == 1 ? "Review 1 Match" : "Review \(matches.count) Matches") {
                         reviewedIDs = Set(matches.map(\.id))
                         review = true
                     }
@@ -359,7 +363,7 @@ struct FolderEditor: View {
             rule.conflicts(with: other) && rows.contains(where: other.matches)
         }
         return VStack(alignment: .leading) {
-            Text("Review \(rows.count) matches").font(.headline)
+            Text(rows.count == 1 ? "Review 1 match" : "Review \(rows.count) matches").font(.headline)
             if !conflicts.isEmpty {
                 Text("Overlaps with \(conflicts.map(\.name).joined(separator: ", ")). Applying uses this rule’s settings for this batch.")
                     .foregroundStyle(.orange)

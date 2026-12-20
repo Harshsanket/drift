@@ -7,8 +7,23 @@ import ServiceManagement
 /// item registration, and trashes the `.app` bundle on user confirmation.
 @MainActor
 enum AppUninstaller {
-    static func performCompleteWipe() {
-        try? SMAppService.mainApp.unregister()
+    static func removeIntegrations(_ library: SpotlightLibrary) async -> Bool {
+        guard !library.busy else { return false }
+        await library.setEnabled(false)
+        guard library.message == nil, library.entries.isEmpty else { return false }
+        library.setLauncher(false)
+        return library.message == nil
+    }
+
+    static func performCompleteWipe() async {
+        guard await removeIntegrations(.shared) else {
+            let alert = NSAlert()
+            alert.messageText = "Drift couldn’t finish Spotlight cleanup."
+            alert.informativeText = "Uninstall stopped before clearing your data. Check Spotlight and Drift Add in Security settings, then try again."
+            alert.runModal()
+            return
+        }
+        try? await SMAppService.mainApp.unregister()
         DriftTelemetry.shared.setUsageEnabled(false)
         DriftTelemetry.shared.setDiagnosticsEnabled(false)
         TunnelService.shared.stopTunnel()

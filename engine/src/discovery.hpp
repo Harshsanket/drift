@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -16,7 +17,10 @@ struct Pressure {
   int clearTicks = 0;
   int sample(std::int64_t rate, int cap, std::int64_t pending,
              std::int64_t bytes, std::int64_t jobs, int connections) {
-    int const demand = bytes >= 8*1024*1024 || jobs >= 128 || pending >= 32 ? 4 :
+    // A normal startup burst can have several dozen handshakes in flight.
+    // Scale socket pressure with the session budget, retaining a hard ceiling.
+    int const threshold = std::clamp(connections / 4, 32, 128);
+    int const demand = bytes >= 8*1024*1024 || jobs >= 128 || pending >= threshold ? 4 :
       (cap > 0 && rate >= cap * 0.95) || (connections >= 8 && pending >= connections / 2) ? 2 : 1;
     if (demand >= level) { level = demand; clearTicks = 0; }
     else if (++clearTicks >= 3) { level /= 2; clearTicks = 0; }
@@ -57,7 +61,7 @@ struct Retry {
       weakSince = now;
       next = now + 5;
     }
-    if (peers >= 5 || rate >= 32768) {
+    if ((peers >= 5 && rate > 0) || rate >= 32768) {
       weakSince = 0;
       settling = false;
       attempts = 0;

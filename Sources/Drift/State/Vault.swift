@@ -23,6 +23,11 @@ struct LibraryArchive: Codable, Sendable {
     var schedules = [String: TorrentSchedule]()
     var settings: Preferences?
     var tags = [String]()
+    func hasRestoreSelection(selected: Set<String>, settings: Bool, folders: Bool, tags: Bool) -> Bool {
+        !selected.isEmpty || (settings && self.settings != nil)
+            || (folders && !self.folders.isEmpty) || (tags && !self.tags.isEmpty)
+    }
+
     struct Preferences: Codable, Equatable {
         let notificationTag, menuBehavior: String?
         let background, idlePrevention: Bool?
@@ -96,12 +101,13 @@ struct LibraryArchive: Codable, Sendable {
 }
 
 enum VaultError: LocalizedError {
-    case invalid, large, password, missing
+    case invalid, large, password, missing, missingKey
     var errorDescription: String? {
         switch self {
         case .invalid: "Check the password and backup file. Drift couldn’t validate this archive."
         case .large: "The archive exceeds 128 MiB. Export a smaller selection."
         case .password: "Use a password with at least 12 characters."
+        case .missingKey: "The local recovery key is missing. Restore device.key from the original Recovery folder before saving or opening snapshots."
         case .missing: "Some downloads changed or are unavailable. Refresh and try again."
         }
     }
@@ -152,11 +158,12 @@ actor RecoveryVault {
     let root: URL
     init(root: URL) { self.root = root }
 
-    private func localPassword() throws -> String {
+    private func localPassword(create: Bool = false) throws -> String {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let file = root.appending(path: "device.key")
         if !fm.fileExists(atPath: file.path) {
+            guard create, try snapshots().isEmpty else { throw VaultError.missingKey }
             let bytes = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
             try bytes.write(to: file, options: .withoutOverwriting)
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
@@ -165,15 +172,36 @@ actor RecoveryVault {
         guard bytes.count == 32 else { throw VaultError.invalid }
         return bytes.base64EncodedString()
     }
+    private static let kinds: Set<String> = ["Removed", "Preferences", "Snapshot"]
+
+    private func snapshots() throws -> [URL] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let urls = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
+        return try urls.filter { url in
+            guard url.pathExtension == "driftbackup" else { return false }
+            let name = url.deletingPathExtension().lastPathComponent
+            let parts = name.split(separator: "-", maxSplits: 2)
+            guard parts.count == 3, UInt64(parts[0]) != nil,
+                  Self.kinds.contains(String(parts[1])),
+                  UUID(uuidString: String(parts[2])) != nil else { return false }
+            let values = try url.resourceValues(forKeys: keys)
+            return values.isRegularFile == true && values.isSymbolicLink == false
+        }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
     func versions() -> [URL] {
-        let urls = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        return urls.filter { $0.pathExtension == "driftbackup" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        (try? snapshots()) ?? []
     }
     func save(_ archive: LibraryArchive, kind: String) throws {
-        let password = try localPassword()
+        guard Self.kinds.contains(kind) else { throw VaultError.invalid }
+        let password = try localPassword(create: true)
         let name = "\(Int(Date.now.timeIntervalSince1970 * 1000))-\(kind)-\(UUID().uuidString).driftbackup"
         try write(archive, to: root.appending(path: name), password: password)
-        for old in versions().dropFirst(25) { try? FileManager.default.removeItem(at: old) }
+        // Never recurse into a directory, even if a file was replaced after enumeration.
+        for old in versions().dropFirst(25) {
+            old.withUnsafeFileSystemRepresentation { path in
+                if let path { _ = unlink(path) }
+            }
+        }
     }
     func write(_ archive: LibraryArchive, to url: URL, password: String) throws {
         let bytes = try ArchiveCipher.seal(archive, password: password)

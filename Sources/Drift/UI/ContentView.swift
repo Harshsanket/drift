@@ -73,7 +73,7 @@ struct ContentView: View {
                 }
             }
             .sheet(item: $model.libraryTool) { LibraryTools(model: model, tool: $0) }
-            .sheet(isPresented: $model.showAddSheet) {
+            .sheet(isPresented: $model.showAddSheet, onDismiss: { MacIntegration.shared.drain() }) {
                 AddTorrentSheet(model: model)
             }
             .sheet(isPresented: $model.showTorrentCreatorSheet) {
@@ -84,10 +84,12 @@ struct ContentView: View {
             }
             .modifier(ContentAlertsModifier(model: model))
             .onOpenURL { url in
-                if SpotlightLibrary.shared.reveal(url) { return }
-                if let handoff = Self.handoff(for: url) {
-                    model.handleOSHandoff(handoff)
+                if SpotlightLibrary.shared.opensPrompt(url) {
+                    MacIntegration.shared.presentLinkPrompt()
+                    return
                 }
+                if SpotlightLibrary.shared.reveal(url) { return }
+                if Self.handoff(for: url) != nil { MacIntegration.shared.enqueue([url]) }
             }
             .dropDestination(for: URL.self) { urls, _ in
                 for url in urls {
