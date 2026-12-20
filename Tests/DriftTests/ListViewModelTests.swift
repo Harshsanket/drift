@@ -397,7 +397,8 @@ struct ListViewModelTests {
         }
     }
 
-    @Test func tableExpandsBackWhenBottomDockCloses() throws {
+    @Test(arguments: [nil, false, true] as [Bool?])
+    func tableExpandsBackWhenBottomDockCloses(legacy: Bool?) throws {
         _ = NSApplication.shared
         let oneTorrent = [summary("a", "ubuntu-26.04.1-desktop-arm64.iso", .downloading, progress: 0.34, size: 3_870_000_000, downloadSpeed: 10_400_000)]
         let model = ListViewModel(engine: StubEngine(oneTorrent), connectionState: .connected(version: "test"), completionMonitor: nil)
@@ -421,6 +422,13 @@ struct ListViewModelTests {
             let probe = try #require(probes(in: host).first(where: { $0.model != nil }))
             let sv = try #require(probe.tableScrollView())
             let table = try #require(sv.documentView as? NSTableView)
+            if let legacy {
+                sv.scrollerStyle = legacy ? .legacy : .overlay
+                sv.hasHorizontalScroller = true
+                sv.autohidesScrollers = false
+                sv.tile()
+                table.tile()
+            }
             probe.configureTable()
             return (probe, sv, table)
         }
@@ -437,7 +445,14 @@ struct ListViewModelTests {
         let document = back.convert(openTable.bounds, from: openTable)
         #expect(!back.exposedArea.intersects(document))
         #expect(back.exposedArea.height > 300)
-        #expect(back.exposedArea.maxY == sv.bounds.height)
+        // Legacy scrollbars reserve space outside the clip view. The backdrop must
+        // reach the viewport edge without painting over the scrollbars.
+        let viewport = back.convert(sv.contentView.bounds, from: sv.contentView)
+        #expect(back.exposedArea.maxY == viewport.maxY)
+        #expect(back.exposedArea.minX == viewport.minX)
+        #expect(back.exposedArea.maxX == viewport.maxX)
+        #expect(back.exposedArea.minY == document.maxY)
+        if legacy == true { #expect(viewport.maxY < sv.bounds.maxY) }
         #expect(back.hitTest(NSPoint(x: 10, y: 10)) == nil)
         openTable.tile()
         let openHeight = openTable.frame.height
