@@ -310,7 +310,7 @@ cat > "$NOTES" <<EOF
 
 This update also includes encrypted backup exports, batch undo, missing-drive recovery, playback resume, tracker history and network-based speed profiles. Backups contain torrent metadata and preferences. Copy downloaded files separately.
 
-3.3.2 closes this feature cycle. Our priorities now are stability, performance and torrent engine updates. We will consider new features on request.
+$VERSION closes this feature cycle. Our priorities now are stability, performance and torrent engine updates. We will consider new features on request.
 
 ## Install
 
@@ -336,7 +336,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds the optional Drift Add launcher for Spotlight, Share and Finder extensions, Dock controls and notification actions. It also improves peer discovery and makes Smart Folders optional.]]></description>
+      <description><![CDATA[Drift $VERSION adds the optional Drift Add launcher for Spotlight, Share and Finder extensions, Dock controls and notification actions. It also includes encrypted backup exports, batch undo, playback resume, improved peer discovery and optional Smart Folders.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

@@ -8,11 +8,11 @@ Drift brings torrents, HTTP downloads and RSS feeds into one native macOS app. I
 
 ## Project status
 
-3.3.2 closes this feature cycle. Future updates will focus on reliability, performance, improvements to existing workflows and rolling out torrent engine updates. New features will be considered when users request them. Drift runs its own embedded libtorrent engine.
+3.4.0 closes this feature cycle. Future updates will focus on reliability, performance, improvements to existing workflows and rolling out torrent engine updates. New features will be considered when users request them. Drift runs its own embedded libtorrent engine.
 
-## What's new in 3.3.2
+## What's new in 3.4.0
 
-See [GitHub Releases](https://github.com/Harshsanket/drift/releases/latest) for the latest public build. If you're upgrading from 3.3.0, the backup and recovery improvements below are included.
+Upgrade directly from 3.3.0 through **Settings → About → Check for Updates** or download the [latest public build](https://github.com/Harshsanket/drift/releases/latest). This release combines native macOS integration, backup and recovery, playback improvements and safer downloads.
 
 ### macOS integration
 
