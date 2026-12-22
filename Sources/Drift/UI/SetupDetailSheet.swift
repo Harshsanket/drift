@@ -25,7 +25,7 @@ struct SetupDetailSheet: View {
             case .plugins: recommendedPlugins
             case .booster: boosterSetup
             case .protection:
-                Text("Import a WireGuard profile to route supported web requests through Drift’s HTTP tunnel. Torrent peers still use the regular connection.")
+                Text("Use System VPN to require an existing VPN, or import a WireGuard profile for Drift’s private tunnel. Both modes pause transfers when the VPN is unavailable.")
                 Text("Peer Protection applies rules to torrent peer connections.")
                 Button("Open Tunnel & Peer Settings…") { settings(.protection) }
             }

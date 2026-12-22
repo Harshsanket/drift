@@ -304,18 +304,34 @@ struct NetworkConnectionTab: View {
                         store.draft.enableNATPMP = enabled
                     }
                 ))
-                .disabled(tunnel.enabled)
+                .disabled(tunnel.enabled || VPNProtection.shared.mode == .system || store.draft.vpnInterface != nil)
 
-                if tunnel.enabled {
+                if store.draft.vpnInterface != nil {
+                    Text("Port forwarding and local peer discovery are suspended while bound to a VPN.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if tunnel.enabled {
                     Label("UPnP / NAT-PMP is disabled while the WireGuard tunnel is active to prevent IP leaks.", systemImage: "lock.shield")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
 
+            if tunnel.enabled || VPNProtection.shared.mode == .system {
+                Section("Network Interface Binding") {
+                    Text("Security → Tunnel controls incoming and outgoing connections. Manual network selections are suspended.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
             Section("Network Interface Binding") {
-                Picker("Listen interface", selection: $store.draft.listenInterface) {
+                Picker("Listen interface", selection: Binding(
+                    get: { store.draft.listenInterface },
+                    set: { store.draft.selectListener($0) }
+                )) {
                     Text("Automatic").tag("")
+                    if !store.draft.listenInterface.isEmpty && !interfaces.contains(store.draft.listenInterface) {
+                        Text("\(store.draft.listenInterface) — unavailable").tag(store.draft.listenInterface)
+                    }
                     ForEach(interfaces, id: \.self) { iface in
                         Text(iface).tag(iface)
                     }
@@ -325,18 +341,38 @@ struct NetworkConnectionTab: View {
                         Toggle(outgoingNetworkLabel(iface), isOn: Binding(
                             get: { outgoingInterfaces.contains(iface) },
                             set: { enabled in
+                                if SessionSettingsPayload.isVPNAdapter(iface) {
+                                    store.draft.selectListener(enabled ? iface : "")
+                                    return
+                                }
                                 var selected = outgoingInterfaces.filter { $0 != iface }
                                 if enabled { selected.append(iface) }
                                 store.draft.outgoingInterface = selected.joined(separator: ",")
                             }
                         ))
+                        .disabled(store.draft.vpnInterface != nil && !SessionSettingsPayload.isVPNAdapter(iface))
                     }
                 }
-                Text(outgoingInterfaces.isEmpty
-                    ? "macOS routing is active. Select Wi-Fi and iPhone USB to distribute new TCP peer connections across both networks."
-                    : "Drift distributes new TCP peers across selected networks and favors the one with fewer connections. Keep both networks online. Clear the selection to restore macOS routing.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let tunnel = store.draft.vpnInterface {
+                    if store.draft.proxyType != "none" {
+                        Label("Torrent traffic is blocked. Disable the proxy to use interface binding.", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    } else if !interfaces.contains(tunnel) || (!store.hasPendingChanges && model.statistics?.bindingBlocked == true) {
+                        Label("Waiting for \(tunnel). Torrent traffic stays paused until this interface returns.", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                    Text("Incoming and outgoing torrent traffic uses only \(tunnel). Check the adapter name after reconnecting. Disconnect the VPN before choosing Automatic to clear the binding. Privacy Shield handles HTTP separately.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(outgoingInterfaces.isEmpty
+                        ? "Automatic pins the active IPv4 VPN for incoming and outgoing torrents. If it disconnects, transfers wait for that adapter. Select split tunnels manually."
+                        : "New TCP peers use the selected networks. Clear the selection to restore macOS routing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             }
 
             Section("Torrent bandwidth by network") {
@@ -632,7 +668,7 @@ struct ConnectionBoosterSectionView: View {
                 Text("2. On iPhone: open **System Settings → Network → iPhone USB → Details**, turn off **Disable Unless Needed**, and wait for **Connected**. On Android: if macOS doesn't show a USB tether network, install **TetherKit** (github.com/XiaoMiku01/TetherKit).")
                 Text("3. In Drift, open **Connection → Outgoing peer networks**, select **Wi-Fi** and your USB tether interface, then click **Apply Engine Settings**.")
             }
-            Text("This applies to new TCP torrent peers. In the Peers tab, check the Local IP column to see which route each peer uses. HTTP web-seed boosts follow the Mac’s selected route.")
+            Text("This applies to new TCP torrent peers. In the Peers tab, check the Local IP column to see which route each peer uses. VPN protection takes precedence over booster routes.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

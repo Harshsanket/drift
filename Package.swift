@@ -37,11 +37,13 @@ let package = Package(
             ]
         ),
         .executableTarget(name: "drift-power-helper", path: "Sources/DriftPowerHelper", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
+        .target(name: "DriftDNS", linkerSettings: [.linkedLibrary("resolv")]),
         // Root helper: owns the private utun + tunnel daemon + loopback
         // relay. Elevated one-time via osascript (admin password prompt).
         .executableTarget(
             name: "drift-tunnel-helper",
             dependencies: [
+                "DriftDNS",
                 .product(name: "partout", package: "partout"),
                 .byName(name: "PartoutNative")
             ],

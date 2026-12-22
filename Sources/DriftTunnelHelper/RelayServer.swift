@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 import Darwin
+import DriftDNS
 
 /// Loopback-only HTTP CONNECT relay. The app points its URL sessions at
 /// localhost:<port>; global targets egress through the private utun via
@@ -82,12 +83,13 @@ final class RelayServer: @unchecked Sendable {
         }
         let connectRemote: () -> Int32?
         switch RootKit.bypassClass(host: request.host) {
-        case .loopback, .privateLAN:
+        case .loopback:
             connectRemote = { [weak self] in self?.directConnect(host: request.host, port: request.port) }
-        case .global:
+        case .privateLAN, .global:
+            let snapshot = TunnelDaemon.snapshot
             guard
-                case .connected = TunnelDaemon.snapshot.state,
-                let device = TunnelDaemon.snapshot.device
+                case .connected = snapshot.state,
+                let device = snapshot.device
             else {
                 // Kill-switch: refuse egress while the tunnel is down.
                 sendReply(client: client, status: 502, phrase: "Tunnel Unavailable")
@@ -132,7 +134,7 @@ final class RelayServer: @unchecked Sendable {
                 upper.hasPrefix("POST HTTP://") || upper.hasPrefix("PUT HTTP://") ||
                 upper.hasPrefix("DELETE HTTP://") || upper.hasPrefix("PATCH HTTP://")
             guard isConnect || isAbsolute else {
-                HelperLog.shared.write("relay request rejected: unsupported method line '\(firstLine)'")
+                HelperLog.shared.write("Relay request rejected")
                 return nil
             }
             let authority: String
@@ -159,7 +161,6 @@ final class RelayServer: @unchecked Sendable {
                     host = String(authority[..<colon])
                 }
             }
-            HelperLog.shared.write("relay request \(isConnect ? "CONNECT" : "FWD") \(host):\(port)")
             return Request(isConnect: isConnect, host: host, port: port, received: line)
         }
     }
@@ -198,7 +199,7 @@ final class RelayServer: @unchecked Sendable {
         guard fd >= 0 else { return -1 }
         if let device {
             var index = device.interfaceIndex
-            guard index != 0,
+            guard index != 0, if_nametoindex(device.name) == index,
                   setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
                 close(fd)
                 return -1
@@ -221,11 +222,21 @@ final class RelayServer: @unchecked Sendable {
         // Resolve to IPv4 only. IPv6-only hosts are refused rather than
         // leaked: a v6 connect would bypass the v4-only tunnel.
         var addresses: [UInt8]? = RootKit.numericBytes(host)
-        if addresses == nil {
-            addresses = resolveHost(host)
+        if addresses == nil, let device {
+            guard !host.utf8.contains(0), device.interfaceIndex != 0 else { return nil }
+            var result = [UInt8](repeating: 0, count: 4)
+            for server in device.dnsServers {
+                guard if_nametoindex(device.name) == device.interfaceIndex else { return nil }
+                if drift_dns_ipv4(host, server, device.interfaceIndex, &result) == 1 {
+                    addresses = result
+                    break
+                }
+            }
+        } else if host == "localhost" || host == "::1" {
+            addresses = [127, 0, 0, 1]
         }
         guard let bytes = addresses else {
-            HelperLog.shared.write("no IPv4 for host \(host); refusing (kill-switch)")
+            HelperLog.shared.write("No tunnel IPv4 answer")
             return nil
         }
         let fd = socketFor(device: device, addressFamily: AF_INET)
@@ -243,36 +254,11 @@ final class RelayServer: @unchecked Sendable {
             }
         }
         guard connected == 0 else {
-            HelperLog.shared.write("connect \(host):\(port) (iface \(device?.interfaceIndex ?? 0)) errno=\(errno)")
+            HelperLog.shared.write("Tunnel connection failed, errno=\(errno)")
             close(fd)
             return nil
         }
         return fd
-    }
-
-    /// Plain A-record resolution via getaddrinfo. Current known limitation:
-    /// hostname resolution uses the system resolver (flagged caveat).
-    private func resolveHost(_ host: String) -> [UInt8]? {
-        var hints = addrinfo()
-        hints.ai_family = AF_INET
-        hints.ai_socktype = SOCK_STREAM
-        var result: UnsafeMutablePointer<addrinfo>? = nil
-        guard getaddrinfo(host.cString(using: .utf8)!, nil, &hints, &result) == 0, result != nil else {
-            return nil
-        }
-        defer { freeaddrinfo(result) }
-        var cursor: UnsafeMutablePointer<addrinfo>? = result
-        while let node = cursor {
-            if Int32(node.pointee.ai_family) == AF_INET {
-                var sinAddr = sockaddr_in()
-                node.pointee.ai_addr!.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { pointer in
-                    sinAddr = pointer.pointee
-                }
-                return withUnsafeBytes(of: sinAddr.sin_addr) { Array($0.prefix(4)) }
-            }
-            cursor = node.pointee.ai_next
-        }
-        return nil
     }
 
     private func pump(client: Int32, remote: Int32) {

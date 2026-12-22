@@ -26,7 +26,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .openDownloads: "Open Downloads…"
         case .pauseAll: "Pause All Transfers"
         case .resumeAll: "Resume All Transfers"
-        case .toggleTunnel: "Toggle HTTP Tunnel"
+        case .toggleTunnel: "Toggle Built-in VPN"
         case .toggleAltSpeed: "Toggle Alternative Speed"
         case .openSettings: "Settings…"
         }

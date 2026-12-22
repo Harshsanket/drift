@@ -30,12 +30,14 @@ enum HelperError: Error, CustomStringConvertible, LocalizedError {
 struct TunnelDevice: Hashable, Sendable {
     let name: String
     let interfaceIndex: UInt32
+    var dnsServers: [String] = []
 }
 
 enum RootKit {
     struct IPv4Setup: Sendable {
         let address: String
         let prefix: UInt8
+        var dnsServers: [String] = []
     }
 
     enum RouteClass: Sendable {
@@ -45,8 +47,9 @@ enum RootKit {
     }
 
     static func bypassClass(host: String) -> RouteClass {
-        if host == "localhost" || host == "::1" || host.hasPrefix("127.") { return .loopback }
+        if host == "localhost" || host == "::1" { return .loopback }
         if let bytes = numericBytes(host) {
+            if bytes[0] == 127 { return .loopback }
             if bytes[0] == 10 { return .privateLAN }
             if bytes[0] == 172 && (bytes[1] & 0xf0) == 16 { return .privateLAN }
             if bytes[0] == 192 && bytes[1] == 168 { return .privateLAN }
@@ -81,7 +84,9 @@ enum RootKit {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let current = currentUTunInterfaces()
-            if let added = current.subtracting(known).max() {
+            let candidates = current.subtracting(known)
+            guard candidates.count <= 1 else { throw HelperError.noTunnel }
+            if let added = candidates.first {
                 return TunnelDevice(name: added, interfaceIndex: if_nametoindex(added))
             }
             try await Task.sleep(nanoseconds: 100_000_000)
@@ -115,7 +120,13 @@ enum RootKit {
                 var prefix: UInt8 = 32
                 if parts.count >= 2, let parsed = UInt8(parts[1]) { prefix = parsed }
                 if numericBytes(String(parts[0])) != nil {
-                    return IPv4Setup(address: String(parts[0]), prefix: prefix)
+                    let dns = interface["dns"] as? [String: Any]
+                    let servers = (dns?["servers"] as? [String] ?? []).filter {
+                        guard let ip = numericBytes($0) else { return false }
+                        return ip[0] != 0 && ip[0] != 127 && ip[0] < 224
+                    }
+                    return IPv4Setup(address: String(parts[0]), prefix: prefix,
+                                     dnsServers: Array(servers.prefix(2)))
                 }
             }
         }

@@ -476,6 +476,13 @@ final class TorrentBoostTask: Identifiable {
             guard range.matches(response), data.count == range.length else { throw DownloadError.rangeRejected }
             return data
         }
+        // An HTTP relay is independent of the selected torrent adapter.
+        // Never fall through to it or a default URLSession for a bound torrent.
+        let externalBinding = await EngineSettingsStore.shared.applied.vpnInterface
+        guard TunnelProxy.isRequired || externalBinding == nil else {
+            throw DownloadError.routeUnavailable
+        }
+        try Task.checkCancellation()
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
         guard let response = response as? HTTPURLResponse, range.matches(response) else {

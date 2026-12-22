@@ -295,22 +295,12 @@ PUBDATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 cat > "$NOTES" <<EOF
 # Drift $VERSION
 
-- Enable Drift Add in Settings → Security, then use Spotlight to paste a magnet link or download URL.
-- Send links from the Share menu or macOS Services. Review incoming downloads or enable automatic intake.
-- Preview torrents in Finder, drag out completed files and optionally copy torrent tags to Finder.
-- Manage transfers from the Dock and act on download notifications.
-- Turn Smart Folders off without losing saved rules in Settings → Plugins → Tools.
-- Improve peer discovery when many connections are pending or connected peers send no data. New profiles prefer TCP while keeping µTP available.
-- Keep watched torrent files and RSS entries available for retry when an import fails.
-- Pause direct downloads when another file takes their destination. Remove a completed download from the list without deleting its file.
-- Reduce unnecessary writes when peer and tracker activity is unchanged.
-- Restrict indexer credentials to the configured origin and clean up managed Spotlight items during uninstall.
+## VPN protection and recovery
 
-## Upgrading from 3.3.0
-
-This update also includes encrypted backup exports, batch undo, missing-drive recovery, playback resume, tracker history and network-based speed profiles. Backups contain torrent metadata and preferences. Copy downloaded files separately.
-
-$VERSION closes this feature cycle. Our priorities now are stability, performance and torrent engine updates. We will consider new features on request.
+- Choose Automatic, System VPN, Built-in VPN or Off in Settings → Security → Tunnel. Automatic can start on your regular network. Choose System VPN or Built-in VPN to require protection from startup.
+- Route torrent traffic and DNS through a private WireGuard adapter. Built-in VPN requires a full IPv4 profile with IPv4 DNS, administrator approval and a provider that supports P2P for torrents.
+- Keep transfers paused during interruptions. Drift retries private DNS during startup and reconnects the built-in tunnel after wake.
+- Check the HTTP exit and engine binding with Verify Protection. Set monthly usage alerts and optionally pause transfers at the limit. System VPN usage may include other apps.
 
 ## Install
 
@@ -336,7 +326,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>$BUILD</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Drift $VERSION adds the optional Drift Add launcher for Spotlight, Share and Finder extensions, Dock controls and notification actions. It also includes encrypted backup exports, batch undo, playback resume, improved peer discovery and optional Smart Folders.]]></description>
+      <description><![CDATA[Drift $VERSION adds system and built-in VPN controls, private DNS for WireGuard, recovery after sleep, on-demand protection checks and monthly VPN usage limits.]]></description>
       <enclosure url="$ENCLOSURE_URL"
                  length="$SIZE"
                  type="application/octet-stream"

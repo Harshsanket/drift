@@ -51,6 +51,7 @@ struct DriftApp: App {
             writeProbeLog("[integrity] verification unavailable: \(reason)")
         }
         TunnelService.shared.refresh()
+        VPNProtection.shared.start()
         UpdateService.shared.start()
     }
 
@@ -143,7 +144,7 @@ private struct DriftCommands: Commands {
             .applyShortcut(shortcuts.binding(for: .resumeAll))
             .disabled(!model.canResumeAll)
 
-            Button("Toggle HTTP Tunnel") {
+            Button("Toggle Built-in VPN") {
                 Task { @MainActor in
                     await TunnelService.shared.toggleFromUserAction {
                         model.tunnelSettingsRequest += 1

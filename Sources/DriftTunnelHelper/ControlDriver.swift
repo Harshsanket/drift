@@ -15,6 +15,10 @@ final class ControlDriver: @unchecked Sendable {
         let state: String
         let device: String?
         let error: String?
+        var dns: String?
+        var interfaceIndex: UInt32?
+        var receivedBytes: UInt64?
+        var sentBytes: UInt64?
     }
 
     private let path: String
@@ -147,12 +151,13 @@ final class ControlDriver: @unchecked Sendable {
                 response = .init(ok: false, message: "\(error)", socksPort: socksPort, pid: Int(getpid()), state: "idle", device: nil, error: nil)
             }
         case "status":
+            let current = TunnelDaemon.snapshot
             response = .init(
-                ok: true, message: "ok",
-                socksPort: socksPort, pid: Int(getpid()),
-                state: String(describing: TunnelDaemon.snapshot.state),
-                device: TunnelDaemon.snapshot.device?.name,
-                error: TunnelDaemon.snapshot.lastError
+                ok: true, message: "ok", socksPort: socksPort, pid: Int(getpid()),
+                state: String(describing: current.state), device: current.device?.name,
+                error: nil, dns: current.device?.dnsServers.first,
+                interfaceIndex: current.device?.interfaceIndex,
+                receivedBytes: current.receivedBytes, sentBytes: current.sentBytes
             )
         case "stop":
             onStop()

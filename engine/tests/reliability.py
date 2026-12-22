@@ -52,7 +52,7 @@ class Engine:
         self.path = str(root / 'engine.sock')
         self.process = None
 
-    def start(self, limit_writes=False):
+    def start(self, limit_writes=False, **environment):
         # Keep all peer traffic local, including default DHT bootstrap.
         profile = '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(allow network-outbound (remote ip "localhost:*"))'
         def restrict_file_size():
@@ -63,7 +63,7 @@ class Engine:
         self.process = subprocess.Popen([
             'sandbox-exec', '-p', profile, args.binary.resolve(), '--state-dir', self.root,
             '--save-path', self.root / 'downloads', '--watchdog-seconds', '180'
-        ], env=dict(os.environ, HOME=str(self.root)), stdout=subprocess.DEVNULL,
+        ], env=dict(os.environ, HOME=str(self.root), **environment), stdout=subprocess.DEVNULL,
            preexec_fn=restrict_file_size if limit_writes else None)
         deadline = time.monotonic() + 15
         self.sock = socket.socket(socket.AF_UNIX)
@@ -132,6 +132,65 @@ class Persistence(unittest.TestCase):
         self.e.restart()
         self.assertEqual(settings()['mixedModeAlgorithm'], 'peer_proportional')
         self.assertEqual(settings()['connectionSpeed'], 7)
+
+    def test_protected_start_and_lease(self):
+        self.e.stop()
+        self.e.start(DRIFT_PROTECTION='builtin')
+        def blocked():
+            stats = self.e.call('stats')
+            self.assertTrue(stats['bindingBlocked'])
+            for key in ('lsdEnabled', 'dhtEnabled', 'upnpEnabled', 'natpmpEnabled'):
+                self.assertFalse(stats[key])
+        blocked()
+        paused = self.e.add(42)['id']
+        for mode, device in [('builtin','lo0'), ('builtin','utun99999'), ('system','en0')]:
+            result = self.e.call('protection', mode=mode, device=device, index=1, dns='', hold=False)
+            self.assertTrue(result['blocked'])
+            self.e.call('network_changed')
+            blocked()
+        self.assertTrue(self.e.call('protection', mode='off', hold=True)['blocked'])
+        self.assertFalse(self.e.call('protection', mode='off', hold=False)['blocked'])
+        self.assertEqual(self.e.call('list')['torrents'][paused]['status'], 'stopped')
+        self.assertEqual(self.e.call('get_session_settings')['settings']['listenInterface'], '')
+
+    def test_tunnel_families_override_mixed_routes(self):
+        for prefix in ('ipsec', 'utun', 'tun', 'tap', 'ppp', 'wg'):
+            name = prefix + '99999'
+            result = self.e.call('set_session_settings', settings={
+                'listenInterface': '', 'outgoingInterface': 'en0, ' + name,
+                'enableUPnP': True, 'enableNATPMP': True, 'enableLSD': True})
+            self.assertTrue(result['ok'])
+            self.assertEqual(result['settings']['listenInterface'], name)
+            self.assertEqual(result['settings']['outgoingInterface'], name)
+            self.assertEqual(result['stats']['vpnInterface'], name)
+            self.assertTrue(result['stats']['bindingBlocked'])
+            for key in ('lsdEnabled', 'upnpEnabled', 'natpmpEnabled'):
+                self.assertFalse(result['stats'][key])
+        result = self.e.call('set_session_settings', settings={
+            'listenInterface': '', 'outgoingInterface': 'en0,en5'})
+        self.assertEqual(result['settings']['outgoingInterface'], 'en0,en5')
+        self.assertNotIn('vpnInterface', result['stats'])
+
+    def test_missing_vpn_survives_restart(self):
+        missing = "utun99999"
+        for settings in [{"listenInterface": missing},
+                         {"listenInterface": "", "outgoingInterface": "en0," + missing}]:
+            result = self.e.call("set_session_settings", settings=settings)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["settings"]["listenInterface"], missing)
+            self.assertEqual(result["settings"]["outgoingInterface"], missing)
+            self.assertTrue(result["stats"]["bindingBlocked"])
+        paused = self.e.add(751)["id"]
+        self.e.restart()
+        self.assertTrue(self.e.call("stats")["bindingBlocked"])
+        self.assertFalse(self.e.call("stats")["dhtEnabled"])
+        self.assertEqual(self.e.call("get_session_settings")["settings"]["outgoingInterface"], missing)
+        self.assertTrue(self.e.call("set_session_settings", settings={
+            "listenInterface":"lo0", "outgoingInterface":"lo0", "proxyType":"socks5"
+        })["stats"]["bindingBlocked"])
+        self.assertFalse(self.e.call("set_session_settings", settings={
+            "proxyType":"none"})["stats"]["bindingBlocked"])
+        self.assertEqual(self.e.call("list")["torrents"][paused]["status"], "stopped")
 
     def test_incompatible_tracker_route_is_skipped(self):
         self.assertTrue(self.e.call('set_session_settings', settings={
@@ -224,6 +283,39 @@ class Persistence(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
             self.e.start()
+
+    def test_native_queue_after_binding_reconnect(self):
+        def bind(interface):
+            self.assertTrue(self.e.call('set_session_settings', settings={
+                'listenInterface': interface, 'outgoingInterface': interface,
+                'activeDownloads': 1, 'dontCountSlowTorrents': False,
+                'enableDHT': False, 'enableLSD': False})['ok'])
+
+        def wait_for(expected):
+            for _ in range(100):
+                rows = self.e.call('list')['torrents']
+                states = [rows[uid]["status"] for uid in ids]
+                states = ["active" if s in ("downloading", "stalled") else s for s in states]
+                if states == expected:
+                    return
+                time.sleep(.1)
+            self.fail(str(states))
+
+        def add(i):
+            return self.e.call('add', magnet=magnet(i), options={'stopped': False})['id']
+
+        bind('utun99999')
+        ids = [add(0)]
+        bind('lo0')
+        wait_for(['active'])
+        ids.append(add(1))
+        wait_for(['active', 'queued'])
+        self.e.call('stop', ids=[ids[0]])
+        wait_for(['stopped', 'active'])
+        ids.append(add(2))
+        wait_for(['stopped', 'active', 'queued'])
+        self.e.call('set_session_settings', settings={'activeDownloads': 2})
+        wait_for(['stopped', 'active', 'active'])
 
     def test_shared_queue_and_manual_pause(self):
         def slots(files):

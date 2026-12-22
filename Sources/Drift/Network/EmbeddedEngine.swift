@@ -254,6 +254,8 @@ final class EmbeddedStore: @unchecked Sendable {
             diskBlocksWritten: int(json["diskBlocksWritten"]),
             diskFilePoolHits: int(json["diskFilePoolHits"]),
             diskFilePoolMisses: int(json["diskFilePoolMisses"]),
+            bindingBlocked: bool(json["bindingBlocked"]),
+            vpnInterface: string(json["vpnInterface"]),
             dhtEnabled: json["dhtEnabled"] != nil ? bool(json["dhtEnabled"]) : true,
             lsdEnabled: json["lsdEnabled"] != nil ? bool(json["lsdEnabled"]) : true,
             pexEnabled: json["pexEnabled"] != nil ? bool(json["pexEnabled"]) : true,
@@ -1154,6 +1156,10 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
 
         let child = Process()
         child.executableURL = binary
+        var env = ProcessInfo.processInfo.environment
+        env["DRIFT_PROTECTION"] = VPNMode.saved.rawValue
+        env["DRIFT_VPN_HOLD"] = UserDefaults.standard.bool(forKey: "vpn.hold") ? "1" : nil
+        child.environment = env
         child.arguments = ["--state-dir", stateDir.path, "--socket", socketPath]
         child.currentDirectoryURL = stateDir
         child.standardOutput = FileHandle.nullDevice
@@ -1637,6 +1643,19 @@ final class EmbeddedEngine: TorrentEngine, @unchecked Sendable {
     func removeTrackers(id: String, urls: [String]) {
         guard !urls.isEmpty else { return }
         mutate(["op": "remove_trackers", "id": id, "urls": urls])
+    }
+
+    func setProtection(_ policy: VPNProtection.Policy) async -> Bool {
+        let message: [String:Any] = ["op": "protection", "mode": policy.mode.rawValue,
+            "device": policy.name, "index": Int(policy.index), "dns": policy.dns, "hold": policy.hold]
+        let response = try? await request(message)
+        return response?["blocked"] as? Bool ?? true
+    }
+
+    func checkProtection(_ name: String) async -> Bool {
+        let message: [String:Any] = ["op": "stats"]
+        guard let stats = try? await request(message) else { return false }
+        return stats["bindingBlocked"] as? Bool == false && stats["vpnInterface"] as? String == name
     }
 
     func networkChanged() async {

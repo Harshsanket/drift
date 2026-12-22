@@ -37,6 +37,8 @@
 #include <thread>
 
 #include "route_limits.hpp"
+#include "interface_binding.hpp"
+#include "dns_binding.hpp"
 #include <net/if.h>
 namespace drift {
 namespace {
@@ -179,6 +181,9 @@ bool Engine::init(std::string& error) {
   }
 
   loadConfig();
+  if (auto mode = std::getenv("DRIFT_PROTECTION")) protection_ = mode;
+  allowanceBlocked_ = std::getenv("DRIFT_VPN_HOLD") != nullptr;
+  refreshBinding(true);
   startedAt_ = unixNow();
   discoveryRetryAt_ = startedAt_ + 8;
   initMetricIndices();
@@ -199,8 +204,9 @@ bool Engine::init(std::string& error) {
   applySessionSettings(settings, true);
 
   lt::session_params params(settings);
+  if (bindingBlocked_) params.flags |= lt::session::paused;
   // Restore only routing contacts. Keep fresh identities and current settings.
-  if (config_.session.enableDHT && !config_.session.anonymousMode && config_.session.proxyType == "none") {
+  if (!bindingBlocked_ && config_.session.enableDHT && !config_.session.anonymousMode && config_.session.proxyType == "none") {
     if (auto bytes = readBoundedFile(fs::path(stateDir_) / "dht.nodes", 256 * 1024)) {
       try {
         auto cached = lt::read_session_params(lt::span<char const>(bytes->data(), bytes->size()),
@@ -214,8 +220,7 @@ bool Engine::init(std::string& error) {
   }
   drift_limits::publish(config_.session.peerRates);
   session_ = std::make_unique<lt::session>(params);
-  config_.listenPort = session_->listen_port();
-  config_.session.listenPort = config_.listenPort;
+  if (auto port = session_->listen_port()) config_.listenPort = config_.session.listenPort = port;
   if (config_.savePath.empty()) {
     char const* home = std::getenv("HOME");
     config_.savePath = home != nullptr ? std::string(home) + "/Downloads" : ".";
@@ -905,10 +910,66 @@ void Engine::popAlerts() {
 
 #include "playback.inc"
 
+void Engine::refreshBinding(bool force) {
+  auto& s = config_.session;
+  bool const leased = protection_ != "automatic" && protection_ != "off";
+  bool const automatic = protection_ == "automatic" && s.listenInterface.empty() &&
+                         s.outgoingInterface.empty() && s.proxyType == "none";
+  bool strict = leased || (!s.listenInterface.empty() && s.listenInterface == s.outgoingInterface);
+  if (!strict && !automatic && !force) return;
+  auto const now = std::chrono::steady_clock::now();
+  if (!force && now < nextBindingCheck_) return;
+  nextBindingCheck_ = now + (automatic ? 2s : 500ms);
+  if (automatic) {
+    auto tunnel = drift_binding::defaultTunnel();
+    if (!tunnel.empty()) {
+      s.listenInterface = s.outgoingInterface = tunnel;
+      strict = true;
+      force = true;
+      configDirty_ = true;
+    } else if (!force) return;
+  }
+  effectiveDevice_ = leased ? protectedDevice_ : s.listenInterface;
+  auto const index = strict ? if_nametoindex(effectiveDevice_.c_str()) : 0;
+  auto identity = strict ? drift_binding::identity(effectiveDevice_) : std::string{};
+  bool const expired = leased && (now >= protectionDeadline_ || !index || index != protectedIndex_ ||
+      !drift_binding::isTunnel(effectiveDevice_) ||
+      (protection_ == "builtin" && (!resolverIPv4_ || effectiveDevice_.rfind("utun", 0) != 0)));
+  bool const blocked = allowanceBlocked_ || expired ||
+      (strict && (identity.empty() || s.proxyType != "none"));
+  if (!force && blocked == bindingBlocked_ && identity == bindingIdentity_) return;
+  bindingBlocked_ = blocked;
+  bindingIdentity_ = std::move(identity);
+  drift_dns::publish(blocked ? drift_dns::unavailable : index,
+                     blocked ? 0 : resolverIPv4_, leased || drift_binding::isTunnel(effectiveDevice_));
+  if (!session_) return;
+
+  // Session pause closes old peer sockets without changing per-torrent intent.
+  // Apply the new bindings before letting libtorrent reconnect.
+  // Even event=stopped must not go out over a route we just lost.
+  lt::settings_pack quiet;
+  quiet.set_int(lt::settings_pack::stop_tracker_timeout, 0);
+  session_->apply_settings(quiet);
+  session_->pause();
+  lt::settings_pack pack;
+  applySessionSettings(pack, true);
+  session_->apply_settings(pack);
+  if (!blocked) {
+    session_->reopen_network_sockets();
+    session_->resume();
+  }
+  ++drift_discovery::networkChanges;
+  discoveryAnnounceUntil_ = 0;
+  discoveryRetryAt_ = blocked ? 0 : unixNow() + 8;
+  emitLog(blocked ? "Interface unavailable: torrent networking suspended" :
+                    "Torrent network binding refreshed");
+}
+
 void Engine::tick() {
   if (!playToken_.empty() && std::chrono::steady_clock::now() >= playExpiry_) restorePlayback();
   if (!removals_.empty() && std::chrono::steady_clock::now() >= removals_.front().expires) removals_.clear();
   if (!session_) return;
+  refreshBinding();
   popAlerts();
   auto const now = unixNow();
   if (configDirty_ && now != lastConfigAttempt_) {
@@ -991,7 +1052,7 @@ void Engine::tick() {
   }
   // A listener change can discard an in-flight DHT bootstrap. Retry once
   // after the replacement sockets have settled, only for an empty table.
-  if (discoveryRetryAt_ && now >= discoveryRetryAt_) {
+  if (!bindingBlocked_ && discoveryRetryAt_ && now >= discoveryRetryAt_) {
     discoveryRetryAt_ = 0;
     auto const& s = config_.session;
     if (s.enableDHT && !s.anonymousMode && s.proxyType == "none" && !sessionStats_.dhtNodes) {
@@ -1021,7 +1082,7 @@ void Engine::tick() {
   // Once recovered, give stalled public downloads a single new lookup.
   if (discoveryAnnounceUntil_ && sessionStats_.dhtNodes > 0) {
     auto const& s = config_.session;
-    if (now <= discoveryAnnounceUntil_ && s.enableDHT && !s.anonymousMode && s.proxyType == "none") {
+    if (!bindingBlocked_ && now <= discoveryAnnounceUntil_ && s.enableDHT && !s.anonymousMode && s.proxyType == "none") {
       int budget = 4;
       for (auto const& status : statuses) {
         if (status.num_peers || status.is_finished || status.flags & lt::torrent_flags::paused) continue;
@@ -1036,7 +1097,7 @@ void Engine::tick() {
   // Bound work and keep normal tracker minimum intervals. Never add
   // trackers or override binding, anonymous mode, proxy or DHT settings.
   auto const& policy = config_.session;
-  if (!policy.anonymousMode && policy.proxyType == "none") {
+  if (!bindingBlocked_ && !policy.anonymousMode && policy.proxyType == "none") {
     int budget = 4;
     for (auto const& status : statuses) {
       if (status.flags & lt::torrent_flags::paused || status.is_finished || status.errc ||
@@ -1215,7 +1276,7 @@ boost::json::object Engine::summary(lt::torrent_status const& status, std::strin
   if (status.errc) {
     state = "error";
   } else if (paused) {
-    state = queueLimit_ && !status.is_finished && (status.flags & lt::torrent_flags::auto_managed) ? "queued" : "stopped";
+    state = !status.is_finished && (status.flags & lt::torrent_flags::auto_managed) ? "queued" : "stopped";
   } else if (status.moving_storage) {
     state = "moving";
   } else {
@@ -2293,11 +2354,14 @@ boost::json::object Engine::stats(Snapshot const& statuses) {
   out["diskFilePoolHits"] = sessionStats_.diskFilePoolHits;
   out["diskFilePoolMisses"] = sessionStats_.diskFilePoolMisses;
 
-  out["dhtEnabled"] = config_.session.enableDHT;
-  out["lsdEnabled"] = config_.session.enableLSD;
+  out["bindingBlocked"] = bindingBlocked_;
+  if (drift_binding::isTunnel(effectiveDevice_)) out["vpnInterface"] = effectiveDevice_;
+  out["protection"] = protection_;
+  out["dhtEnabled"] = !bindingBlocked_ && config_.session.enableDHT;
+  out["lsdEnabled"] = allowLocalDiscovery() && config_.session.enableLSD;
   out["pexEnabled"] = config_.session.enablePeX;
-  out["upnpEnabled"] = config_.session.enableUPnP;
-  out["natpmpEnabled"] = config_.session.enableNATPMP;
+  out["upnpEnabled"] = allowLocalDiscovery() && config_.session.enableUPnP;
+  out["natpmpEnabled"] = allowLocalDiscovery() && config_.session.enableNATPMP;
   out["anonymousMode"] = config_.session.anonymousMode;
   out["encryptionMode"] = config_.session.encryptionMode;
   out["proxyType"] = config_.session.proxyType;
@@ -2909,7 +2973,37 @@ boost::json::object Engine::handle(boost::json::object const& request) {
     if (name == "add_trackers") return addTrackers(request);
     if (name == "edit_tracker") return editTracker(request);
     if (name == "remove_trackers") return removeTrackers(request);
+    if (name == "protection") {
+      auto field = [&](char const* key) -> std::string {
+        auto v = request.if_contains(key);
+        return v && v->is_string() ? std::string(v->as_string()) : "";
+      };
+      auto mode = field("mode");
+      if (mode != "builtin" && mode != "system" && mode != "automatic" && mode != "off")
+        return errorResponse(name, "Invalid VPN mode");
+      auto device = field("device");
+      auto const* n = request.if_contains("index");
+      auto index = n && n->is_int64() && n->as_int64() > 0 && n->as_int64() < UINT32_MAX
+          ? std::uint32_t(n->as_int64()) : 0;
+      auto const* hold = request.if_contains("hold");
+      bool blocked = !hold || !hold->is_bool() || hold->as_bool();
+      in_addr dns{};
+      if (mode == "builtin") inet_pton(AF_INET, field("dns").c_str(), &dns);
+      bool changed = protection_ != mode || protectedDevice_ != device || protectedIndex_ != index ||
+                     resolverIPv4_ != dns.s_addr || allowanceBlocked_ != blocked;
+      protection_ = mode;
+      protectedDevice_ = device;
+      protectedIndex_ = index;
+      resolverIPv4_ = dns.s_addr;
+      allowanceBlocked_ = blocked;
+      protectionDeadline_ = std::chrono::steady_clock::now() + 10s;
+      nextBindingCheck_ = {};
+      refreshBinding(changed);
+      return {{"op", name}, {"ok", true}, {"blocked", bindingBlocked_}};
+    }
     if (name == "network_changed") {
+      nextBindingCheck_ = {};
+      refreshBinding();
       ++drift_discovery::networkChanges;
       return {{"op", "network_changed"}, {"ok", true}};
     }
@@ -3032,29 +3126,39 @@ void Engine::updateSessionStats(lt::span<std::int64_t const> counters) {
   sessionStats_.sesUnchokeSlots = get("ses.num_unchoke_slots");
 }
 
+bool Engine::allowLocalDiscovery() const {
+  return !bindingBlocked_ && !config_.session.anonymousMode &&
+         !drift_binding::isTunnel(effectiveDevice_);
+}
+
 void Engine::applySessionSettings(lt::settings_pack& pack, bool includeListenInterfaces) const {
   auto const& s = config_.session;
   if (includeListenInterfaces) {
-    std::string iface = s.listenInterface.empty() ? "0.0.0.0" : s.listenInterface;
+    std::string iface = effectiveDevice_.empty() ? "0.0.0.0" : effectiveDevice_;
     int port = s.randomPort ? 0 : s.listenPort;
     auto listeners = iface + ":" + std::to_string(port);
-    if (s.listenInterface.empty() && s.outgoingInterface.empty() && s.proxyType == "none" && !s.anonymousMode)
+    if (effectiveDevice_.empty() && s.outgoingInterface.empty() && s.proxyType == "none" && !s.anonymousMode)
       listeners += ",[::]:" + std::to_string(port);
-    pack.set_str(lt::settings_pack::listen_interfaces, listeners);
+    pack.set_str(lt::settings_pack::listen_interfaces, bindingBlocked_ ? "" : listeners);
   }
-  pack.set_str(lt::settings_pack::outgoing_interfaces, s.outgoingInterface);
+  pack.set_str(lt::settings_pack::outgoing_interfaces, drift_binding::isTunnel(effectiveDevice_) ? effectiveDevice_ : s.outgoingInterface);
 
-  bool tcp = (s.protocolMode != "utp");
-  bool utp = (s.protocolMode != "tcp");
+  // A voluntary route reset should not leave the only known seed on the
+  // ordinary 60-second reconnect cooldown. Keep normal retry backoff elsewhere.
+  bool const strict = !s.listenInterface.empty() && s.listenInterface == s.outgoingInterface;
+  pack.set_int(lt::settings_pack::min_reconnect_time, strict ? 5 : 60);
+  pack.set_int(lt::settings_pack::stop_tracker_timeout, bindingBlocked_ ? 0 : 5);
+  bool tcp = !bindingBlocked_ && (s.protocolMode != "utp");
+  bool utp = !bindingBlocked_ && (s.protocolMode != "tcp");
   pack.set_bool(lt::settings_pack::enable_incoming_tcp, tcp);
   pack.set_bool(lt::settings_pack::enable_outgoing_tcp, tcp);
   pack.set_bool(lt::settings_pack::enable_incoming_utp, utp);
   pack.set_bool(lt::settings_pack::enable_outgoing_utp, utp);
 
-  pack.set_bool(lt::settings_pack::enable_upnp, s.anonymousMode ? false : s.enableUPnP);
-  pack.set_bool(lt::settings_pack::enable_natpmp, s.anonymousMode ? false : s.enableNATPMP);
-  pack.set_bool(lt::settings_pack::enable_dht, s.enableDHT);
-  pack.set_bool(lt::settings_pack::enable_lsd, s.anonymousMode ? false : s.enableLSD);
+  pack.set_bool(lt::settings_pack::enable_upnp, allowLocalDiscovery() && s.enableUPnP);
+  pack.set_bool(lt::settings_pack::enable_natpmp, allowLocalDiscovery() && s.enableNATPMP);
+  pack.set_bool(lt::settings_pack::enable_dht, !bindingBlocked_ && s.enableDHT);
+  pack.set_bool(lt::settings_pack::enable_lsd, allowLocalDiscovery() && s.enableLSD);
   pack.set_bool(lt::settings_pack::anonymous_mode, s.anonymousMode);
 
   pack.set_int(lt::settings_pack::connections_limit, std::max(2, s.connectionsLimit));
@@ -3067,7 +3171,7 @@ void Engine::applySessionSettings(lt::settings_pack& pack, bool includeListenInt
   } else if (s.proxyType == "http") {
     proxyType = s.proxyUsername.empty() ? lt::settings_pack::http : lt::settings_pack::http_pw;
   }
-  pack.set_int(lt::settings_pack::proxy_type, proxyType);
+  pack.set_int(lt::settings_pack::proxy_type, bindingBlocked_ ? lt::settings_pack::none : proxyType);
   pack.set_str(lt::settings_pack::proxy_hostname, s.proxyHost);
   pack.set_int(lt::settings_pack::proxy_port, std::clamp(s.proxyPort, 0, 65535));
   pack.set_str(lt::settings_pack::proxy_username, s.proxyUsername);
@@ -3159,7 +3263,9 @@ void Engine::applySessionSettings(lt::settings_pack& pack, bool includeListenInt
                std::max(5, s.trackerCompletionTimeout));
   pack.set_int(lt::settings_pack::peer_connect_timeout, std::max(1, s.peerConnectTimeout));
   pack.set_int(lt::settings_pack::request_timeout, std::max(5, s.requestTimeout));
-  if (!s.dhtBootstrapNodes.empty()) {
+  if (bindingBlocked_) {
+    pack.set_str(lt::settings_pack::dht_bootstrap_nodes, "");
+  } else if (!s.dhtBootstrapNodes.empty()) {
     pack.set_str(lt::settings_pack::dht_bootstrap_nodes, s.dhtBootstrapNodes);
   }
   pack.set_str(lt::settings_pack::user_agent,
@@ -3368,6 +3474,7 @@ void Engine::parseSessionSettings(boost::json::object const& obj, SessionSetting
   getBool("randomPort", target.randomPort);
   getStr("listenInterface", target.listenInterface);
   getStr("outgoingInterface", target.outgoingInterface);
+  drift_binding::restrictTunnel(target.listenInterface, target.outgoingInterface);
   if (auto const* rates = obj.if_contains("peerRates")) parseRates(*rates, target.peerRates);
   getStr("protocolMode", target.protocolMode);
   getBool("enableUPnP", target.enableUPnP);
@@ -3501,15 +3608,21 @@ boost::json::object Engine::setSessionSettings(boost::json::object const& reques
                        || previous.outgoingInterface != config_.session.outgoingInterface
                        || previous.anonymousMode != config_.session.anonymousMode
                        || previous.proxyType != config_.session.proxyType;
-  lt::settings_pack pack;
-  applySessionSettings(pack, listenChanged);
-  session_->apply_settings(pack);
+  if (previous.outgoingInterface != config_.session.outgoingInterface ||
+      prevListenIface != config_.session.listenInterface || previous.proxyType != config_.session.proxyType) {
+    refreshBinding(true);
+  } else {
+    lt::settings_pack pack;
+    applySessionSettings(pack, listenChanged);
+    session_->apply_settings(pack);
+    if (listenChanged) {
+      ++drift_discovery::networkChanges;
+      discoveryAnnounceUntil_ = 0;
+      discoveryRetryAt_ = unixNow() + 8;
+    }
+  }
   if (listenChanged) {
-    ++drift_discovery::networkChanges;
-    discoveryAnnounceUntil_ = 0;
-    discoveryRetryAt_ = unixNow() + 8;
-    config_.listenPort = session_->listen_port();
-    config_.session.listenPort = config_.listenPort;
+    if (auto port = session_->listen_port()) config_.listenPort = config_.session.listenPort = port;
   }
   if (prevFilterEnabled != config_.session.ipFilterEnabled
       || prevFilterPath != config_.session.ipFilterPath) {

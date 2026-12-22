@@ -55,7 +55,7 @@ final class UpdateService: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDe
 
         var errorDescription: String? {
             switch self {
-            case .tunnelEnabled: "Turn off Drift’s HTTP tunnel to check for signed updates."
+            case .tunnelEnabled: "Turn off Drift’s built-in VPN to check for signed updates."
             case .invalidFeed: "The signed update feed is unavailable."
             }
         }

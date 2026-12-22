@@ -342,8 +342,13 @@ private struct PrivacyShield: View {
 
     private func handleShieldTap() {
         actionError = nil
+        if VPNProtection.shared.mode == .system {
+            model.tunnelSettingsRequest += 1
+            openWindow(id: "settings")
+            return
+        }
         if isActiveOrStarting {
-            tunnel.disableAndStop()
+            tunnel.stopTunnel()
             return
         }
         Task {
@@ -357,6 +362,7 @@ private struct PrivacyShield: View {
     }
 
     private func shieldHelp(for state: IPLeakProbe.PrivacyState) -> String {
+        if VPNProtection.shared.mode == .system { return "System VPN · Open protection settings" }
         if notSetUp {
             return "Tunnel not set up — Click to configure a WireGuard profile"
         }
@@ -366,7 +372,7 @@ private struct PrivacyShield: View {
         switch tunnel.phase {
         case .up:
             let traffic = "↓\(Self.formatBytes(tunnel.receivedBytes)) ↑\(Self.formatBytes(tunnel.sentBytes))"
-            return "Tunnel ON (\(state.shortLabel) · \(traffic)) — Click to turn off"
+            return "Tunnel ON (\(state.shortLabel) · \(traffic)) — Click to stop and keep transfers blocked"
         case .starting:
             return "Tunnel starting… — Click to stop"
         case .down(let reason):
@@ -400,6 +406,8 @@ private struct PrivacyShield: View {
     }
 
     private func shieldIcon(for state: IPLeakProbe.PrivacyState) -> String {
+        if VPNProtection.shared.blocked { return "exclamationmark.shield.fill" }
+        if VPNProtection.shared.mode == .system { return "shield.fill" }
         if notSetUp {
             return "shield.slash"
         }
@@ -420,6 +428,8 @@ private struct PrivacyShield: View {
     }
 
     private func shieldColor(for state: IPLeakProbe.PrivacyState) -> Color {
+        if VPNProtection.shared.blocked { return .orange }
+        if VPNProtection.shared.mode == .system { return .blue }
         if notSetUp {
             return .gray
         }

@@ -651,6 +651,7 @@ final class ListViewModel {
             }
             if let connection = embedded.currentConnection(), speedLimitsConnection !== connection {
                 speedLimitsConnection = connection
+                VPNProtection.shared.refresh()
                 DownloadCenter.shared.coordinate()
                 synchronizeSpeedLimits()
                 Task {
@@ -699,6 +700,9 @@ final class ListViewModel {
         completionMonitor?.observe(torrents: torrents)
         reloadOrganizers()
         statistics = engine?.engineStatistics()
+        if VPNProtection.shared.mode == .automatic {
+            EngineSettingsStore.shared.observeVPNBinding(statistics?.vpnInterface)
+        }
         if let stats = statistics {
             AppStats.shared.recordEngineTick(
                 receivedSession: stats.received,
@@ -1335,6 +1339,9 @@ final class ListViewModel {
 
     func refreshStatistics() {
         statistics = engine?.engineStatistics()
+        if VPNProtection.shared.mode == .automatic {
+            EngineSettingsStore.shared.observeVPNBinding(statistics?.vpnInterface)
+        }
         writeProbeLog("[engine] statistics refreshed")
     }
 

@@ -96,6 +96,12 @@ class Transfer(unittest.TestCase):
     def test_manual_location_overrides_rule(self):
         self.run_download("manual")
 
+    def test_interface_loss(self):
+        self.run_download("binding")
+
+    def test_allowance_pauses_and_resumes(self):
+        self.run_download("allowance")
+
     def run_download(self, mode):
         piece = 256 * 1024
         payload = os.urandom(piece * 128)
@@ -103,19 +109,24 @@ class Transfer(unittest.TestCase):
         info = {b'name': b'fixture.bin', b'length': len(payload), b'private': 1,
                 b'piece length': piece, b'pieces': hashes}
         digest = hashlib.sha1(encode(info)).digest()
+        next_info = dict(info)
+        next_info[b'name'] = b'next.bin'
+        next_digest = hashlib.sha1(encode(next_info)).digest()
         midpoint = threading.Event()
         resume = threading.Event()
         connections = []
+        announces = []
+        requests = []
 
         class Seed(socketserver.StreamRequestHandler):
             def handle(self):
                 self.connection.settimeout(15)
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 hello = self.rfile.read(68)
-                if hello[28:48] != digest:
+                if hello[28:48] not in (digest, next_digest):
                     return
                 connections.append(time.monotonic())
-                self.wfile.write(hello[:20] + bytes(8) + digest + b'-QA0001-' + os.urandom(12))
+                self.wfile.write(hello[:20] + bytes(8) + hello[28:48] + b'-QA0001-' + os.urandom(12))
                 self.wfile.write(frame(b'\x05' + b'\xff' * 16) + frame(b'\x01'))
                 sent = 0
                 while True:
@@ -129,8 +140,14 @@ class Transfer(unittest.TestCase):
                     if data[:1] != b'\x06' or len(data) != 13:
                         continue
                     index, offset, length = struct.unpack('>III', data[1:])
+                    requests.append(time.monotonic())
                     start = index * piece + offset
-                    self.wfile.write(frame(b'\x07' + data[1:9] + payload[start:start+length]))
+                    try:
+                        self.wfile.write(frame(b'\x07' + data[1:9] + payload[start:start+length]))
+                    except (BrokenPipeError, ConnectionResetError):
+                        if mode in ("binding", "allowance"):
+                            return
+                        raise
                     sent += length
                     if sent >= len(payload) // 2 and not resume.is_set():
                         midpoint.set()
@@ -144,6 +161,7 @@ class Transfer(unittest.TestCase):
                 pass
 
             def do_GET(self):
+                announces.append(time.monotonic())
                 peers = socket.inet_aton('127.0.0.1') + struct.pack('>H', port)
                 reply = encode({b'interval': 600, b'peers': peers})
                 self.send_response(200)
@@ -159,10 +177,65 @@ class Transfer(unittest.TestCase):
         engine.start()
         self.addCleanup(engine.stop)
         self.addCleanup(resume.set)
+        def bind(name):
+            self.assertTrue(engine.call('set_session_settings', settings={
+                'enableDHT': False, 'enableLSD': False, 'listenInterface': name,
+                'outgoingInterface': name, 'protocolMode': 'tcp'})['ok'])
+        if mode in ("binding", "allowance"):
+            bind("lo0")
         result = engine.call('add', torrent=base64.b64encode(torrent).decode(), options={'stopped': False})
         self.assertTrue(result['ok'])
         self.assertTrue(midpoint.wait(20), 'missing torrent payload')
         uid = result['id']
+        if mode in ("binding", "allowance"):
+            def progress():
+                return engine.call('list')['torrents'][uid]['completedBytes']
+            before = len(announces)
+            if mode == "allowance":
+                self.assertTrue(engine.call("protection", mode="off", hold=True)["blocked"])
+            else:
+                bind("utun99999")
+            time.sleep(.7)
+            self.assertTrue(engine.call("stats")["bindingBlocked"])
+            stopped_at = progress()
+            resume.set()
+            # Drain pre-pause requests already buffered at the test seed.
+            time.sleep(.5)
+            baseline = (stopped_at, len(requests), len(announces))
+            engine.call('network_changed')
+            time.sleep(3)
+            observed = (progress(), len(requests), len(announces))
+            print('Offline (bytes, requests, announces)', baseline, observed, flush=True)
+            self.assertEqual(observed, baseline)
+            self.assertEqual(before, len(announces))
+            self.assertGreater(baseline[0], 0)
+            # Keep one slot occupied across reconnect. The new torrent must
+            # start automatically when the original moves to seeding.
+            self.assertTrue(engine.call('set_session_settings', settings={
+                'activeDownloads': 1, 'dontCountSlowTorrents': False})['ok'])
+            if mode == "allowance":
+                self.assertFalse(engine.call("protection", mode="off", hold=False)["blocked"])
+            else:
+                bind("lo0")
+            second = encode({b'announce': b'http://127.0.0.1:%d/announce' % tracker,
+                             b'info': next_info})
+            next_id = engine.call('add', torrent=base64.b64encode(second).decode(),
+                                  options={'stopped': False})['id']
+            for _ in range(250):
+                if progress() == len(payload): break
+                time.sleep(.1)
+            print('Reconnected', progress(), len(connections), len(announces), engine.call('list')['torrents'][uid]['status'], flush=True)
+            self.assertEqual(progress(), len(payload))
+            self.assertGreater(len(connections), 1)
+            self.assertEqual((engine.root / "downloads" / "fixture.bin").read_bytes(), payload)
+            for _ in range(300):
+                row = engine.call('list')['torrents'][next_id]
+                if row['completedBytes'] == len(payload):
+                    break
+                time.sleep(.1)
+            self.assertEqual(row['completedBytes'], len(payload))
+            self.assertEqual((engine.root / "downloads" / "next.bin").read_bytes(), payload)
+            return
         dest = engine.root / 'organized'
         dest.mkdir()
         if mode == "conflict":

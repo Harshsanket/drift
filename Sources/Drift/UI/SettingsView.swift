@@ -494,9 +494,11 @@ struct SettingsView: View {
             }
 
             Section("Tunnel") {
-                tunnelSection
+                VPNSettings()
+                if tunnel.enabled { tunnelSection }
             }
             .id("tunnel-section")
+            VPNUsageSettings()
         }
         .formStyle(.grouped)
         .defaultScrollAnchor(.top)
@@ -1041,7 +1043,6 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var tunnelSection: some View {
-        Toggle("Route Drift traffic through the tunnel", isOn: $tunnel.enabled)
 
         HStack(spacing: 6) {
             Image(systemName: tunnelPhaseIcon)
@@ -1119,7 +1120,7 @@ struct SettingsView: View {
                 .foregroundStyle(tunnelProfileFailed ? Color.red : Color.secondary)
         }
 
-        Text("Import or paste your WireGuard profile, then click Start Tunnel and approve the macOS prompt. Wait for Connected before using web search, adding HTTP torrent links, or running a speed test. Torrent peers still use your regular connection.")
+        Text("Use a WireGuard profile with IPv4 DNS and full IPv4 routing. Peer transfers require a provider that permits P2P.")
             .font(.caption)
             .foregroundStyle(.secondary)
     }

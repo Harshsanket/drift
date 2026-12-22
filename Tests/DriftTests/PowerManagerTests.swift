@@ -79,6 +79,12 @@ struct PowerManagerTests {
 
     @Test func directDownloadProbeAndPauseUpdateLiveActivity() {
         withPrevention(true) { manager, mock in
+            // Exercise the power assertion independently of a persisted VPN hold.
+            // The loopback fixture is paused before yielding the main actor.
+            let blocked = TunnelProxy.isBlocked
+            let device = TunnelProxy.systemInterface
+            defer { TunnelProxy.updateGate(blocked: blocked, system: device) }
+            TunnelProxy.updateGate(blocked: false, system: device)
             let download = DirectDownload(url: URL(string: "http://127.0.0.1:1/fixture")!, destination: NSTemporaryDirectory(), streams: 1, allowCellular: false, slowModeMbps: nil)
             manager.transferActivity = { download.status == .probing || download.status == .running }
             manager.synchronizeActivity()

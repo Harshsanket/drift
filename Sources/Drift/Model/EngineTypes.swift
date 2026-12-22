@@ -73,6 +73,8 @@ struct EngineStatistics: Equatable, Sendable {
     var diskFilePoolHits: Int64 = 0
     var diskFilePoolMisses: Int64 = 0
 
+    var bindingBlocked: Bool = false
+    var vpnInterface: String? = nil
     var dhtEnabled: Bool = true
     var lsdEnabled: Bool = true
     var pexEnabled: Bool = true
@@ -91,6 +93,33 @@ struct SessionSettingsPayload: Codable, Equatable, Sendable {
     var randomPort: Bool = false
     var listenInterface: String = ""
     var outgoingInterface: String = ""
+
+    static func isVPNAdapter(_ name: String) -> Bool {
+        ["utun", "ipsec", "tun", "tap", "ppp", "wg"].contains { prefix in
+            name.hasPrefix(prefix) && name.count > prefix.count &&
+                name.utf8.dropFirst(prefix.count).allSatisfy { (48...57).contains($0) }
+        }
+    }
+
+    var vpnInterface: String? {
+        if Self.isVPNAdapter(listenInterface) { return listenInterface }
+        return outgoingInterface.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { Self.isVPNAdapter($0) }
+    }
+
+    mutating func selectListener(_ name: String) {
+        if Self.isVPNAdapter(name) {
+            outgoingInterface = name
+        } else if vpnInterface != nil {
+            outgoingInterface = ""
+        }
+        listenInterface = name
+    }
+
+    mutating func enforceTunnelBinding() {
+        if let vpnInterface { selectListener(vpnInterface) }
+    }
     var peerRates: [String:[Int]]? = [:]
     var protocolMode: String = "both"  // both | tcp | utp
     var enableUPnP: Bool = false

@@ -19,7 +19,7 @@ struct StatusbarView: View {
         HStack(spacing: DesignSystem.Spacing.lg) {
             HStack(spacing: DesignSystem.Spacing.sm) {
                 alternativeSpeedButton
-                if tunnel.enabled || tunnel.phase != .disabled {
+                if tunnel.enabled || tunnel.phase != .disabled || VPNProtection.shared.mode == .system {
                     shieldDockButton
                 }
                 if hoveringTurtle {
@@ -243,6 +243,15 @@ struct StatusbarView: View {
         let icon: String
         let color: Color
         let label: String
+        if VPNProtection.shared.blocked {
+            icon = "exclamationmark.shield.fill"
+            color = .orange
+            label = "VPN transfers paused"
+        } else if VPNProtection.shared.mode == .system {
+            icon = "shield.fill"
+            color = DesignSystem.Palette.accent
+            label = "System VPN"
+        } else {
         switch tunnel.phase {
         case .up:
             let leakState = IPLeakProbe.shared.state
@@ -267,6 +276,7 @@ struct StatusbarView: View {
             icon = "shield"
             color = .secondary
             label = "Tunnel enabled (not connected)"
+        }
         }
         return Button {
             model.tunnelSettingsRequest += 1

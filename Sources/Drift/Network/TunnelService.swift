@@ -57,6 +57,16 @@ final class TunnelService {
     }
     private(set) var phase: Phase = TunnelService.loadEnabled() ? .needsElevation : .disabled
     private(set) var deviceName: String?
+    private(set) var deviceIndex: UInt32?
+    private(set) var deviceDNS: String?
+    private var reconnect = false
+    private var sleeping = false
+    private var lifecycle = 0
+    private var restartRequired = false
+    private var manualStop = false
+    private var unansweredSince: Date?
+    private var attempts = 0
+    private var retryAt = Date.distantPast
     private(set) var port = 0
     private(set) var receivedBytes: UInt64 = 0
     private(set) var sentBytes: UInt64 = 0
@@ -101,6 +111,8 @@ final class TunnelService {
         didSet {
             guard oldValue != enabled else { return }
             TunnelProxy.setRequired(enabled)
+            if enabled && VPNProtection.shared.mode != .builtin { VPNProtection.shared.select(.builtin) }
+            if !enabled && VPNProtection.shared.mode == .builtin { VPNProtection.shared.select(.off) }
             writeProbeLog("[tunnel] enabled=\(enabled)")
             if enabled {
                 phase = .needsElevation
@@ -233,7 +245,7 @@ final class TunnelService {
     /// Toggles the tunnel directly when configured, or triggers setup if prerequisites are missing.
     func toggleFromUserAction(onSetupRequired: @MainActor @escaping () -> Void) async {
         if phase == .up || phase == .starting || isStarting {
-            disableAndStop()
+            stopTunnel()
             return
         }
         let outcome = await startFromSavedProfile()
@@ -266,6 +278,7 @@ final class TunnelService {
                 return
             }
         }
+        manualStop = false
         isStarting = true
         defer { isStarting = false }
         startupGraceDeadline = Date().addingTimeInterval(15)
@@ -297,9 +310,29 @@ final class TunnelService {
         }
     }
 
-    func stopTunnel() {
+    func powerChanged(sleeping: Bool) {
+        self.sleeping = sleeping
+        lifecycle += 1
+        guard enabled, !manualStop, reconnect || isStarting else { return }
+        restartRequired = true
+        reconnect = true
         startupGraceDeadline = nil
-        CtlClient.send(op: "stop", profile: nil)
+        retryAt = .distantPast
+        deviceName = nil
+        deviceDNS = nil
+        deviceIndex = nil
+        TunnelProxy.publish(port: 0, active: false)
+        setPhase(.down(sleeping ? "Sleeping" : "Reconnecting after wake"))
+        if !sleeping { startPolling() }
+    }
+
+    func stopTunnel() {
+        lifecycle += 1
+        restartRequired = false
+        startupGraceDeadline = nil
+        manualStop = true
+        reconnect = false
+        _ = CtlClient.send(op: "stop", profile: nil)
         TunnelProxy.publish(port: 0, active: false)
         // Cache hygiene: nothing fetched over the tunnel may linger for a
         // retry on the plain route later.
@@ -323,14 +356,42 @@ final class TunnelService {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while let self, self.enabled, !Task.isCancelled {
-                if let response = CtlClient.status() {
+                if self.sleeping {
+                    try? await Task.sleep(for: .seconds(1))
+                    continue
+                }
+                let token = self.lifecycle
+                let reply = await Task.detached(priority: .utility) { CtlClient.status() }.value
+                guard !Task.isCancelled, self.enabled else { return }
+                guard token == self.lifecycle else { continue }
+                if self.restartRequired || self.isStarting {
+                    // Ignore stale status until the old adapter is retired.
+                } else if let response = reply, !self.manualStop {
                     self.absorb(response)
-                } else if self.phase == .up || (self.phase == .starting && self.startupGraceDeadline.map({ Date() >= $0 }) ?? true) {
+                } else if !self.manualStop && (self.phase == .up || (self.phase == .starting && self.startupGraceDeadline.map({ Date() >= $0 }) ?? true)) {
                     self.startupGraceDeadline = nil
                     TunnelProxy.publish(port: 0, active: false)
                     DriftTelemetry.shared.diagnostic("tunnel_helper_exited")
                     self.setPhase(.down("helper exited"))
                     self.deviceName = nil
+                }
+                if self.reconnect, !self.isStarting, case .down = self.phase {
+                    self.restartRequired = true
+                }
+                if self.restartRequired, self.reconnect, !self.isStarting,
+                   Date() >= self.retryAt, reply != nil {
+                    self.retryAt = Date().addingTimeInterval(TimeInterval(min(120, 3 << min(6, self.attempts))))
+                    self.attempts = min(6, self.attempts + 1)
+                    let stopped = await Task.detached { CtlClient.send(op: "stop", profile: nil) }.value
+                    guard token == self.lifecycle, !Task.isCancelled else { continue }
+                    guard stopped?.ok == true else {
+                        try? await Task.sleep(for: .seconds(1))
+                        continue
+                    }
+                    if self.enabled && self.reconnect {
+                        do { try await self.startTunnel() }
+                        catch { self.setPhase(.down("Reconnect failed")) }
+                    }
                 }
                 let intervalNs: UInt64 = self.phase == .starting ? 750_000_000 : 3_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
@@ -348,11 +409,37 @@ final class TunnelService {
         if let raw = response.state {
             let parsed = TunnelPhaseParser.parse(raw)
             deviceName = response.deviceName
+            deviceDNS = response.dns
+            deviceIndex = response.interfaceIndex
+            if response.receivedBytes != receivedBytes || parsed != "connected" {
+                unansweredSince = nil
+            } else if response.sentBytes > sentBytes && unansweredSince == nil {
+                unansweredSince = .now
+            }
             receivedBytes = response.receivedBytes
             sentBytes = response.sentBytes
-            let active = parsed == "connected" && response.deviceName != nil
+            let active = parsed == "connected" && response.deviceName != nil && response.dns != nil &&
+                response.interfaceIndex != nil && response.interfaceIndex == response.deviceName.map { if_nametoindex($0) }
+            if !active, let deadline = startupGraceDeadline, Date() >= deadline {
+                startupGraceDeadline = nil
+                TunnelProxy.publish(port: 0, active: false)
+                setPhase(.down("Waiting for WireGuard and private DNS"))
+                return
+            }
+            if active, let unansweredSince, Date().timeIntervalSince(unansweredSince) >= 45 {
+                TunnelProxy.publish(port: 0, active: false)
+                setPhase(.down("No recent WireGuard reply"))
+                return
+            }
             TunnelProxy.publish(port: response.socksPort, active: active)
+            if parsed == "connected" && response.deviceName != nil && !active {
+                setPhase(.down("Restart the helper and check the profile’s IPv4 DNS."))
+                return
+            }
             if active {
+                reconnect = true
+                attempts = 0
+                retryAt = Date().addingTimeInterval(3)
                 startupGraceDeadline = nil
             }
             if parsed == "idle",
@@ -383,6 +470,7 @@ final class TunnelService {
             break
         }
         IPLeakProbe.shared.observePhase(phase)
+        VPNProtection.shared.refresh()
         NotificationCenter.default.post(name: .driftTunnelStateChanged, object: self)
     }
 
@@ -398,13 +486,14 @@ final class TunnelService {
     }
 
     private func startTunnel() async throws {
+        let token = lifecycle
         guard let text = storedProfileText(), !text.isEmpty else {
             throw TunnelError.noProfile
         }
         let payload = try await Task.detached(priority: .userInitiated) {
             try CProfileImport.wireguardPayload(text: text)
         }.value
-        guard enabled else { return }
+        guard token == lifecycle, enabled, !manualStop, !sleeping else { return }
         // OpenVPN statics live only in the raw text (`ifconfig` directive);
         // WireGuard carries its address inside the imported payload.
         let staticSetup = CProfileImport.staticIPv4(fromProfileText: text)
@@ -417,8 +506,14 @@ final class TunnelService {
             )
         }
         writeProbeLog("[tunnel] start accepted (port \(response.socksPort))")
-        startupGraceDeadline = Date().addingTimeInterval(15)
-        absorb(response)
+        // Up to 15s for adapter discovery plus bounded private DNS retries.
+        startupGraceDeadline = Date().addingTimeInterval(35)
+        restartRequired = false
+        reconnect = true
+        unansweredSince = nil
+        // Start acknowledges the command only. Only status carries DNS
+        // and interface index together with the adapter name.
+        setPhase(.starting)
         startPolling()
     }
 
@@ -430,12 +525,14 @@ final class TunnelService {
 enum TunnelError: LocalizedError, CustomStringConvertible {
     case noProfile, profileSaveFailed, invalidProfileFile
     case helperRejected(String)
+    case invalidConfiguration(String)
 
     var description: String {
         switch self {
         case .noProfile: "Enter or choose a WireGuard profile."
         case .profileSaveFailed: "Couldn’t save the profile to the encrypted vault. Your saved profile was kept."
         case .invalidProfileFile: "Choose a readable WireGuard .conf file up to 1 MB."
+        case .invalidConfiguration(let message): message
         case .helperRejected(let message): "helper rejected: \(message)"
         }
     }
@@ -481,6 +578,8 @@ enum CtlClient {
         let socksPort: Int
         let state: String?
         let deviceName: String?
+        let dns: String?
+        let interfaceIndex: UInt32?
         let receivedBytes: UInt64
         let sentBytes: UInt64
     }
@@ -559,7 +658,7 @@ enum CtlClient {
         let deviceName = parsed["device"] as? String
         let received = (parsed["receivedBytes"] as? NSNumber)?.uint64Value ?? 0
         let sent = (parsed["sentBytes"] as? NSNumber)?.uint64Value ?? 0
-        return Response(ok: ok, message: message, socksPort: socksPort, state: state, deviceName: deviceName, receivedBytes: received, sentBytes: sent)
+        return Response(ok: ok, message: message, socksPort: socksPort, state: state, deviceName: deviceName, dns: parsed["dns"] as? String, interfaceIndex: (parsed["interfaceIndex"] as? NSNumber)?.uint32Value, receivedBytes: received, sentBytes: sent)
     }
 
     static func ping() -> Response? {
@@ -664,9 +763,25 @@ enum TunnelProxy {
 
     nonisolated(unsafe) private static var pinned: [UUID:NWConnection] = [:]
 
-    static func registerPinned(_ connection: NWConnection) throws -> UUID {
+    nonisolated(unsafe) private static var gate = VPNMode.saved == .system || UserDefaults.standard.bool(forKey: "vpn.hold")
+    nonisolated(unsafe) private static var systemDevice: String?
+
+    static var isBlocked: Bool { lock.withLock { gate } }
+    static var systemInterface: String? { lock.withLock { systemDevice } }
+
+    static func updateGate(blocked: Bool, system: String?) {
+        let obsolete = lock.withLock { () -> [URLSession] in
+            guard gate != blocked || systemDevice != system else { return [] }
+            gate = blocked
+            systemDevice = system
+            return drainSessions()
+        }
+        obsolete.forEach { $0.invalidateAndCancel() }
+    }
+
+    static func registerPinned(_ connection: NWConnection, via name: String) throws -> UUID {
         try lock.withLock {
-            guard !isRequired else { throw RouteError.tunnelUnavailable }
+            guard !isRequired, !gate, systemDevice == nil || systemDevice == name else { throw RouteError.tunnelUnavailable }
             let id = UUID()
             pinned[id] = connection
             return id
@@ -740,6 +855,7 @@ enum TunnelProxy {
         prepare: (URLSession) -> T
     ) throws -> T {
         try lock.withLock {
+            guard !gate else { throw RouteError.tunnelUnavailable }
             try configure(configuration, required: tunnelOnly || isRequired, port: relayPort)
             let session = URLSession(configuration: configuration)
             sessions.add(session)
@@ -763,14 +879,11 @@ enum CProfileImport {
     /// the daemon expects (TaggedProfile.payload). This is the exact
     /// unwrap that worked in the M6.0 spike.
     static func wireguardPayload(text: String) throws -> String {
-        let cResult = text.withCString { cText -> UnsafeMutablePointer<CChar>? in
-            "drift-profile".withCString { cName in
-                guard let imported = partout_import_profile(cText, cName) else { return nil }
-                defer { free(imported) }
-                return strdup(String(cString: imported))
-            }
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
+        guard !clean.isEmpty, !clean.utf8.contains(0), clean.utf8.count <= 1024 * 1024 else {
+            throw TunnelError.invalidProfileFile
         }
-        guard let result = cResult else {
+        guard let result = clean.withCString({ partout_import_profile($0, "drift-profile") }) else {
             throw TunnelError.helperRejected("profile import returned nothing")
         }
         defer { free(result) }
@@ -782,7 +895,33 @@ enum CProfileImport {
         }
         // JSON null survives as NSNull; only a real code means failure.
         if let code = envelope["code"], !(code is NSNull) {
-            throw TunnelError.helperRejected("profile import failed (code \(code))")
+            // Partout may include the entire offending line, including keys.
+            // Only display fixed messages and a verified line number.
+            let issue = envelope["payload"] as? [String: Any]
+            let reason: String = switch issue?["subCode"] as? String {
+            case "interfaceHasInvalidPrivateKey", "interfaceHasNoPrivateKey": "Check PrivateKey in [Interface]."
+            case "interfaceHasInvalidAddress": "Check the interface Address and prefix."
+            case "interfaceHasInvalidDNS": "Check the DNS addresses."
+            case "interfaceHasInvalidMTU": "Check MTU."
+            case "interfaceHasInvalidListenPort": "Check ListenPort."
+            case "interfaceHasUnrecognizedKey": "Unsupported [Interface] option. Use a standard WireGuard client export."
+            case "peerHasUnrecognizedKey": "Unsupported [Peer] option. Use a standard WireGuard client export."
+            case "peerHasInvalidAllowedIP": "Check AllowedIPs and network prefixes."
+            case "peerHasInvalidEndpoint": "Check the peer Endpoint and port."
+            case "peerHasInvalidPersistentKeepAlive": "Check PersistentKeepalive."
+            case "peerHasInvalidPreSharedKey": "Check PresharedKey."
+            case "peerHasInvalidPublicKey", "peerHasNoPublicKey": "Check PublicKey in [Peer]."
+            case "multipleEntriesForKey", "multiplePeersWithSamePublicKey": "Remove duplicate entries."
+            case "multipleInterfaces", "noInterface": "Use one [Interface] section."
+            case "emptyPeers": "Add a [Peer] section."
+            default: "Use a WireGuard .conf file with [Interface] and [Peer] sections."
+            }
+            let lines = clean.components(separatedBy: .newlines)
+            if let line = issue?["line"] as? String, !line.isEmpty,
+               let index = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == line }) {
+                throw TunnelError.invalidConfiguration("Line \(index + 1). " + reason)
+            }
+            throw TunnelError.invalidConfiguration(reason)
         }
         guard let payload = envelope["payload"] else {
             throw TunnelError.helperRejected("profile import payload missing (code ok)")

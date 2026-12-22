@@ -41,7 +41,7 @@ final class IPLeakProbe {
         var detail: String {
             switch self {
             case .verifiedProtected:
-                "Kill-switch verified and exit point confirmed through the tunnel"
+                "HTTP exit verified with two HTTPS services"
             case .tunnelActiveExitUnconfirmed:
                 "Tunnel is up, but the exit point could not be confirmed yet"
             case .detectionUnavailable:
@@ -236,11 +236,11 @@ final class IPLeakProbe {
               let session = try? TunnelProxy.makeSession(config, tunnelOnly: true) else { return nil }
         defer { session.finishTasksAndInvalidate() }
         do {
-            let (data, _) = try await session.data(from: url)
+            let (data, response) = try await session.data(from: url)
             let text = String(data: data, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             // Only accept plausible echo replies.
-            guard text.count >= 3, text.count <= 64 else { return nil }
+            guard (response as? HTTPURLResponse)?.statusCode == 200, CProfileImport.inetAddressBytes(text) != nil else { return nil }
             return text
         } catch {
             return nil

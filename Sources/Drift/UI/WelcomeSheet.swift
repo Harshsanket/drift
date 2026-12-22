@@ -372,7 +372,7 @@ struct WelcomeSheet: View {
             tool(.search, "magnifyingglass", "Connect a Jackett or Prowlarr indexer.")
             tool(.plugins, "puzzlepiece.extension", "Install recommended tracker, blocklist, or RSS plugins.")
             tool(.booster, "bolt.horizontal.circle", "Boost downloads using web seeds or HTTP mirrors.")
-            tool(.protection, "shield.lefthalf.filled", "Set up the HTTP tunnel and choose peer rules.")
+            tool(.protection, "shield.lefthalf.filled", "Set up VPN protection and choose peer rules.")
         }
     }
 

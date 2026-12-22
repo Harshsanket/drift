@@ -89,8 +89,8 @@ enum NetworkInterfaces {
 
         var choices: [NetworkInterfaceChoice] = []
         for (bsd, ip) in ipv4Map {
-            // Skip virtual tunnel interfaces (utun*) for tether selection.
-            if bsd.hasPrefix("utun") { continue }
+            // Skip VPN adapters for tether selection.
+            if SessionSettingsPayload.isVPNAdapter(bsd) { continue }
             let rawLabel = friendly[bsd] ?? (bsd.hasPrefix("en") ? "USB / Ethernet" : bsd)
             let isTether = rawLabel.localizedCaseInsensitiveContains("iPhone")
                 || rawLabel.localizedCaseInsensitiveContains("Tether")

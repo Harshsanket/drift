@@ -78,7 +78,16 @@ func main() {
         HelperLog.shared.write(
             "self-test: socket-bound=\(socketBound) peer-policy=\(policyOK)"
         )
-        exit(socketBound && policyOK ? 0 : 5)
+        let fixture = Data("""
+        {"modules":[{"type":"WireGuard","value":{"configuration":{"interface":{
+          "addresses":["192.0.2.4/32"],"dns":{"servers":["::1","127.0.0.1","192.0.2.53"]}
+        }}}}]}
+        """.utf8)
+        let setup = try? RootKit.extractIPv4(fromProfilePayload: fixture)
+        let routingOK = setup?.dnsServers == ["192.0.2.53"]
+            && RootKit.bypassClass(host: "127.example.org") == .global
+            && RootKit.bypassClass(host: "127.0.0.1") == .loopback
+        exit(socketBound && policyOK && routingOK ? 0 : 5)
     } else {
         while true {
             Thread.sleep(forTimeInterval: 3600)

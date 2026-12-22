@@ -94,10 +94,84 @@ set(channel_header "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/route_channels.hp
 string(PREPEND session_code "${channel_header}")
 string(PREPEND peer_code "${channel_header}")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/drift_peer.cpp" CONTENT "@peer_code@" @ONLY)
+string(PREPEND session_code "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/dns_binding.hpp\"\n")
+drift_hook(session_code "expand_devices(ifs, eps);" [=[
+    expand_devices(ifs, eps);
+    if (drift_dns::ipv4Only.load())
+      eps.erase(std::remove_if(eps.begin(), eps.end(), [](auto const& ep) {
+        return ep.addr.is_v6() || ep.device.empty();
+      }), eps.end());
+]=])
+drift_hook(session_code "bind_ep.address(bind_socket_to_device(m_io_context, s" [=[
+    if (drift_dns::ipv4Only.load()) {
+      if (remote_address.is_v6() || if_nametoindex(ifname.c_str()) != std::uint32_t(drift_dns::route.load())) {
+        ec = boost::asio::error::network_unreachable;
+        return bind_ep;
+      }
+      bind_device(s, ifname.c_str(), ec);
+      if (!ec) s.bind(bind_ep, ec);
+      return bind_ep;
+    }
+    bind_ep.address(bind_socket_to_device(m_io_context, s
+]=])
+foreach(binding IN ITEMS "bind_device(*ret->sock, lep.device.c_str(), ec);" "bind_device(ret->udp_sock->sock, lep.device.c_str(), ec);")
+  drift_hook(session_code "${binding}" "${binding}
+if (ec && drift_dns::ipv4Only.load()) return {};")
+endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp" CONTENT "@session_code@" @ONLY)
+# Scope DNS for trackers, DHT routers and web seeds to the same adapter.
+set(resolver_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libtorrent/src/resolver.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${resolver_source}")
+file(READ "${resolver_source}" resolver_code)
+drift_hook(resolver_code "if (!ec)
+		{
+			post(m_ios, [h, ec, ip]" [=[
+    if (!ec && ip.is_v6() && drift_dns::ipv4Only.load()) {
+      post(m_ios, [h] { callback(h, boost::asio::error::host_not_found, {}); });
+      return;
+    }
+    if (!ec) {
+      post(m_ios, [h, ec, ip]
+]=])
+drift_hook(resolver_code "auto const i = m_cache.find(host);" [=[
+  auto const key = drift_dns::route.load();
+  if (static_cast<std::uint32_t>(key) != 0)
+  {
+    if (flags & resolver_interface::cache_only) {
+      post(m_ios, [h] { callback(h, boost::asio::error::host_not_found, {}); });
+      return;
+    }
+    auto query = std::make_shared<drift_dns::Query>(m_ios, key, std::move(h));
+    post(m_ios, [query, host] { query->start(host); });
+    return;
+  }
+  auto const i = m_cache.find(host);
+]=])
+string(PREPEND resolver_code "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/scoped_dns.hpp\"\n")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/drift_resolver.cpp" CONTENT "@resolver_code@" @ONLY)
+set(http_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libtorrent/src/http_connection.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${http_source}")
+file(READ "${http_source}" http_code)
+string(PREPEND http_code "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/dns_binding.hpp\"\n")
+drift_hook(http_code "if (m_bind_addr)
+	{
+		m_sock->open" [=[
+  if (drift_dns::ipv4Only.load() && (!m_bind_addr || m_bind_addr->ip.is_v6() ||
+      if_nametoindex(m_bind_addr->device.c_str()) != std::uint32_t(drift_dns::route.load()))) {
+    ec = boost::asio::error::network_unreachable;
+    return;
+  }
+  if (m_bind_addr) {
+    m_sock->open
+]=])
+drift_hook(http_code "bind_device(*m_sock, m_bind_addr->device.c_str(), ignore);" [=[
+  bind_device(*m_sock, m_bind_addr->device.c_str(), ignore);
+  if (ignore && drift_dns::ipv4Only.load()) { ec = ignore; return; }
+]=])
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/drift_http.cpp" CONTENT "@http_code@" @ONLY)
 get_target_property(torrent_sources torrent-rasterbar SOURCES)
-list(FILTER torrent_sources EXCLUDE REGEX "src/(session_impl|peer_connection)[.]cpp$")
-set_property(TARGET torrent-rasterbar PROPERTY SOURCES "${torrent_sources};${CMAKE_CURRENT_BINARY_DIR}/drift_peer.cpp;${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp")
+list(FILTER torrent_sources EXCLUDE REGEX "src/(session_impl|peer_connection|resolver|http_connection)[.]cpp$")
+set_property(TARGET torrent-rasterbar PROPERTY SOURCES "${torrent_sources};${CMAKE_CURRENT_BINARY_DIR}/drift_peer.cpp;${CMAKE_CURRENT_BINARY_DIR}/drift_session.cpp;${CMAKE_CURRENT_BINARY_DIR}/drift_resolver.cpp;${CMAKE_CURRENT_BINARY_DIR}/drift_http.cpp")
 
 add_executable(drift-engine
   src/main.cpp
@@ -105,7 +179,7 @@ add_executable(drift-engine
   src/uds_server.cpp
   src/selftest.cpp
 )
-target_link_libraries(drift-engine PRIVATE torrent-rasterbar Boost::json OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(drift-engine PRIVATE torrent-rasterbar Boost::json OpenSSL::SSL OpenSSL::Crypto resolv)
 target_compile_definitions(drift-engine PRIVATE
   DRIFT_ENGINE_VERSION="0.2.0"
   LIBTORRENT_VERSION_STRING="${LIBTORRENT_VERSION}"

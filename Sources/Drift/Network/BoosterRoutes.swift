@@ -135,11 +135,32 @@ final class BoosterRoutes {
 
     private func route() async throws -> NWInterface? {
         let settings = BoosterSettings.shared
+        guard !TunnelProxy.isBlocked else { throw DownloadError.routeUnavailable }
+        if VPNProtection.shared.mode == .system {
+            guard let name = TunnelProxy.systemInterface,
+                  let interface = await NetworkInterfaces.findNWInterface(named: name),
+                  !TunnelProxy.isBlocked, name == TunnelProxy.systemInterface else {
+                throw DownloadError.routeUnavailable
+            }
+            return interface
+        }
         let outgoing = EngineSettingsStore.shared.applied.outgoingInterface
         let binding = Set(outgoing.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
         let requested = settings.enabled ? selected : []
         guard !TunnelProxy.isRequired, !requested.isEmpty || !binding.isEmpty else { return nil }
+        // Tunnel adapters are intentionally absent from the tether picker.
+        // Resolve an explicitly bound one separately, never as an unbound request.
+        if let vpn = EngineSettingsStore.shared.applied.vpnInterface {
+            let available = await NetworkInterfaces.activeNWInterfaces()
+            guard outgoing == EngineSettingsStore.shared.applied.outgoingInterface,
+                  !TunnelProxy.isRequired,
+                  NetworkInterfaces.activeIPv4ByBSD()[vpn] != nil,
+                  let interface = available.first(where: { $0.name == vpn }) else {
+                throw DownloadError.routeUnavailable
+            }
+            return interface
+        }
         let interfaces: [NWInterface]
         let online: [NetworkInterfaceChoice]
         if let snapshot = interfaceSnapshot, Date().timeIntervalSince(snapshot.date) < 1 {
@@ -193,6 +214,9 @@ enum PinnedHTTP {
         let accounting = await MainActor.run { meter ?? BoosterRoutes.shared }
         let parameters: NWParameters = scheme == "https" ? .tls : .tcp
         parameters.requiredInterface = interface
+        if SessionSettingsPayload.isVPNAdapter(interface.name) {
+            (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
+        }
         parameters.prohibitExpensivePaths = !metered
         parameters.prohibitConstrainedPaths = !metered
         let connection = NWConnection(host: .init(host), port: port, using: parameters)
@@ -206,7 +230,7 @@ enum PinnedHTTP {
         }
         guard !lines.contains(where: { $0.contains("\r") || $0.contains("\n") }) else { throw URLError(.badURL) }
         let wire = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        let token = try TunnelProxy.registerPinned(connection)
+        let token = try TunnelProxy.registerPinned(connection, via: interface.name)
         defer { connection.cancel(); TunnelProxy.unregisterPinned(token) }
         // Time out stalled I/O, not an entire large or deliberately paced file.
         let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))

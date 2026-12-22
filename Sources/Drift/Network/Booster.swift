@@ -589,7 +589,27 @@ final class DirectDownload {
         persist()
     }
 
+    private var awaitingProtection = false
+
+    func protectionChanged(blocked: Bool) {
+        if blocked, status == .running || status == .probing {
+            pause()
+            awaitingProtection = true
+            phase = "Waiting for VPN or allowance"
+        } else if !blocked && awaitingProtection {
+            awaitingProtection = false
+            start()
+        }
+    }
+
     fileprivate func startAdmitted() {
+        if TunnelProxy.isBlocked {
+            awaitingProtection = true
+            status = .paused
+            phase = "Waiting for VPN or allowance"
+            return
+        }
+        awaitingProtection = false
         guard state.withLock({ $0.runTask == nil }) else {
             resumeWhenStopped = true
             status = .paused
@@ -616,6 +636,7 @@ final class DirectDownload {
     }
 
     func pause(forPower: Bool = false) {
+        awaitingProtection = false
         resumeWhenStopped = false
         if !forPower { PowerManagementManager.shared.cancelFile(id) }
         state.withLock { $0.runTask?.cancel() }

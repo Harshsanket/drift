@@ -8,11 +8,24 @@ Drift brings torrents, HTTP downloads and RSS feeds into one native macOS app. I
 
 ## Project status
 
-3.4.0 closes this feature cycle. Future updates will focus on reliability, performance, improvements to existing workflows and rolling out torrent engine updates. New features will be considered when users request them. Drift runs its own embedded libtorrent engine.
+Development focuses on reliability, performance and improvements to existing workflows. See [GitHub Releases](https://github.com/Harshsanket/drift/releases/latest) for the latest published build.
 
-## What's new in 3.4.0
+## What's new in 3.5.0
 
-Upgrade directly from 3.3.0 through **Settings → About → Check for Updates** or download the [latest public build](https://github.com/Harshsanket/drift/releases/latest). This release combines native macOS integration, backup and recovery, playback improvements and safer downloads.
+Open **Settings → Security → Tunnel** to choose how Drift connects.
+
+| Mode | When downloads can start |
+| --- | --- |
+| Automatic | Downloads can start on your regular network. When Drift detects a full-route VPN, it remembers the adapter for torrents. |
+| System VPN | Transfers wait for a usable system VPN. Use this if your VPN app manages the connection. |
+| Built-in VPN | Drift uses a private WireGuard adapter. Transfers wait for the tunnel and a successful private DNS check. |
+| Off | Drift leaves any manual interface binding in place. |
+
+- **Recovery** retries private DNS during startup and reconnects the built-in tunnel after sleep. Transfers stay paused while the required route is unavailable.
+- **Verify Protection** checks the engine binding and compares the HTTP exit reported by two services. It cannot certify every peer connection or DNS lookup.
+- **VPN data allowance** tracks estimated upload and download usage, warns at 80% and 95%, and can pause transfers at the limit. Choose a monthly reset day to match your plan.
+
+## Earlier changes in 3.4.0
 
 ### macOS integration
 
@@ -52,7 +65,7 @@ Opening Drift Add with Siri launches the paste field. Native Siri transfer comma
 ## Requirements
 
 - Apple Silicon Mac running macOS 26 or later
-- A WireGuard profile and administrator approval for the optional Privacy Shield
+- A WireGuard profile with IPv4 DNS and administrator approval if you use the built-in VPN
 
 ## Getting started
 
@@ -89,7 +102,9 @@ For updates, open **Settings → About → Check for Updates**.
 
 ### Manage privacy and security
 
-- **Privacy Shield** routes supported requests such as searches, torrent URL imports, and Booster transfers through WireGuard. Sparkle checks are deferred while the HTTP tunnel is enabled. Torrent peers, DNS and local destinations still use the host network.
+- **Privacy Shield** in Settings → Security → Tunnel offers four modes. **Off** leaves manual bindings in place. **Automatic** starts on the ordinary network and remembers a detected full-route VPN for torrents. Choose **System VPN** to require a VPN from startup, or **Built-in VPN** for a private WireGuard interface. Both strict modes pause transfers when their route is unavailable and suspend multi-network boosting.
+- **Built-in VPN** requires administrator approval, a full IPv4 WireGuard profile with IPv4 DNS and a provider that allows P2P. Drift binds torrent sockets and DNS to the private adapter and uses a local relay for supported HTTP requests. Torrent IPv6 is blocked. Sparkle checks are deferred while the built-in VPN is enabled. Stopping the tunnel retains the block until you reconnect or change modes.
+- **Verify Protection** checks the engine binding and compares two HTTPS exit addresses on demand. It cannot independently certify every DNS lookup or peer. **VPN data allowance** estimates both directions on the adapter while Drift runs. System VPN totals may include other apps. In-flight traffic can exceed the configured limit.
 - **Peer Protection** logs or bans peers based on client and inactivity rules. Configure exceptions, proxies, IP blocklists and tracker updates.
 - **Local storage** protects credentials in an encrypted vault. Usage metrics and crash reports are separate opt-ins. Use **Settings → About** to wipe app data when uninstalling.
 

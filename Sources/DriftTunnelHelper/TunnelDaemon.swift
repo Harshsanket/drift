@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
+import DriftDNS
 import Partout
 import PartoutNative
 
@@ -34,6 +35,7 @@ enum HelperState: CustomStringConvertible {
 }
 
 struct TunnelSnapshot: Sendable {
+    let generation = UUID()
     var state: HelperState = .idle
     var receivedBytes: UInt64 = 0
     var sentBytes: UInt64 = 0
@@ -44,14 +46,13 @@ struct TunnelSnapshot: Sendable {
 // MARK: - C ABI trampolines (must not capture context)
 
 private func driftLibLogger(_ ctx: UnsafeMutableRawPointer?, _ level: Int32, _ message: UnsafePointer<CChar>?) -> Void {
-    guard let message else { return }
-    HelperLog.shared.write("[lib-\(level)] \(String(cString: message))")
+    // Native diagnostics can contain peer addresses and profile material.
 }
 
 private func driftStatus(_ ctx: UnsafeMutableRawPointer?, _ status: UnsafePointer<CChar>?) -> Void {
     guard let status else { return }
     let text = String(cString: status)
-    HelperLog.shared.write("daemon status: \(text)")
+    HelperLog.shared.write("daemon state changed")
     TunnelDaemon.snapshot.state = HelperState.parse(text)
     TunnelDaemon.onUpdate?()
 }
@@ -72,7 +73,17 @@ private func driftRemove(_ ctx: UnsafeMutableRawPointer?, _ code: UnsafePointer<
 private func driftRelease(_ bindings: UnsafeMutablePointer<partout_daemon_bindings>?) -> Void {}
 
 enum TunnelDaemon {
-    nonisolated(unsafe) static var snapshot = TunnelSnapshot()
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var current = TunnelSnapshot()
+    static var snapshot: TunnelSnapshot {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
+        _modify {
+            lock.lock()
+            defer { lock.unlock() }
+            yield &current
+        }
+    }
     nonisolated(unsafe) static var onUpdate: (@Sendable () -> Void)? = nil
 
     private static let logger = HelperLog.shared
@@ -163,25 +174,57 @@ enum TunnelDaemon {
         // it and assign an IPv4 for bound egress: app-provided static
         // address (OpenVPN `ifconfig`) > profile-embedded (WireGuard) >
         // placeholder.
+        let generation = snapshot.generation
         Task {
-            await finishSetup(previousInterfaces: previous, payload: profilePayload, staticSetup: staticSetup)
+            await finishSetup(generation: generation, previousInterfaces: previous, payload: profilePayload, staticSetup: staticSetup)
         }
         onUpdate?()
     }
 
-    private static func finishSetup(previousInterfaces: Set<String>, payload: Data, staticSetup: RootKit.IPv4Setup?) async {
+    private static func finishSetup(generation: UUID, previousInterfaces: Set<String>, payload: Data, staticSetup: RootKit.IPv4Setup?) async {
         do {
             let setup = staticSetup
                 ?? (try? RootKit.extractIPv4(fromProfilePayload: payload))
                 ?? RootKit.placeholderSetup
-            let device = try await RootKit.discoverNewUTun(known: previousInterfaces, timeout: 15)
+            var device = try await RootKit.discoverNewUTun(known: previousInterfaces, timeout: 15)
+            guard snapshot.generation == generation else { return }
+            guard !setup.dnsServers.isEmpty else { throw HelperError.profileBad("IPv4 DNS required") }
+            device.dnsServers = setup.dnsServers
             try RootKit.assignIPv4(device: device, setup: setup)
             try RootKit.installScopedRoute(device: device)
-            snapshot.device = device
+            // A new utun can appear before the first WireGuard handshake.
+            // Confirm one DNS reply through the private adapter before handing
+            // it to clients. Never ask the system resolver to perform this check.
+            var resolved = [UInt8](repeating: 0, count: 4)
+            var selected: String?
+            // The first datagrams may be lost during handshake. Bound both
+            // elapsed time and packet count, even for a long resolver list.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(14))
+            for attempt in 0..<5 {
+                if attempt > 0 {
+                    try await Task.sleep(for: .milliseconds(250 << (attempt - 1)))
+                }
+                guard snapshot.generation == generation else { return }
+                guard ContinuousClock.now < deadline else { break }
+                guard device.interfaceIndex != 0,
+                      if_nametoindex(device.name) == device.interfaceIndex else { throw HelperError.noTunnel }
+                let dns = setup.dnsServers[attempt % setup.dnsServers.count]
+                if drift_dns_ipv4("example.org", dns, device.interfaceIndex, &resolved) == 1 {
+                    selected = dns
+                    break
+                }
+                logger.write("private DNS readiness attempt \(attempt + 1) failed")
+            }
+            guard let selected else { throw HelperError.profileBad("Private DNS did not respond") }
+            device.dnsServers = [selected] + setup.dnsServers.filter { $0 != selected }
+            lock.withLock { if current.generation == generation { current.device = device } }
             logger.write("tunnel device \(device.name) is ready")
         } catch {
-            snapshot.lastError = "\(error)"
-            snapshot.state = .dropped("\(error)")
+            lock.withLock {
+                guard current.generation == generation else { return }
+                current.lastError = "\(error)"
+                current.state = .dropped("\(error)")
+            }
             logger.write("tunnel setup failed: \(error)")
         }
         onUpdate?()

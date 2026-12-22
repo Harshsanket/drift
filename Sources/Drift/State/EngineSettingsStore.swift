@@ -26,7 +26,8 @@ final class EngineSettingsStore {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if let data = defaults.data(forKey: Self.storageKey),
-           let saved = try? JSONDecoder().decode(SessionSettingsPayload.self, from: data) {
+           var saved = try? JSONDecoder().decode(SessionSettingsPayload.self, from: data) {
+            saved.enforceTunnelBinding()
             draft = saved
             applied = saved
         }
@@ -43,6 +44,11 @@ final class EngineSettingsStore {
                 payload.enableNATPMP = false
             }
             do {
+                // Preserve an engine pin acquired before the UI connected.
+                if payload.listenInterface.isEmpty, payload.outgoingInterface.isEmpty,
+                   payload.proxyType == "none", let pin = try await engine.sessionSettings().vpnInterface {
+                    payload.selectListener(pin)
+                }
                 let updated = try await engine.updateSessionSettings(payload)
                 applyResolved(updated, persist: true)
                 loadedFromEngine = true
@@ -70,6 +76,7 @@ final class EngineSettingsStore {
         defer { saving = false }
 
         var payload = draft
+        payload.enforceTunnelBinding()
         payload.savePath = AppSettings.shared.defaultSavePath
         if TunnelService.shared.enabled && (payload.enableUPnP || payload.enableNATPMP) {
             payload.enableUPnP = false
@@ -91,6 +98,19 @@ final class EngineSettingsStore {
             applyResolved(payload, persist: true)
             statusMessage = "Saved locally; applies when engine connects."
         }
+    }
+
+    func observeVPNBinding(_ name: String?) {
+        guard let name, applied.listenInterface.isEmpty, applied.outgoingInterface.isEmpty,
+              applied.proxyType == "none", SessionSettingsPayload.isVPNAdapter(name) else { return }
+        var pending = draft
+        var pinned = applied
+        pinned.selectListener(name)
+        if pending.listenInterface.isEmpty && pending.outgoingInterface.isEmpty {
+            pending.selectListener(name)
+        }
+        applyResolved(pinned, persist: true)
+        draft = pending
     }
 
     func resetAdvancedToDefaults() {
@@ -132,7 +152,13 @@ final class EngineSettingsStore {
     }
 
     private func applyResolved(_ payload: SessionSettingsPayload, persist: Bool) {
-        if applied.outgoingInterface != payload.outgoingInterface { TunnelProxy.cancelPinned() }
+        if applied.outgoingInterface != payload.outgoingInterface {
+            TunnelProxy.cancelPinned()
+            if payload.vpnInterface != nil {
+                // Previously unbound web seed tasks must not outlive a VPN switch.
+                for boost in DownloadCenter.shared.boosts { boost.cancel() }
+            }
+        }
         applied = payload
         draft = payload
         if persist, let data = try? JSONEncoder().encode(payload) {

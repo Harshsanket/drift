@@ -306,6 +306,7 @@ class Engine {
   std::string effectiveSavePath(AddOptions const& options) const;
   void applyIPFilter();
   void applyFirstLastPiecePriority(lt::torrent_handle const& handle, bool enabled);
+  bool allowLocalDiscovery() const;
   void applySessionSettings(lt::settings_pack& pack, bool includeListenInterfaces) const;
   void applyTorrentSessionDefaults(lt::torrent_handle const& handle) const;
   void applyIncompleteExtension(lt::torrent_handle const& handle, bool addExtension) const;
@@ -346,6 +347,16 @@ class Engine {
   std::map<std::string, drift_discovery::Retry> discovery_;
   drift_discovery::Pressure pressure_;
   unsigned networkGeneration_ = 0;
+  void refreshBinding(bool force = false);
+  // Protected modes begin suspended until the app confirms a usable route.
+  // Never persist helper devices, DNS addresses or transient interface indices.
+  std::string protection_ = "automatic", protectedDevice_, effectiveDevice_;
+  std::uint32_t protectedIndex_ = 0, resolverIPv4_ = 0;
+  bool allowanceBlocked_ = false;
+  std::chrono::steady_clock::time_point protectionDeadline_{};
+  bool bindingBlocked_ = false;
+  std::string bindingIdentity_;
+  std::chrono::steady_clock::time_point nextBindingCheck_{};
   std::int64_t discoveryRetryAt_ = 0;
   bool configDirty_ = false;
   std::uint64_t rid_ = 0;
